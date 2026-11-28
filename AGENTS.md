@@ -277,7 +277,10 @@ as `deliver_pg` and `unit_of_work::Work` do.
 - **Migration 0001 is frozen from the 0.1.0 release on.** Never edit a released migration (the `0001_init.sql` migrations,
   shared and store, or the option scripts): every schema change is a new migration (`0002_<name>.sql`) added
   to `migrate::SHARED` or `migrate::STORE`, expand/contract, so the previous crate release still works on the
-  new schema. An edit fails every existing database with `ChecksumMismatch`.
+  new schema. An edit fails every existing database with `ChecksumMismatch`, and fails
+  `crates/pges-postgres/tests/released.rs`, which pins each released migration's checksum. A new migration's
+  `min_compatible` stays at or below the newest released version of its scope until a later release
+  contracts.
 - Every user-visible change gets a line under `## [Unreleased]` in `CHANGELOG.md`.
 - Releasing: bump the workspace version and the path dependencies' `version`, move `[Unreleased]` under a
   dated heading for the new version, merge, then push a `v<version>` tag on that commit. The `release`
