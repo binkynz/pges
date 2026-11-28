@@ -8,8 +8,8 @@ decisions in `design.md` ("Decided").
 
 ## Contributing
 
-- Work on a branch and open a pull request to `main`. CI (`lint`, `test`, `msrv`, `deny` in
-  `.github/workflows/ci.yml`) must pass before it merges.
+- Work on a branch and open a pull request to `main`. CI (`lint`, `test`, `msrv`, `deny`, `semver`,
+  `upgrade` in `.github/workflows/ci.yml`) must pass before it merges.
 - Pull requests are merged by rebase only, so each commit lands on `main` as written.
 - Commit messages follow Conventional Commits: `type(scope): subject`, with `!` for a breaking change
   (`fix(postgres): ...`, `build(deps)!: ...`). The scope is usually the crate without its `pges-`
@@ -288,6 +288,19 @@ as `deliver_pg` and `unit_of_work::Work` do.
   `cargo publish --workspace` with crates.io Trusted Publishing, in the `release` environment; no token is
   stored. crates.io limits how fast new crates are published, so a release that adds a crate may need the
   workflow re-run for the crates after it.
+
+Releasing (maintainers):
+
+1. Bump `version` in the workspace `Cargo.toml` and every `version = "=x.y.z"` pin between the crates, all
+   together.
+2. Move the `## [Unreleased]` entries under `## [x.y.z] - <date>` in `CHANGELOG.md`.
+3. Add the migrations the release ships for the first time to `RELEASED` in
+   `crates/pges-postgres/tests/released.rs`.
+4. Merge, then push the tag `vx.y.z` on that commit. `.github/workflows/release.yml` runs CI on it, checks the
+   tag and the CHANGELOG section, and publishes the crates. If it stops partway, re-run it on the same tag: it
+   skips the crates already on crates.io.
+5. Pin the new release in `ci/upgrade/Cargo.toml` (adapting `ci/upgrade` to its API), so the upgrade job
+   starts from it.
 
 ## Writing
 

@@ -1,9 +1,12 @@
 name: release
 
-# Publishes every workspace crate to crates.io when a version tag is pushed. Authenticates with crates.io
-# Trusted Publishing: GitHub's OIDC token is exchanged for a short-lived publish token, so the repository
-# holds no crates.io secret. Each crate's Trusted Publishing settings on crates.io name this repository and
-# this workflow file.
+# Publishes every workspace crate to crates.io when a version tag is pushed, after CI passes on the tagged
+# commit. Authenticates with crates.io Trusted Publishing: GitHub's OIDC token is exchanged for a short-lived
+# publish token, so the repository holds no crates.io secret. Each crate's Trusted Publishing settings on
+# crates.io name this repository and this workflow file.
+#
+# Publishing skips the crates whose version is already on crates.io, so a run that stopped partway (a
+# network error, a crates.io outage) is finished by re-running the workflow on the same tag.
 
 on:
   push:
@@ -16,7 +19,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   publish:
+    needs: ci
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -27,13 +34,42 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.97.1
-      - name: the tag matches the workspace version
+      - name: the tag matches the workspace version, and CHANGELOG.md has its section
         run: |
           set -euo pipefail
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "pges") | .version')
           test "${GITHUB_REF_NAME}" = "v${version}" || { echo "tag ${GITHUB_REF_NAME} is not v${version}"; exit 1; }
+          grep -q "^## \[${version}\] - " CHANGELOG.md || { echo "CHANGELOG.md has no section ## [${version}] - <date>"; exit 1; }
+      - name: the crates not yet on crates.io
+        id: pending
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "pges") | .version')
+          exclude=""
+          pending=0
+          for name in $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.publish == null) | .name'); do
+            # The sparse index path of a crate name of four or more characters.
+            status=$(curl -sS -o index.json -w '%{http_code}' "https://index.crates.io/${name:0:2}/${name:2:2}/${name}")
+            case "$status" in
+              200) published=$(jq -s --arg v "$version" 'any(.[]; .vers == $v)' index.json) ;;
+              404) published=false ;;
+              *) echo "the crates.io index answered ${status} for ${name}"; exit 1 ;;
+            esac
+            if [ "$published" = true ]; then
+              echo "${name} ${version} is already on crates.io"
+              exclude="${exclude} --exclude ${name}"
+            else
+              pending=$((pending + 1))
+            fi
+          done
+          rm -f index.json
+          echo "exclude=${exclude}" >> "$GITHUB_OUTPUT"
+          echo "pending=${pending}" >> "$GITHUB_OUTPUT"
       - uses: rust-lang/crates-io-auth-action@v1
+        if: steps.pending.outputs.pending != '0'
         id: auth
-      - run: cargo publish --workspace
+      # Publishes in dependency order and waits for each crate to reach the index before the next.
+      - run: cargo publish --workspace ${{ steps.pending.outputs.exclude }}
+        if: steps.pending.outputs.pending != '0'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
