@@ -28,4 +28,4 @@ async fn identify() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Docs: <https://docs.rs/pges-replication>, once the crate is published.
+Docs: <https://docs.rs/pges-replication>.

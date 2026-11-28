@@ -41,4 +41,4 @@ async fn a_store_opens() -> anyhow::Result<()> {
 }
 ```
 
-Docs: <https://docs.rs/pges-testing>, once the crate is published.
+Docs: <https://docs.rs/pges-testing>.

@@ -27,4 +27,4 @@ assert_eq!(JobEvent::TYPES, &["job.created", "job.closed"]);
 assert_eq!(JobEvent::Closed.type_name(), "job.closed");
 ```
 
-Docs: <https://docs.rs/pges-derive>, once the crate is published.
+Docs: <https://docs.rs/pges-derive>.

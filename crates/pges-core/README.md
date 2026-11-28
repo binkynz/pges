@@ -32,4 +32,4 @@ assert!(category::CategoryName::new("Jobs").is_err());
 assert_ne!(expected, version::ExpectedVersion::NoStream);
 ```
 
-Docs: <https://docs.rs/pges-core>, once the crate is published.
+Docs: <https://docs.rs/pges-core>.

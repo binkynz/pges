@@ -263,9 +263,9 @@ as `deliver_pg` and `unit_of_work::Work` do.
 
 - Published crates only: crates.io rejects git dependencies, even optional ones. `cargo deny` enforces it.
 - Keep the MSRV in `Cargo.toml` (`rust-version`) and CI's MSRV job in step.
-- Maintainers publish releases to crates.io. The crates' metadata (repository, keywords, categories,
-  `include`, docs.rs) lives in each `Cargo.toml`; path dependencies carry `version` too, and a version bump
-  changes the workspace version and every one of them.
+- The crates' metadata (repository, keywords, categories, `include`, docs.rs) lives in each `Cargo.toml`;
+  path dependencies carry `version` too, and a version bump changes the workspace version and every one of
+  them.
 - MSRV policy: the MSRV follows sqlx (currently 1.94); raising it is a minor-version change, with a
   CHANGELOG entry.
 
@@ -276,6 +276,12 @@ as `deliver_pg` and `unit_of_work::Work` do.
   to `migrate::SHARED` or `migrate::STORE`, expand/contract, so the previous crate release still works on the
   new schema. An edit fails every existing database with `ChecksumMismatch`.
 - Every user-visible change gets a line under `## [Unreleased]` in `CHANGELOG.md`.
+- Releasing: bump the workspace version and the path dependencies' `version`, move `[Unreleased]` under a
+  dated heading for the new version, merge, then push a `v<version>` tag on that commit. The `release`
+  workflow (`.github/workflows/release.yml`) checks the tag matches the version and runs
+  `cargo publish --workspace` with crates.io Trusted Publishing, in the `release` environment; no token is
+  stored. crates.io limits how fast new crates are published, so a release that adds a crate may need the
+  workflow re-run for the crates after it.
 
 ## Writing
 

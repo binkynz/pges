@@ -52,9 +52,6 @@ async fn create_job(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>
 }
 ```
 
-The sequencer also runs as a binary of its own. Once the crates are published,
-`cargo install pges-sequencer --features bin` installs it; until then, from a checkout of the repository,
-`cargo install --path crates/pges-sequencer --features bin`.
+The sequencer also runs as a binary of its own: `cargo install pges-sequencer --features bin` installs it.
 
-Docs: <https://docs.rs/pges>, once the crate is published. The crate docs have a full example with an
-aggregate and a subscription.
+Docs: <https://docs.rs/pges>. The crate docs have a full example with an aggregate and a subscription.
