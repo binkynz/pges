@@ -27,6 +27,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   and retries it, and fails after about 13 seconds, instead of queueing appends behind a long reader.
 - Store migrations hold the store's maintenance lock, so they never run while an `Admin` operation of the
   store does.
+- The pges crates depend on each other with exact versions (`=0.1.0`), so a mixed set of releases no longer
+  resolves.
 
 ### Fixed
 

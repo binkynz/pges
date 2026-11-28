@@ -47,12 +47,12 @@ otel = ["pges-core-dep/otel", "pges-postgres/otel", "pges-subscribe?/otel"]
 [dependencies]
 # Renamed so that `::pges_core` does not resolve in this crate's tests and doc examples: they then prove
 # that `#[derive(pges::Event)]` finds pges-core through the facade alone.
-pges-core-dep = { package = "pges-core", path = "../pges-core", version = "0.1.0" }
-pges-derive = { path = "../pges-derive", version = "0.1.0", optional = true }
-pges-postgres = { path = "../pges-postgres", version = "0.1.0" }
-pges-replication = { path = "../pges-replication", version = "0.1.0", default-features = false, optional = true }
-pges-sequencer = { path = "../pges-sequencer", version = "0.1.0", default-features = false, optional = true }
-pges-subscribe = { path = "../pges-subscribe", version = "0.1.0", default-features = false, optional = true }
+pges-core-dep = { package = "pges-core", path = "../pges-core", version = "=0.1.0" }
+pges-derive = { path = "../pges-derive", version = "=0.1.0", optional = true }
+pges-postgres = { path = "../pges-postgres", version = "=0.1.0" }
+pges-replication = { path = "../pges-replication", version = "=0.1.0", default-features = false, optional = true }
+pges-sequencer = { path = "../pges-sequencer", version = "=0.1.0", default-features = false, optional = true }
+pges-subscribe = { path = "../pges-subscribe", version = "=0.1.0", default-features = false, optional = true }
 
 [dev-dependencies]
 anyhow = "1.0.105"
