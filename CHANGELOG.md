@@ -6,6 +6,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 
 ## [Unreleased]
 
+### Added
+
+- `pges-testing`: `replica::Pair::start_synchronous`, a production-like primary with a synchronous standby.
+- `DbError::outcome_unknown`: whether a failed operation may still have taken effect, because its connection
+  ended. An append retried after such an error must reuse its commit id.
+
 ### Fixed
 
 - The logical source no longer sequences a commit before it is visible on the primary. A writer waiting for
@@ -14,10 +20,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 - Subscriptions and backfills no longer skip a log row whose commit is missing for no known reason. They read
   the page again until the commit is visible and fail with `Corrupt` after 10 s. Listed reads now check
   `deleted_commits` like store-wide reads.
-
-### Added
-
-- `pges-testing`: `replica::Pair::start_synchronous`, a production-like primary with a synchronous standby.
+- An append or `append_many` whose backend is terminated or shut down (SQLSTATE 57P01-57P03, class 08) is
+  retried once with the same commit id, as after a lost connection, instead of failing.
 
 ## [0.1.0] - 2026-11-28
 

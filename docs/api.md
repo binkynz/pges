@@ -822,11 +822,16 @@ pub enum AppendError {
 
 pub struct DbError { /* opaque */ }
 impl DbError {
-    pub fn is_retryable(&self) -> bool;  // serialization failure, deadlock, connection loss, shutdown
-    pub fn code(&self) -> Option<String>; // SQLSTATE
+    pub fn is_retryable(&self) -> bool;    // serialization failure or deadlock (rolled back), or outcome_unknown
+    pub fn outcome_unknown(&self) -> bool; // the connection ended: lost, or a FATAL 57P01-57P03 or class 08
+    pub fn code(&self) -> Option<String>;  // SQLSTATE
 }
 impl std::error::Error for DbError {}    // source() exposes the driver error without naming its type
 ```
+
+An error with `outcome_unknown()` may hide a commit. An append outside a unit of work is retried once
+after it, with the same commit id. To retry an append yourself, give it a commit id with `.commit_id(..)` and
+reuse it, so a first attempt that committed comes back as `Deduplicated`.
 
 An append that fails writes nothing: `Conflict`, `CategoryMismatch`, `StreamDeleted` and the other "no row"
 outcomes are classified after the statement wrote no row.

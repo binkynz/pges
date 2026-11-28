@@ -12,20 +12,26 @@ pub struct DbError {
 }
 
 impl DbError {
-    /// Whether running the operation again may succeed: a serialization failure, a deadlock, a lost
-    /// connection or a server shutting down.
+    /// Whether running the operation again may succeed: a serialization failure or a deadlock (40001,
+    /// 40P01), which rolled the operation back, or an error for which [`DbError::outcome_unknown`] is true.
     pub fn is_retryable(&self) -> bool {
-        if is_connection_loss(&self.source) {
+        if self.outcome_unknown() {
             return true;
         }
 
-        match sqlstate(&self.source).as_deref() {
-            Some(code) => {
-                matches!(code, "40001" | "40P01" | "57P01" | "57P02" | "57P03")
-                    || code.starts_with("08")
-            }
-            None => false,
-        }
+        matches!(sqlstate(&self.source).as_deref(), Some("40001" | "40P01"))
+    }
+
+    /// Whether the operation may have taken effect although it failed: the connection ended while it ran.
+    /// It was lost, or the server closed it with a FATAL error: a shutdown or termination (57P01, 57P02,
+    /// 57P03) or a connection exception (class 08).
+    ///
+    /// The crate retries an append outside a unit of work once after such an error, with the same commit id.
+    /// To retry it yourself, give it a commit id with [`crate::append::Append::commit_id`] up front and reuse
+    /// it: an append whose first attempt committed then returns its result as
+    /// [`crate::append::Outcome::Deduplicated`] instead of appending again.
+    pub fn outcome_unknown(&self) -> bool {
+        is_connection_loss(&self.source)
     }
 
     /// The SQLSTATE code the server reported, if the error came from the server.
@@ -99,14 +105,18 @@ pub(crate) fn sqlstate(error: &sqlx::Error) -> Option<String> {
         .map(|code| code.into_owned())
 }
 
+/// Whether the connection ended under the statement. The driver reports a FATAL error the server sends
+/// before closing the connection as a database error, so those SQLSTATEs count too.
 pub(crate) fn is_connection_loss(error: &sqlx::Error) -> bool {
-    matches!(
-        error,
+    match error {
         sqlx::Error::Io(_)
-            | sqlx::Error::Tls(_)
-            | sqlx::Error::Protocol(_)
-            | sqlx::Error::WorkerCrashed
-    )
+        | sqlx::Error::Tls(_)
+        | sqlx::Error::Protocol(_)
+        | sqlx::Error::WorkerCrashed => true,
+        _ => sqlstate(error).is_some_and(|code| {
+            matches!(code.as_str(), "57P01" | "57P02" | "57P03") || code.starts_with("08")
+        }),
+    }
 }
 
 /// The name of the constraint a database error names, if any.

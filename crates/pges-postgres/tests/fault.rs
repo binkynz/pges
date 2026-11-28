@@ -479,3 +479,80 @@ fn commit_id_ahead(offset: Duration) -> commit::CommitId {
 
     commit::CommitId::from_uuid(uuid::Uuid::new_v7(ts)).unwrap()
 }
+
+/// The backend of the one session of the test's database waiting for a lock.
+async fn lock_waiter(pool: &PgPool) -> Result<i32> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let pid: Option<i32> = sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_optional(pool)
+        .await?;
+        if let Some(pid) = pid {
+            return Ok(pid);
+        }
+        if tokio::time::Instant::now() > deadline {
+            bail!("the append never waited for the lock");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// An append's backend is terminated (SQLSTATE 57P01, a FATAL error the driver reports as a database error)
+/// while it waits for a stream's row lock, so nothing was written. The crate retries on a new connection, as
+/// for a lost connection, and the retry appends; both a single append and a batch.
+#[tokio::test]
+async fn appends_whose_backend_is_terminated_are_retried() -> Result<()> {
+    let f = Fixture::new().await?;
+    let single = stream::StreamId::new_v7();
+    let batch = stream::StreamId::new_v7();
+    for id in [single, batch] {
+        f.store
+            .append(
+                id,
+                version::ExpectedVersion::NoStream,
+                &[JobEvent::created("a")],
+            )
+            .await?;
+    }
+
+    for id in [single, batch] {
+        let mut holder = f.db.connect().await?;
+        let mut tx = holder.begin().await?;
+        sqlx::query("SELECT 1 FROM es.streams WHERE stream_id = $1 FOR UPDATE")
+            .bind(id.as_uuid())
+            .execute(&mut *tx)
+            .await?;
+        let s = f.store.clone();
+        let appending = tokio::spawn(async move {
+            let events = [JobEvent::assigned()];
+            let expected = version::ExpectedVersion::Exact(v(1));
+            if id == single {
+                s.append(id, expected, &events).await
+            } else {
+                let mut results = s
+                    .append_many([append::AppendEntry::new(id, expected, &events)])
+                    .await?;
+                Ok(results.remove(0))
+            }
+        });
+
+        let pid = lock_waiter(&f.pool).await?;
+        let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 10000)")
+            .bind(pid)
+            .fetch_one(&f.pool)
+            .await?;
+        assert!(terminated);
+        tx.rollback().await?;
+
+        let result = appending.await??;
+        assert_eq!(result.outcome, append::Outcome::Appended);
+        assert_eq!(result.versions, v(2)..=v(2));
+        assert_eq!(commits_of(&f.pool, id).await?, 2);
+        holder.close().await?;
+    }
+
+    f.finish().await
+}
