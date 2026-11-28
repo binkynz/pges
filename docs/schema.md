@@ -98,7 +98,7 @@ types travel inside the payload frame instead, and subscribers filter after deco
 | `commits` | append path | one row per append, LIST(category) → RANGE(commit_id) | the events |
 | `log` | sequencer | one row per commit, RANGE(last_position) | store order |
 | `pending` | append path, sequencer | queue, outbox stores only | drained by the sequencer |
-| `deleted_commits` | `delete_stream`, retention | one row per deleted commit, key (`category_id`, `commit_id`) | lets reads tell a deleted commit's log row from corruption; retention forgets the rows whose log rows its horizon covers when it drops a leaf (Partition maintenance, retention step 2) |
+| `deleted_commits` | `delete_stream`, retention | one row per deleted commit, key (`category_id`, `commit_id`) | lets reads tell a deleted commit's log row from corruption; retention forgets the rows whose log rows its horizon covers when it drops a leaf (Partition maintenance, retention step 4) |
 | `snapshots` | append path (`snapshot_after`), `save_snapshot` | latest per stream, HASH(`stream_partitions`) | upserted |
 | `subscriptions` | subscribers | one row per shard (one, shard 0, for an unsharded subscription) | cursor, lease, fence, definition (categories, number of shards), `skip_through` (`Start::Retained`: the greater of the head and the highest horizon at creation; 0 otherwise); rows with `shard >= shards` are retired |
 | `subscription_members` | sharded subscriptions | one row per running instance | liveness, for each instance's fair share of the shards |
@@ -655,7 +655,7 @@ in `postgresql.conf`, which non-superusers cannot read; a value above `max_txn_a
 - `deleted_commits` is keyed like `commits`, by category and commit id, so caller-chosen commit ids reused in
   two categories cannot collide. Its rows are about 44 bytes and hold no payload. Retention deletes them when
   it drops the leaf that held the commits, once its horizon covers their log rows (Partition maintenance,
-  retention step 2). A deleted commit sequenced after that, with a log row below a later scan start, stays
+  retention step 4). A deleted commit sequenced after that, with a log row below a later scan start, stays
   recorded (not yet addressed).
 
 ### Read a category from a cursor
@@ -1556,14 +1556,24 @@ matching CHECK constraint lets it skip the validation scan. Each attach still in
      range and the scan would add rows the scan treats as being in commit order, and `next_scan_from` could
      land past rows of commits that stay. One that commits after the snapshot only adds rows past the log
      tail, which this scan does not see and the next run covers.
-  2. In one transaction: `crates/pges-postgres/sql/retention/halted.sql` again (`SequencerHalted`), the policy
-     check, then the floors and the horizon. The policy check reports at most `REPORTED_STREAMS` (100)
-     streams. Window looks for long-lived streams (`crates/pges-postgres/sql/retention/live_streams.sql`,
+  2. In one transaction: `crates/pges-postgres/sql/retention/halted.sql` again (`SequencerHalted`), then the
+     policy check. The policy check reports at most `REPORTED_STREAMS` (100) streams. Window looks for long-lived streams (`crates/pges-postgres/sql/retention/live_streams.sql`,
      `LiveStreams`); SnapshotAndTruncate for streams without a snapshot at or above their last version in the
      leaf (`crates/pges-postgres/sql/retention/missing_snapshots.sql`, `MissingSnapshots`). Any row refuses
-     the leaf. Otherwise, for both policies, each stream's floor is raised to its last version in the leaf
-     (`crates/pges-postgres/sql/retention/raise_floors.sql`), and the category's horizon to the scan's horizon
-     and its start position to least(the new horizon, `first_kept - 1`)
+     the leaf.
+  3. The floors, for both policies: each stream's floor is raised to its last version in the leaf
+     (`crates/pges-postgres/sql/retention/raise_floors.sql`), 1000 streams per transaction, in stream id
+     order. Each batch locks its streams' rows in stream id order before it updates them, as `append_many`
+     does, so the two cannot deadlock, and an append waits for one batch at most, not for the whole leaf.
+     The leaf is closed (its bound is past `max_txn_age` and the skew), so its set of streams does not
+     change between batches, and the batches cover all of them.
+
+     A floor raised before the leaf is dropped is safe. It only refuses reads of versions that are about to
+     go. Under SnapshotAndTruncate, the check just found a snapshot at or above each new floor, and a stored
+     snapshot never goes down, so `load_snapshotted` still works. A run that stops after the floors raises
+     them again next time; the statement skips floors already raised.
+  4. In one transaction: `halted.sql` again (`SequencerHalted`), then the horizon. The category's horizon is
+     raised to the scan's horizon and its start position to least(the new horizon, `first_kept - 1`)
      (`crates/pges-postgres/sql/retention/raise_horizon.sql`; a NULL horizon leaves both). Both only rise.
 
      The two differ when a commit past the leaf's bound committed before the leaf's last commit: its
@@ -1577,19 +1587,25 @@ matching CHECK constraint lets it skip the validation scan. Each attach still in
      they cost O(leaf streams) and never rely on their LIMIT stopping early: a droppable leaf has no such
      stream, and as joins they merged against every `streams` (or `snapshots`) partition (196 s per leaf at
      100M). `missing_snapshots.sql` probes `snapshots` first and `streams` only for streams without one.
-     `raise_floors.sql` runs between `crates/pges-postgres/sql/retention/probe_joins.sql` and
-     `crates/pges-postgres/sql/retention/plan_joins.sql` (`SET LOCAL enable_hashjoin`/`enable_mergejoin` off,
-     then back to `DEFAULT`), so it updates each stream through its key; a hash join read every `streams`
-     partition (43 s per leaf at 100M, 4.2 s against 0.5 s at 10M). The plan relies on realistic `streams`
-     statistics: if `streams` is estimated at only a few thousand rows, the planner puts it on the outer side
-     of the nested loop (O(streams × leaf streams)). In the same transaction,
+     Each `raise_floors.sql` batch runs after `crates/pges-postgres/sql/retention/probe_joins.sql`
+     (`SET LOCAL enable_hashjoin`/`enable_mergejoin` off, until the batch commits), so it updates each stream
+     through its key; a hash join read every `streams` partition (43 s per leaf at 100M, 4.2 s against 0.5 s
+     at 10M). A batch reads its part of the leaf through the leaf's `(stream_id, last_version)` index. The
+     plan relies on realistic `streams` statistics: if `streams` is estimated at only a few thousand rows,
+     the planner puts it on the outer side of the nested loop (O(streams × leaf streams)). In the horizon's
+     transaction,
      `crates/pges-postgres/sql/retention/forget_deleted.sql` deletes the category's `deleted_commits` rows
      with a commit id below the leaf's upper bound whose log row lies in (`retention_scan_from`, the new
      horizon]. Once the horizon commits, no store-wide read reaches those log rows, except one started at
      `Start::Retained`, which skips missing commits at or below their category's horizon without consulting
      `deleted_commits`. A deleted commit whose log row is not written yet stays recorded, because that row
      may land above the horizon.
-  3. Detach without blocking writers, then drop, then raise the scan start (only when `next_scan_from` is not
+
+     A row lock that stays held past the session's `lock_timeout` (1 s), or a deadlock, in steps 3 or 4
+     refuses the leaf with `Busy`. A long writer transaction on one of the leaf's streams then delays only
+     that category; the run goes on with the next category and the log partitions. The next run tries the
+     leaf again.
+  5. Detach without blocking writers, then drop, then raise the scan start (only when `next_scan_from` is not
      null): `crates/pges-postgres/sql/partition/detach_pending.sql` (no row: already detached),
      `crates/pges-postgres/sql/partition/detach_concurrently.sql`
      (`crates/pges-postgres/sql/partition/detach_finalize.sql` if the detach is pending),

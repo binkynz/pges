@@ -1019,6 +1019,203 @@ async fn a_run_interrupted_before_the_drop_is_finished_by_the_next() -> Result<(
     f.finish().await
 }
 
+/// A writer that holds a stream's row for longer than the maintenance session's lock wait refuses that
+/// stream's leaf, and only it: the run goes on with the next category and the log partitions, and the next
+/// run drops the leaf.
+#[tokio::test]
+async fn a_stream_locked_by_a_writer_refuses_only_its_leaf() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    f.window(7 * DAY).await?;
+    f.admin
+        .set_retention(
+            common::ORDERS,
+            retention::Retention::Window {
+                keep: 7 * DAY,
+                then: retention::AfterWindow::Drop,
+            },
+        )
+        .await?;
+    let mut conn = f.db.connect().await?;
+    pges_testing::create_log_partition(&mut conn, &STORE_NAME, 1).await?;
+    pges_testing::create_log_partition(&mut conn, &STORE_NAME, 2).await?;
+    // The order takes log partition 0's last position, the job the first of partition 1.
+    let at = f.id_at(3, 2).await?;
+    f.order(stream::StreamId::new_v7(), at).await?;
+    f.sequence_from(99_999_999).await?;
+    let job = stream::StreamId::new_v7();
+    let at = f.id_at(3, 3).await?;
+    f.job(
+        job,
+        version::ExpectedVersion::NoStream,
+        at,
+        JobEvent::created("old"),
+    )
+    .await?;
+    f.sequence().await?;
+    let (jobs_leaf, orders_leaf) = (f.leaf(3).await?, f.leaf(3).await?.replace("jobs", "orders"));
+
+    // A unit of work on the stream, as long as the store allows.
+    let mut writer = f.pool.begin().await?;
+    sqlx::query("SELECT 1 FROM es.streams WHERE stream_id = $1 FOR NO KEY UPDATE")
+        .bind(job.as_uuid())
+        .execute(&mut *writer)
+        .await?;
+    let report = f.apply().await?;
+    assert_eq!(
+        refused(&report),
+        [(
+            "jobs".into(),
+            Some(jobs_leaf.clone()),
+            retention::RefusalReason::Busy
+        )],
+        "{report:?}"
+    );
+    assert!(f.exists(&jobs_leaf).await?);
+    assert_eq!(f.horizon("jobs").await?, (0, 0));
+    assert!(
+        dropped(&report).contains(&orders_leaf.as_str()),
+        "{report:?}"
+    );
+    assert_eq!(report.log_partitions, ["log_0000"], "{report:?}");
+    writer.rollback().await?;
+
+    let report = f.apply().await?;
+    assert!(report.refused.is_empty(), "{report:?}");
+    assert!(dropped(&report).contains(&jobs_leaf.as_str()), "{report:?}");
+    assert!(!f.exists(&jobs_leaf).await?);
+
+    f.finish().await
+}
+
+/// Waits until the backend `pid` (any backend of the test's database, if `None`) waits for a lock that
+/// `holder` holds.
+async fn wait_blocked(pool: &PgPool, pid: Option<i32>, holder: i32, what: &str) -> Result<()> {
+    for _ in 0..1000 {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                            WHERE datname = current_database() AND pid = coalesce($1, pid)
+                              AND $2 = ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(pid)
+        .bind(holder)
+        .fetch_one(pool)
+        .await?;
+        if blocked {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    panic!("{what}")
+}
+
+/// Retention raises floors in stream id order, the order `append_many` locks streams in, so the two never
+/// wait on each other in opposite orders. Here retention waits for the newest of the leaf's streams, held by
+/// another writer: it holds every other stream of the leaf by then. A batch on the oldest and the newest
+/// stream queues behind it, and once the writer ends, both finish.
+#[tokio::test]
+async fn floors_are_raised_in_the_lock_order_of_append_many() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    let mut streams = Vec::new();
+    for day in 1..=24 {
+        let id = stream::StreamId::new_v7();
+        let at = f.id_at(3, day).await?;
+        f.job(
+            id,
+            version::ExpectedVersion::NoStream,
+            at,
+            JobEvent::created("old"),
+        )
+        .await?;
+        streams.push(id);
+    }
+    streams.sort_by_key(|id| id.as_uuid());
+    let (first, last) = (streams[0], streams[streams.len() - 1]);
+    let leaf = pges_postgres::sql::template::Values::new()
+        .store(&STORE_NAME)
+        .ident(
+            pges_postgres::sql::template::IdentPlaceholder::Leaf,
+            &pges_postgres::sql::template::Ident::new(f.leaf(3).await?).unwrap(),
+        );
+    let raise_floors = pges_postgres::sql::statement::RAISE_FLOORS.render(&leaf);
+
+    let mut writer = f.db.connect().await?;
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut writer)
+        .await?;
+    writer.execute("BEGIN").await?;
+    sqlx::query("SELECT 1 FROM es.streams WHERE stream_id = $1 FOR UPDATE")
+        .bind(last.as_uuid())
+        .execute(&mut writer)
+        .await?;
+
+    let mut retention = f.db.connect().await?;
+    let retention_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut retention)
+        .await?;
+    let raising = tokio::spawn(async move {
+        retention.execute("BEGIN").await?;
+        retention
+            .execute(pges_postgres::sql::statement::PROBE_JOINS.sql())
+            .await?;
+        let raised: (i64, i64, Option<Uuid>) = sqlx::query_as(sqlx::AssertSqlSafe(raise_floors))
+            .bind(Uuid::nil())
+            .bind(1_000_i64)
+            .fetch_one(&mut retention)
+            .await?;
+        retention.execute("COMMIT").await?;
+        anyhow::Ok(raised)
+    });
+    wait_blocked(
+        &f.pool,
+        Some(retention_pid),
+        writer_pid,
+        "retention never waited for the writer",
+    )
+    .await?;
+
+    let free: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT stream_id FROM es.streams WHERE stream_id = ANY($1) FOR NO KEY UPDATE SKIP LOCKED",
+    )
+    .bind(
+        streams[..streams.len() - 1]
+            .iter()
+            .map(|id| id.as_uuid())
+            .collect::<Vec<_>>(),
+    )
+    .fetch_all(&f.pool)
+    .await?;
+    assert!(free.is_empty(), "retention had not locked {free:?} yet");
+
+    let batch = {
+        let store = f.store.clone();
+        tokio::spawn(async move {
+            let events = [JobEvent::assigned()];
+            store
+                .append_many([
+                    append::AppendEntry::new(last, version::ExpectedVersion::Any, &events),
+                    append::AppendEntry::new(first, version::ExpectedVersion::Any, &events),
+                ])
+                .await
+        })
+    };
+    wait_blocked(
+        &f.pool,
+        None,
+        retention_pid,
+        "the batch never waited for retention",
+    )
+    .await?;
+
+    writer.execute("COMMIT").await?;
+    let (covered, raised, _) = raising.await??;
+    assert_eq!((covered, raised), (24, 24));
+    let appended = batch.await?;
+    assert!(appended.is_ok(), "{appended:?}");
+
+    f.finish().await
+}
+
 /// Retention allows for the skew the store records, not a default of its own: while the store lets
 /// writers append commits months in the past, a leaf from three months ago is not past retention.
 #[tokio::test]

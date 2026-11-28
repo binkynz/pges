@@ -141,16 +141,19 @@ async fn floors_are_raised_stream_by_stream() -> Result<()> {
     let mut f = Fixture::new().await?;
     let sql = statement::RAISE_FLOORS.render(&f.leaf);
 
+    let explain = format!("EXPLAIN {sql}");
+    let explain = || {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(explain.as_str()))
+            .bind(Uuid::nil())
+            .bind(FLOOR_BATCH)
+    };
+
     let mut tx = f.conn.begin().await?;
     tx.execute("SET LOCAL enable_nestloop = off").await?;
-    let unprobed: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {sql}")))
-        .fetch_all(&mut *tx)
-        .await?;
+    let unprobed: Vec<String> = explain().fetch_all(&mut *tx).await?;
     tx.execute("SET LOCAL enable_nestloop = on").await?;
     tx.execute(statement::PROBE_JOINS.sql()).await?;
-    let probed: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {sql}")))
-        .fetch_all(&mut *tx)
-        .await?;
+    let probed: Vec<String> = explain().fetch_all(&mut *tx).await?;
     tx.execute(statement::PLAN_JOINS.sql()).await?;
     let restored: Vec<String> = sqlx::query_scalar("SHOW enable_hashjoin")
         .fetch_all(&mut *tx)
@@ -394,13 +397,15 @@ impl Fixture {
             let rows: Vec<Uuid> = query.fetch_all(&mut *tx).await?;
             answers.missing.push(rows);
         }
-        if !old {
+        let updated = if old {
+            sqlx::query(sqlx::AssertSqlSafe(&*floors))
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+        } else {
             tx.execute(statement::PROBE_JOINS.sql()).await?;
-        }
-        let updated = sqlx::query(sqlx::AssertSqlSafe(&*floors))
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+            raise_floors_in_batches(&mut tx, &floors).await?
+        };
         let after: Vec<(Uuid, i64)> =
             sqlx::query_as("SELECT stream_id, floor_version FROM es.streams ORDER BY stream_id")
                 .fetch_all(&mut *tx)
@@ -409,6 +414,29 @@ impl Fixture {
         tx.rollback().await?;
 
         Ok(answers)
+    }
+}
+
+/// Streams per batch in the plan tests: the leaf's 900 streams take several batches, the last one partial.
+const FLOOR_BATCH: i64 = 128;
+
+/// Runs `retention/raise_floors.sql` (`sql`) batch after batch as retention does, and returns the floors
+/// it raised.
+async fn raise_floors_in_batches(conn: &mut PgConnection, sql: &str) -> Result<u64> {
+    let mut from = Uuid::nil();
+    let mut raised = 0;
+    loop {
+        let (streams, batch, last): (i64, i64, Option<Uuid>) =
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(from)
+                .bind(FLOOR_BATCH)
+                .fetch_one(&mut *conn)
+                .await?;
+        raised += u64::try_from(batch)?;
+        match last {
+            Some(last) if streams == FLOOR_BATCH => from = Uuid::from_u128(last.as_u128() + 1),
+            _ => return Ok(raised),
+        }
     }
 }
 
@@ -481,6 +509,34 @@ async fn the_statements_answer_as_before_under_every_plan() -> Result<()> {
             "after, {plan}"
         );
     }
+
+    f.finish().await
+}
+
+/// A batch of floors that covers part of a large leaf reads that part through the leaf's
+/// `(stream_id, last_version)` index: a sequential scan would read the whole leaf once per batch.
+#[tokio::test]
+async fn a_batch_of_floors_reads_its_part_of_the_leaf() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    f.histories().await?;
+    let sql = statement::RAISE_FLOORS.render(&f.leaf);
+
+    let mut tx = f.conn.begin().await?;
+    tx.execute(statement::PROBE_JOINS.sql()).await?;
+    let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {sql}")))
+        .bind(Uuid::nil())
+        .bind(FLOOR_BATCH)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.rollback().await?;
+
+    let plan = text(&plan);
+    let leaf = &f.leaf_name;
+    assert!(
+        plan.contains(&format!("Index Only Scan using {leaf}_s on {leaf}")),
+        "{plan}"
+    );
+    assert!(!plan.contains(&format!("Seq Scan on {leaf}")), "{plan}");
 
     f.finish().await
 }

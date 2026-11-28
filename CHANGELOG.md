@@ -35,6 +35,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   events and the snapshot in one transaction. Before, the events could commit while the snapshot failed.
 - An append or `append_many` whose backend is terminated or shut down (SQLSTATE 57P01-57P03, class 08) is
   retried once with the same commit id, as after a lost connection, instead of failing.
+- `Admin::apply_retention` raises stream floors in short transactions of 1000 streams, in stream id order.
+  Appends to a leaf's streams no longer wait for the whole leaf, and retention no longer deadlocks with
+  `append_many`.
+- A row lock held past retention's one-second lock wait, such as a long unit of work on one of a leaf's
+  streams, now refuses that leaf with the new `RefusalReason::Busy`. The run goes on with the other
+  categories and the log partitions instead of failing.
 
 ## [0.1.0] - 2026-11-28
 

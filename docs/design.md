@@ -1577,10 +1577,11 @@ the halt, 43 recovered, 335 after.
     (Retention, above: "never drop by time alone"). SnapshotAndTruncate needs a snapshot of any state
     version at or after each such stream's last version in the leaf.
   - Window raises `floor_version` too, not only SnapshotAndTruncate, so reads of a stream whose commits were
-    dropped fail with `Truncated` instead of returning part of it. It costs one UPDATE per leaf.
+    dropped fail with `Truncated` instead of returning part of it.
   - Leaves go per category, oldest first, stopping at the first refusal: drop leftovers of an interrupted
-    run, find the stop position with one index scan, scan, record floors and horizon in one transaction
-    (after rechecking `halted`), detach concurrently (or `FINALIZE`), drop, and only then raise
+    run, find the stop position with one index scan, scan, check the policy, raise the floors in batches of
+    1000 streams in stream id order, record the horizon in one transaction (after rechecking `halted`),
+    detach concurrently (or `FINALIZE`), drop, and only then raise
     `retention_scan_from`. Raised before the drop, a run interrupted in between would see the leaf's commits
     as unsequenced and refuse the leaf forever, and `prune_log` could delete log rows of commits that still
     exist.
@@ -1979,9 +1980,13 @@ the halt, 43 recovered, 335 after.
     sorted, whatever the estimates, while a `count(*) = 0` anti-join could still become a nested loop.
   - The policy checks probe each of the leaf's streams with `LATERAL (… LIMIT 1)`. The order is fixed
     whatever the statistics; the price is a serial plan, latency-bound on a cold cache.
-  - `raise_floors` keeps one `UPDATE … FROM` under scoped `SET LOCAL enable_hashjoin/enable_mergejoin = off`
-    (reset right after), rather than a PL/pgSQL loop, a `ctid` join or `= ANY(array)`, which were slower or
-    fragile. Its join order can still invert under skewed statistics (a known limit).
+  - `raise_floors` is one `UPDATE … FROM` per batch of streams under `SET LOCAL
+    enable_hashjoin/enable_mergejoin = off`, rather than a PL/pgSQL loop, a `ctid` join or `= ANY(array)`,
+    which were slower or fragile. Its join order can still invert under skewed statistics (a known limit).
+  - Floors are raised in batches, each its own transaction, before the horizon's transaction. An append
+    then waits for one batch at most, not for the whole leaf. Batches lock in stream id order, as
+    `append_many` does, so the two cannot deadlock. A writer that holds a row past the 1 s `lock_timeout`
+    refuses only that leaf (`Busy`), not the whole run.
   - Admin sessions run with `jit = off`: JIT never pays off for maintenance statements, and compiled
     retention's per-stream loops for 0.6–0.8 s per statement.
   - The freeze is a separate call, not part of `maintain`, which must stay cheap so leaves are always created
