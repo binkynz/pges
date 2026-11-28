@@ -9,8 +9,17 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 ### Added
 
 - `pges-testing`: `replica::Pair::start_synchronous`, a production-like primary with a synchronous standby.
+- `Snapshotted::upcast_snapshot`: reads a snapshot of a lower state version, so raising `SNAPSHOT_VERSION`
+  does not strand streams that retention truncated. It defaults to ignoring the snapshot.
+- `RetentionConfig::snapshot_versions` (and `with_snapshot_version`): the lowest snapshot state version
+  snapshot-and-truncate retention counts for a category.
 - `DbError::outcome_unknown`: whether a failed operation may still have taken effect, because its connection
   ended. An append retried after such an error must reuse its commit id.
+
+### Changed
+
+- `load_snapshotted` of a truncated stream whose snapshot has another state version, not upcast, fails with
+  the new `LoadError::SnapshotStateVersion` instead of `ReadError::Truncated`.
 
 ### Fixed
 

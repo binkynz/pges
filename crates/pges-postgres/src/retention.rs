@@ -9,12 +9,12 @@
 //! The margins retention keeps come from the store's writer limits ([`limit`]), the same values appends
 //! and the sequencer's `resequence` use.
 
-use std::{fmt, time::Duration};
+use std::{collections::BTreeMap, fmt, num::NonZeroU16, time::Duration};
 
 use sqlx::{Connection, Executor, PgConnection, postgres::types::PgInterval};
 use uuid::Uuid;
 
-use pges_core::{category, position, stream};
+use pges_core::{aggregate, category, event, position, stream};
 
 use crate::{
     admin, catalog, error, ident, limit, lock,
@@ -97,7 +97,8 @@ impl admin::Admin {
     /// - for [`Retention::Window`], no stream with commits in it had a commit within `keep`: such a stream
     ///   is long-lived and would lose its start ([`Refusal::reason`] is [`RefusalReason::LiveStreams`]);
     /// - for [`Retention::SnapshotAndTruncate`], every stream with commits in it that is not deleted has a
-    ///   snapshot at or after its last version in the leaf ([`RefusalReason::MissingSnapshots`]).
+    ///   snapshot at or after its last version in the leaf ([`RefusalReason::MissingSnapshots`]), of at
+    ///   least the category's state version in [`RetentionConfig::snapshot_versions`], if it has one.
     ///
     /// Before the leaf is detached, the category's retention horizon is raised to the newest position in it,
     /// its start position to the position before the oldest commit that stays (or the horizon, if that is
@@ -168,6 +169,13 @@ pub enum Retention {
     },
     /// For long-lived streams: time leaves older than `keep` are dropped once every stream with commits in
     /// them has a snapshot at or after its last version there.
+    ///
+    /// A truncated stream loads only from its snapshot, so it fails to load while that snapshot is of a
+    /// state version the code cannot read. Before raising an aggregate's
+    /// [`aggregate::Snapshotted::SNAPSHOT_VERSION`], upcast the lower versions
+    /// ([`aggregate::Snapshotted::upcast_snapshot`]). Otherwise, once every writer runs the new version,
+    /// set it in [`RetentionConfig::snapshot_versions`] so retention counts only snapshots of that version,
+    /// and save one for every stream it already truncated.
     SnapshotAndTruncate {
         /// How long commits are kept.
         keep: Duration,
@@ -197,12 +205,27 @@ pub struct RetentionConfig {
     /// The roles that append. Each must have a `transaction_timeout` of at most the store's `max_txn_age`,
     /// set with `ALTER ROLE … SET` (optionally `IN DATABASE`) or `ALTER DATABASE … SET`.
     pub writer_roles: limit::WriterRoles,
+    /// The lowest snapshot state version that lets [`Retention::SnapshotAndTruncate`] truncate a stream of
+    /// the category. A category without an entry counts a snapshot of any state version. A stream whose
+    /// snapshot is older is reported in [`RefusalReason::MissingSnapshots`].
+    pub snapshot_versions: BTreeMap<category::CategoryName, NonZeroU16>,
 }
 
 impl RetentionConfig {
     /// Retention for writers in `writer_roles`.
     pub fn new(writer_roles: limit::WriterRoles) -> Self {
-        Self { writer_roles }
+        Self {
+            writer_roles,
+            snapshot_versions: BTreeMap::new(),
+        }
+    }
+
+    /// Counts only snapshots of at least `A`'s [`aggregate::Snapshotted::SNAPSHOT_VERSION`] in its category
+    /// ([`RetentionConfig::snapshot_versions`]).
+    pub fn with_snapshot_version<A: aggregate::Snapshotted>(mut self) -> Self {
+        self.snapshot_versions
+            .insert(<A::Event as event::Event>::CATEGORY, A::SNAPSHOT_VERSION);
+        self
     }
 }
 
@@ -254,7 +277,8 @@ pub struct Refusal {
 pub enum RefusalReason {
     /// Some commits of the leaf have not been sequenced yet.
     NotSequenced,
-    /// Streams with commits in the leaf have no snapshot at or after their last version there (up to
+    /// Streams with commits in the leaf have no snapshot at or after their last version there, or only one
+    /// of a state version below the category's in [`RetentionConfig::snapshot_versions`] (up to
     /// [`REPORTED_STREAMS`] of them). Save snapshots of them, delete them, or wait for them to be loaded
     /// with [`store::Store::load_snapshotted`].
     MissingSnapshots(Vec<stream::StreamId>),
@@ -633,7 +657,12 @@ async fn apply_retention(
             (Some(RetentionCode::Forever), _) | (_, None) => continue,
             (Some(RetentionCode::WindowDrop), Some(keep)) => (keep, Policy::Window),
             (Some(RetentionCode::SnapshotAndTruncate), Some(keep)) => {
-                (keep, Policy::SnapshotAndTruncate)
+                let state_version = config
+                    .snapshot_versions
+                    .get(&category_name)
+                    .copied()
+                    .unwrap_or(NonZeroU16::MIN);
+                (keep, Policy::SnapshotAndTruncate { state_version })
             }
             (Some(RetentionCode::WindowArchive) | None, Some(_)) => {
                 report.refused.push(Refusal {
@@ -712,7 +741,10 @@ async fn apply_retention(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Policy {
     Window,
-    SnapshotAndTruncate,
+    /// Counts snapshots of at least `state_version`.
+    SnapshotAndTruncate {
+        state_version: NonZeroU16,
+    },
 }
 
 /// What [`retire_leaf`] needs besides the leaf.
@@ -761,8 +793,9 @@ async fn retire_leaf(
             let streams = live_streams(&mut tx, &leaf_values, retire.retain_for).await?;
             (!streams.is_empty()).then_some(RefusalReason::LiveStreams(streams))
         }
-        Policy::SnapshotAndTruncate => {
-            let streams = missing_snapshots(&mut tx, &leaf_values, category.id).await?;
+        Policy::SnapshotAndTruncate { state_version } => {
+            let streams =
+                missing_snapshots(&mut tx, &leaf_values, category.id, state_version).await?;
             (!streams.is_empty()).then_some(RefusalReason::MissingSnapshots(streams))
         }
     };
@@ -935,17 +968,19 @@ async fn live_streams(
         .collect())
 }
 
-/// Streams with commits in the leaf that are not deleted and have no snapshot at or after their last version
-/// in it.
+/// Streams with commits in the leaf that are not deleted and have no snapshot of at least `state_version` at
+/// or after their last version in it.
 async fn missing_snapshots(
     conn: &mut PgConnection,
     leaf_values: &template::Values,
     category_id: category::CategoryId,
+    state_version: NonZeroU16,
 ) -> Result<Vec<stream::StreamId>, sqlx::Error> {
     let rows = statement::missing_snapshots::Query::render(leaf_values)
         .bind(statement::missing_snapshots::Params {
             category_id: category_id.get(),
             limit: i64::from(REPORTED_STREAMS),
+            state_version: i32::from(state_version.get()),
         })
         .fetch_all(&mut *conn)
         .await?;

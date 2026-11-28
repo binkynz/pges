@@ -1250,6 +1250,7 @@ crate::typed_query! {
         params {
             category_id: i32,
             limit: i64,
+            state_version: i32,
         },
         row {
             stream_id: Uuid,

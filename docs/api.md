@@ -408,9 +408,11 @@ pub trait Aggregate: Default + Send + Sync + 'static {
 }
 
 pub trait Snapshotted: Aggregate + Serialize + DeserializeOwned {
-    /// Bump when the snapshot shape changes; snapshots of another version are then ignored.
+    /// Bump when the snapshot shape changes; lower versions go through upcast_snapshot, others are ignored.
     const SNAPSHOT_VERSION: NonZeroU16;  // stored in snapshots.state_version (int4)
     fn policy() -> SnapshotPolicy { SnapshotPolicy::Manual }   // or EveryN(n)
+    fn upcast_snapshot<'de, D: Deserializer<'de>>(state_version: NonZeroU16, state: D)
+        -> Result<Option<Self>, D::Error> { Ok(None) }   // a lower state version's snapshot; None ignores it
 }
 ```
 
@@ -669,7 +671,9 @@ not own `pges` can create stores in the schema the owner migrated; call it only 
                                                   // may carry a destination
 #[non_exhaustive] pub struct RetentionConfig {    // RetentionConfig::new(WriterRoles)
     pub writer_roles: limit::WriterRoles,         // each needs a transaction_timeout of at most the
-}                                                 // store's max_txn_age
+                                                  // store's max_txn_age
+    pub snapshot_versions: BTreeMap<CategoryName, NonZeroU16>,  // lowest state version SnapshotAndTruncate
+}                                                 // counts; none: any. .with_snapshot_version::<A>()
 #[non_exhaustive] pub struct RetentionReport {
     pub dropped: Vec<DroppedLeaf>,                // { category: CategoryName, leaf: PartitionName,
                                                   //   horizon: Position, start: Position }
@@ -2065,7 +2069,7 @@ They are ordinary subscribers, so they get leases, checkpoints and backfills for
 | Payload frame | `commits.format`, `snapshots.format` | readers support every format ever written. Writers switch to a new format only via `StoreConfig::write_format`, after all readers are upgraded |
 | Event schemas | per event, inside the frame | additive, defaulted fields need no bump. Anything else, including a codec change, bumps `version` and adds an upcaster. Type names never change |
 | New event types and versions | writers | a writer may emit a new type or a new version only after every reader understands it, or after readers use `OnUnknown::Skip`; the same rule as the frame format |
-| Snapshots | `snapshots.state_version` | a mismatch with `Snapshotted::SNAPSHOT_VERSION` means the snapshot is ignored and rebuilt by replay |
+| Snapshots | `snapshots.state_version` | a lower state version goes through `Snapshotted::upcast_snapshot`; one not upcast, or a higher one, is ignored and the state rebuilt by replay. A stream truncated by `SnapshotAndTruncate` cannot be replayed: its load fails with `LoadError::SnapshotStateVersion`. So before raising `SNAPSHOT_VERSION` for such a category, upcast the lower versions, or, once every writer runs the new version, set it in `RetentionConfig::snapshot_versions` and save a snapshot of every truncated stream |
 | Projections | subscription name | the version is part of the name (`jobs-board.v3`); a new version is a blue/green rebuild or a field backfill. Changing the categories or the number of shards under the same name needs `.redefine(..)` |
 | Watch protocol | gRPC package | `pges.watch.v1`; fields and enum values are added under new numbers, never reused; breaking changes get `v2`, served side by side |
 | NOTIFY payload | first field of the `Notice` text | `1` today; a new shape is a new version; decoders reject unknown versions, and the subscriber just reads the log again |

@@ -11,7 +11,8 @@ use pges_core::{event, metadata, stream, version};
 use pges_postgres::{append, load, read, store};
 
 use common::{
-    BusyJob, BusyJobV2, Closed, Fixture, Job, JobEvent, NewerJobEvent, OrderEvent, Placed, v,
+    BusyJob, BusyJobV2, BusyJobV3, Closed, Fixture, Job, JobEvent, NewerJobEvent, OrderEvent,
+    Placed, v,
 };
 
 async fn read_all<E: event::Event>(
@@ -440,6 +441,64 @@ async fn a_snapshot_is_replaced_only_by_a_newer_or_a_higher_state_version() -> R
         .await?;
     let loaded = f.store.load_snapshotted::<BusyJobV2>(id).await?;
     assert_eq!((loaded.version(), loaded.state().events), (Some(v(4)), 4));
+    f.finish().await
+}
+
+/// A stream truncated up to a snapshot of state version 1 loads with an aggregate of state version 3 that
+/// upcasts it, which saves a snapshot of version 3. One of state version 2, which does not upcast, fails
+/// with `SnapshotStateVersion`, not with `Truncated`.
+#[tokio::test]
+async fn a_truncated_stream_loads_from_an_upcast_snapshot() -> Result<()> {
+    let f = Fixture::new().await?;
+    let id = stream::StreamId::new_v7();
+    let stored = |pool: sqlx::PgPool| async move {
+        sqlx::query_as::<_, (i32, i64)>(
+            "SELECT state_version, version FROM es.snapshots WHERE stream_id = $1",
+        )
+        .bind(id.as_uuid())
+        .fetch_one(&pool)
+        .await
+    };
+    f.store
+        .append(
+            id,
+            version::ExpectedVersion::NoStream,
+            &[
+                JobEvent::created("a"),
+                JobEvent::assigned(),
+                JobEvent::assigned(),
+            ],
+        )
+        .await?;
+    f.store.load_snapshotted::<BusyJob>(id).await?;
+    assert_eq!(stored(f.pool.clone()).await?, (1, 3));
+    sqlx::query("UPDATE es.streams SET floor_version = 3 WHERE stream_id = $1")
+        .bind(id.as_uuid())
+        .execute(&f.pool)
+        .await?;
+
+    let error = f.store.load_snapshotted::<BusyJobV2>(id).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            load::LoadError::SnapshotStateVersion { stream_id, stored, current }
+                if stream_id == id && stored.get() == 1 && current.get() == 2
+        ),
+        "{error:?}"
+    );
+
+    let loaded = f.store.load_snapshotted::<BusyJobV3>(id).await?;
+    assert_eq!((loaded.version(), loaded.state().count), (Some(v(3)), 3));
+    assert_eq!(
+        stored(f.pool.clone()).await?,
+        (3, 3),
+        "an upcast snapshot is saved again"
+    );
+    f.store
+        .append(id, loaded.expected(), &[JobEvent::assigned()])
+        .await?;
+    let loaded = f.store.load_snapshotted::<BusyJobV3>(id).await?;
+    assert_eq!((loaded.version(), loaded.state().count), (Some(v(4)), 4));
     f.finish().await
 }
 

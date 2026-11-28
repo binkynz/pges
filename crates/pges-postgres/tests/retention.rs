@@ -541,6 +541,61 @@ async fn snapshot_and_truncate_needs_a_snapshot_of_every_stream() -> Result<()> 
     f.finish().await
 }
 
+/// With a state version for the category in the config, a snapshot of a lower state version does not let
+/// retention truncate the stream: the code of that version could not load it afterwards. A snapshot of the
+/// configured version does.
+#[tokio::test]
+async fn snapshot_and_truncate_counts_only_snapshots_of_the_configured_state_version() -> Result<()>
+{
+    let mut f = Fixture::new().await?;
+    f.admin
+        .set_retention(
+            common::JOBS,
+            retention::Retention::SnapshotAndTruncate { keep: 7 * DAY },
+        )
+        .await?;
+    f.config = f
+        .config
+        .clone()
+        .with_snapshot_version::<common::BusyJobV2>();
+    let job = stream::StreamId::new_v7();
+    let at = f.id_at(3, 2).await?;
+    let created = f
+        .job(
+            job,
+            version::ExpectedVersion::NoStream,
+            at,
+            JobEvent::created("long"),
+        )
+        .await?;
+    let at = f.id_now();
+    f.job(job, created.expected(), at, JobEvent::assigned())
+        .await?;
+    f.sequence().await?;
+    let loaded = f.store.load_snapshotted::<Job>(job).await?;
+    f.store.save_snapshot(&loaded).await?;
+
+    let report = f.apply().await?;
+    assert!(report.dropped.is_empty(), "{report:?}");
+    assert_eq!(
+        refused(&report),
+        [(
+            "jobs".into(),
+            Some(f.leaf(3).await?),
+            retention::RefusalReason::MissingSnapshots(vec![job])
+        )]
+    );
+
+    let loaded = f.store.load_snapshotted::<common::BusyJobV2>(job).await?;
+    f.store.save_snapshot(&loaded).await?;
+    let report = f.apply().await?;
+    assert!(report.refused.is_empty(), "{report:?}");
+    assert_eq!(dropped(&report)[0], f.leaf(3).await?.as_str());
+    let loaded = f.store.load_snapshotted::<common::BusyJobV2>(job).await?;
+    assert_eq!((loaded.version(), loaded.state().events), (Some(v(2)), 2));
+    f.finish().await
+}
+
 #[tokio::test]
 async fn writer_roles_must_cap_their_transactions() -> Result<()> {
     let f = Fixture::new().await?;

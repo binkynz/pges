@@ -1,6 +1,6 @@
 //! Loading aggregates, with or without snapshots.
 
-use std::{collections::VecDeque, ops::RangeInclusive};
+use std::{cmp::Ordering, collections::VecDeque, num::NonZeroU16, ops::RangeInclusive};
 
 use uuid::Uuid;
 
@@ -26,6 +26,7 @@ impl store::Store {
 
         let start = Replay {
             state: A::default(),
+            origin: Origin::FirstVersion,
             from: version::Version::FIRST,
             commits: head.commits(),
             last_version: head.version,
@@ -38,37 +39,40 @@ impl store::Store {
 
     /// Loads an aggregate from its snapshot, then replays the events after it.
     ///
-    /// A snapshot written with another [`aggregate::Snapshotted::SNAPSHOT_VERSION`] is ignored and the
-    /// aggregate is rebuilt from the start. With [`aggregate::SnapshotPolicy::EveryN`], a load that replayed at
-    /// least `n` events saves a new snapshot.
+    /// A snapshot of a lower [`aggregate::Snapshotted::SNAPSHOT_VERSION`] goes through
+    /// [`aggregate::Snapshotted::upcast_snapshot`]. One it does not upcast, or of a higher state version, is
+    /// ignored and the aggregate is rebuilt from the start. With [`aggregate::SnapshotPolicy::EveryN`], a load
+    /// that replayed at least `n` events, or started from an upcast snapshot, saves a new snapshot.
     ///
     /// A stream that retention truncated loads from its snapshot, also one saved while the load runs. When
     /// retention truncates the stream above where the replay started, during the load, the load starts again
-    /// from the snapshot that truncation relied on. It fails with [`read::ReadError::Truncated`] only when
-    /// the stored snapshot is of another state version, or behind the floor, or when the stream was truncated
-    /// during each of several attempts in a row. A stream deleted during the load fails with
+    /// from the snapshot that truncation relied on. When its snapshot is of another state version and not
+    /// upcast, it fails with [`LoadError::SnapshotStateVersion`]. It fails with
+    /// [`read::ReadError::Truncated`] when the stored snapshot is behind the floor, or when the stream was
+    /// truncated during each of several attempts in a row. A stream deleted during the load fails with
     /// [`read::ReadError::StreamDeleted`].
     pub async fn load_snapshotted<A: aggregate::Snapshotted>(
         &self,
         stream_id: stream::StreamId,
     ) -> Result<Loaded<A>, LoadError> {
         let mut retries = 0;
-        let loaded = loop {
+        let (loaded, origin) = loop {
             let Some((category, start)) = start::<A>(self, stream_id, &mut retries).await? else {
                 return Ok(Loaded::new(stream_id));
             };
+            let origin = start.origin;
             match replay(self, category, stream_id, start).await {
                 // The start was at or above the floor, so retention raised the floor above it and dropped the
                 // versions after the start during the replay. It raises a floor only under a snapshot at or
                 // above it, and a stored snapshot's version never goes down: the next start finds that
                 // snapshot, or one newer.
                 Err(read::ReadError::Truncated { .. }) if retries < RETRIES => retries += 1,
-                result => break result?,
+                result => break (result?, origin),
             }
         };
 
         if let aggregate::SnapshotPolicy::EveryN(n) = A::policy()
-            && loaded.replayed >= u64::from(n.get())
+            && (loaded.replayed >= u64::from(n.get()) || origin == Origin::UpcastSnapshot)
         {
             self.save_snapshot(&loaded)
                 .await
@@ -198,7 +202,7 @@ pub enum LoadError {
     /// The stream's events could not be read.
     #[error(transparent)]
     Read(#[from] read::ReadError),
-    /// A snapshot with the current state version could not be decoded.
+    /// A snapshot of the current state version, or one being upcast, could not be decoded.
     #[error("could not decode the snapshot of stream {stream_id}: {source}")]
     SnapshotDecode {
         /// The stream.
@@ -209,6 +213,20 @@ pub enum LoadError {
     /// The snapshot the policy asked for could not be saved.
     #[error(transparent)]
     SnapshotSave(SnapshotError),
+    /// Retention truncated the stream, so it loads only from its snapshot, and the snapshot is of another
+    /// state version: a higher one, or a lower one that [`aggregate::Snapshotted::upcast_snapshot`] did not
+    /// upcast.
+    #[error(
+        "stream {stream_id} was truncated and its snapshot has state version {stored}, not {current}"
+    )]
+    SnapshotStateVersion {
+        /// The stream.
+        stream_id: stream::StreamId,
+        /// The stored snapshot's state version.
+        stored: NonZeroU16,
+        /// [`aggregate::Snapshotted::SNAPSHOT_VERSION`] of the aggregate loaded.
+        current: NonZeroU16,
+    },
 }
 
 impl From<sqlx::Error> for LoadError {
@@ -237,12 +255,22 @@ pub(crate) const SNAPSHOT_FORMAT_JSON: i16 = 1;
 
 struct Replay<A> {
     state: A,
+    origin: Origin,
     from: version::Version,
     commits: RangeInclusive<Uuid>,
     /// The stream's version at the head read, the version of `commits.end()`.
     last_version: i64,
     version: Option<version::Version>,
     commit_id: Option<commit::CommitId>,
+}
+
+/// Where a replay starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    FirstVersion,
+    Snapshot,
+    /// A snapshot of a lower state version, through `Snapshotted::upcast_snapshot`.
+    UpcastSnapshot,
 }
 
 /// How often `load_snapshotted` starts again: reads the head again for a snapshot saved after its head read,
@@ -256,8 +284,10 @@ enum StoredSnapshot<A> {
     Usable(Replay<A>),
     /// Above the head's version: saved after the head was read.
     AheadOfHead,
-    /// None, or one of another state version, format or category, or behind the stream's retention floor.
+    /// None, or one of another format or category, or behind the stream's retention floor.
     Unusable,
+    /// Of another state version, and not upcast.
+    OtherStateVersion(NonZeroU16),
 }
 
 /// Reads the stream's head and its snapshot, and where the replay starts: from the snapshot when it is usable,
@@ -279,6 +309,16 @@ async fn start<A: aggregate::Snapshotted>(
             // it. Ignoring it would replay from the start, which retention may have truncated because this
             // snapshot covers it.
             StoredSnapshot::AheadOfHead if *retries < RETRIES => *retries += 1,
+            StoredSnapshot::OtherStateVersion(stored) if head.floor_version > 0 => {
+                return match read::open_stream::<A::Event>(store, stream_id).await? {
+                    Some(_) => Err(LoadError::SnapshotStateVersion {
+                        stream_id,
+                        stored,
+                        current: A::SNAPSHOT_VERSION,
+                    }),
+                    None => Ok(None),
+                };
+            }
             // delete_stream deletes the snapshot in the transaction that marks the stream deleted: a deletion
             // committed after the head read leaves none. The head read again fails with StreamDeleted then.
             StoredSnapshot::AheadOfHead | StoredSnapshot::Unusable if head.floor_version > 0 => {
@@ -287,9 +327,12 @@ async fn start<A: aggregate::Snapshotted>(
                     None => Ok(None),
                 };
             }
-            StoredSnapshot::AheadOfHead | StoredSnapshot::Unusable => {
+            StoredSnapshot::AheadOfHead
+            | StoredSnapshot::Unusable
+            | StoredSnapshot::OtherStateVersion(_) => {
                 let start = Replay {
                     state: A::default(),
+                    origin: Origin::FirstVersion,
                     from: version::Version::FIRST,
                     commits: head.commits(),
                     last_version: head.version,
@@ -302,8 +345,8 @@ async fn start<A: aggregate::Snapshotted>(
     }
 }
 
-/// The stream's snapshot, usable when it has the same state version and format, and lies between the
-/// stream's retention floor and the head's version.
+/// The stream's snapshot, usable when it has the same state version and format, or a lower state version
+/// the aggregate upcasts, and lies between the stream's retention floor and the head's version.
 async fn read_snapshot<A: aggregate::Snapshotted>(
     store: &store::Store,
     stream_id: stream::StreamId,
@@ -325,31 +368,51 @@ async fn read_snapshot<A: aggregate::Snapshotted>(
     let row = fetched.row()?;
 
     let category_id = category::CategoryId::new(row.category_id);
-    let same_shape = row.state_version == i32::from(A::SNAPSHOT_VERSION.get())
-        && row.format == SNAPSHOT_FORMAT_JSON
-        && category_id == category.id;
-    if same_shape && row.version > head.version {
+    let state_version = u16::try_from(row.state_version)
+        .ok()
+        .and_then(NonZeroU16::new);
+    let same_shape = row.format == SNAPSHOT_FORMAT_JSON && category_id == category.id;
+    let (Some(state_version), true) = (state_version, same_shape) else {
+        return Ok(StoredSnapshot::Unusable);
+    };
+    let origin = match state_version.cmp(&A::SNAPSHOT_VERSION) {
+        Ordering::Equal => Origin::Snapshot,
+        Ordering::Less => Origin::UpcastSnapshot,
+        Ordering::Greater => return Ok(StoredSnapshot::OtherStateVersion(state_version)),
+    };
+    if row.version > head.version {
         return Ok(StoredSnapshot::AheadOfHead);
     }
-    let usable = same_shape && row.version >= head.floor_version;
     let (Some(snapshot_version), Some(commit_id), true) = (
         append::to_version(row.version),
         commit::CommitId::from_uuid(row.commit_id),
-        usable,
+        row.version >= head.floor_version,
     ) else {
         return Ok(StoredSnapshot::Unusable);
     };
 
-    let state: A = serde_json::from_slice(row.state).map_err(|e| LoadError::SnapshotDecode {
+    let decode = |e: serde_json::Error| LoadError::SnapshotDecode {
         stream_id,
         source: e.into(),
-    })?;
+    };
+    let state: A = match origin {
+        Origin::UpcastSnapshot => {
+            let mut deserializer = serde_json::Deserializer::from_slice(row.state);
+            let upcast = A::upcast_snapshot(state_version, &mut deserializer).map_err(decode)?;
+            let Some(state) = upcast else {
+                return Ok(StoredSnapshot::OtherStateVersion(state_version));
+            };
+            state
+        }
+        _ => serde_json::from_slice(row.state).map_err(decode)?,
+    };
     let Some(from) = snapshot_version.checked_add(1) else {
         return Ok(StoredSnapshot::Unusable);
     };
 
     Ok(StoredSnapshot::Usable(Replay {
         state,
+        origin,
         from,
         commits: commit_id.as_uuid()..=head.last_commit_id,
         last_version: head.version,
@@ -366,6 +429,7 @@ async fn replay<A: aggregate::Aggregate>(
 ) -> Result<Loaded<A>, read::ReadError> {
     let Replay {
         mut state,
+        origin: _,
         from,
         commits,
         last_version,

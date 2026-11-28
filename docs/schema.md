@@ -547,7 +547,9 @@ wants, and the last page reaches the head's version. Otherwise it reads the head
 ### Snapshots
 
 A load reads the stream's snapshot (`crates/pges-postgres/sql/snapshot/read.sql`) and ignores it when its
-`state_version`, `format` or category differ, or its version is outside `[floor_version, streams.version]`.
+`format` or category differ, or its version is outside `[floor_version, streams.version]`. A lower
+`state_version` goes through `Snapshotted::upcast_snapshot`; a higher one, or one not upcast, is ignored, and
+a truncated stream then fails with `SnapshotStateVersion`.
 A snapshot above `streams.version` from the head read was saved after that read. Its version was committed
 before it, so `load_snapshotted` reads the head again, then the snapshot, up to 8 times; each retry needs
 another save in between. Ignoring it would replay from version 1 or fail with `Truncated`, while retention
@@ -1610,7 +1612,8 @@ matching CHECK constraint lets it skip the validation scan. Each attach still in
   - Window refuses a leaf while any stream with commits in it is not deleted and had a commit within `keep`.
     A stream that only crosses a bucket boundary delays the drop until it has been quiet for `keep`; one
     that keeps getting appended to blocks it. SnapshotAndTruncate needs, for every such stream, a snapshot
-    of any state version in the same category at or above its last version in the leaf.
+    in the same category at or above its last version in the leaf, of at least the category's state version
+    in `RetentionConfig::snapshot_versions` (any state version without one).
 
   Cost at scale (found and fixed before 0.1.0; design.md, Scale run). Before the rewrites above, three
   statements made one leaf cost minutes to hours on a large store:

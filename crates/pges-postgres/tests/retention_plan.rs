@@ -118,6 +118,7 @@ async fn policy_checks_look_each_stream_up() -> Result<()> {
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {missing}")))
             .bind(1_i32)
             .bind(100_i64)
+            .bind(1_i32)
             .fetch_all(&mut *tx)
             .await?;
     tx.rollback().await?;
@@ -383,11 +384,14 @@ impl Fixture {
             answers.live.push(rows);
         }
         for (category, limit) in [(jobs, 100), (jobs, 1000), (jobs + 1, 1000)] {
-            let rows: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*missing))
+            let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(&*missing))
                 .bind(category)
-                .bind(limit)
-                .fetch_all(&mut *tx)
-                .await?;
+                .bind(limit);
+            // The new statement's lowest state version: 1 counts any, as the old one did.
+            if !old {
+                query = query.bind(1_i32);
+            }
+            let rows: Vec<Uuid> = query.fetch_all(&mut *tx).await?;
             answers.missing.push(rows);
         }
         if !old {
