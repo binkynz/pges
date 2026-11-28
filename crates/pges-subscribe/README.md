@@ -190,4 +190,4 @@ subscription reads its shards at the same time, so give it one more per shard it
 checks only its own share at start (`SubscribeError::PoolTooSmall`), so this sum is yours to keep. A backfill
 holds one connection per lane.
 
-Docs: <https://docs.rs/pges-subscribe>, once the crate is published.
+Docs: <https://docs.rs/pges-subscribe>.

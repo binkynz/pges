@@ -101,4 +101,4 @@ Autovacuum usually freezes time leaves and log partitions while they are written
 frozen instead of reading and rewriting them; it can read a whole partition, so run it off-peak.
 `Admin::partition_ages` reports each partition's transaction id age, to alert on.
 
-Docs: <https://docs.rs/pges-postgres>, once the crate is published.
+Docs: <https://docs.rs/pges-postgres>.

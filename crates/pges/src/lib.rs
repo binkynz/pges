@@ -171,9 +171,7 @@
 //!
 //! Appends become visible to subscriptions once the sequencer has written them to the store's log. Run it
 //! as the `pges-sequencer` binary, or embed it with the `sequencer` feature. One sequencer leads per
-//! database; others stand by. Once the crate is published, `cargo install pges-sequencer --features bin`
-//! installs the binary; until then, install it from a checkout of the repository with
-//! `cargo install --path crates/pges-sequencer --features bin`.
+//! database; others stand by. `cargo install pges-sequencer --features bin` installs the binary.
 //!
 //! The logical source reads commits from a logical replication slot and is the usual choice. It needs a
 //! replication connection besides the pool:

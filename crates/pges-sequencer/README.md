@@ -91,4 +91,4 @@ async fn run(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Docs: <https://docs.rs/pges-sequencer>, once the crate is published.
+Docs: <https://docs.rs/pges-sequencer>.

@@ -1,5 +1,9 @@
 # pges
 
+[![crates.io](https://img.shields.io/crates/v/pges.svg)](https://crates.io/crates/pges)
+[![docs.rs](https://docs.rs/pges/badge.svg)](https://docs.rs/pges)
+[![ci](https://github.com/binkynz/pges/actions/workflows/ci.yml/badge.svg)](https://github.com/binkynz/pges/actions/workflows/ci.yml)
+
 pges is an event store for Rust on PostgreSQL 18+. Applications append events to streams with optimistic
 concurrency, load aggregates back, and follow categories of events through subscriptions. A sequencer
 orders committed appends into a gap-free log per store, so subscribers keep a plain integer cursor, and a
