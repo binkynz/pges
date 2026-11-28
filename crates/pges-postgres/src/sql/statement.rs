@@ -1277,12 +1277,19 @@ pub const PLAN_JOINS: template::Statement = template::Statement {
 };
 
 crate::typed_query! {
-    /// Raises the floors of a leaf's streams.
+    /// Raises the floors of a batch of a leaf's streams, in stream id order.
     pub RAISE_FLOORS, mod raise_floors {
         name: "retention/raise_floors",
         files: [sql_file!("retention/raise_floors.sql")],
-        params {},
-        row {},
+        params {
+            from: Uuid,
+            batch: i64,
+        },
+        row {
+            streams: Option<i64>,
+            raised: Option<i64>,
+            last_stream_id: Option<Uuid>,
+        },
     }
 }
 

@@ -100,15 +100,20 @@ impl admin::Admin {
     ///   snapshot at or after its last version in the leaf ([`RefusalReason::MissingSnapshots`]), of at
     ///   least the category's state version in [`RetentionConfig::snapshot_versions`], if it has one.
     ///
-    /// Before the leaf is detached, the category's retention horizon is raised to the newest position in it,
-    /// its start position to the position before the oldest commit that stays (or the horizon, if that is
-    /// lower), and each of its streams' retention floor to its newest version in it, in one transaction,
-    /// which also forgets the commits `delete_stream` recorded whose log rows the horizon now covers. From
-    /// then on a subscription whose cursor is behind the horizon fails with `CursorBeforeHorizon`, a new
-    /// subscription created with `Start::Retained` and a backfill read the category after its start
-    /// position ([`DroppedLeaf::start`]), and a read below a stream's floor fails with
+    /// Before the leaf is detached, each of its streams' retention floor is raised to its newest version in
+    /// it, in short transactions of a batch of streams each. Then the category's retention horizon is raised
+    /// to the newest position in it, and its start position to the position before the oldest commit that
+    /// stays (or the horizon, if that is lower), in one transaction, which also forgets the commits
+    /// `delete_stream` recorded whose log rows the horizon now covers. From then on a subscription whose
+    /// cursor is behind the horizon fails with `CursorBeforeHorizon`, a new subscription created with
+    /// `Start::Retained` and a backfill read the category after its start position
+    /// ([`DroppedLeaf::start`]), and a read below a stream's floor fails with
     /// [`crate::read::ReadError::Truncated`]: load such streams with [`store::Store::load_snapshotted`]. A
     /// category's later leaves are not tried after a refusal.
+    ///
+    /// A leaf is refused with [`RefusalReason::Busy`] when a row lock it needs stays held for longer than a
+    /// second, for example by a long unit of work on one of its streams. The run goes on with the next
+    /// category.
     ///
     /// Fails without dropping anything while the sequencer is halted (`pges.sequencer.halted`, a lost
     /// replication slot awaiting `resequence`), and unless every role in
@@ -289,6 +294,10 @@ pub enum RefusalReason {
     /// The category's policy (a window followed by an archive export) is not supported by this version of
     /// the crate.
     UnsupportedPolicy,
+    /// A row lock retention needed stayed held by another transaction for longer than the maintenance
+    /// session's lock wait (one second), for example by a long unit of work on one of the leaf's streams.
+    /// Some of the leaf's streams may already have their floor raised.
+    Busy,
 }
 
 /// The most streams a [`RefusalReason`] lists.
@@ -554,6 +563,13 @@ pub(crate) async fn store_default(
 /// Log rows deleted per statement by [`admin::Admin::prune_log`].
 const PRUNE_BATCH: i64 = 10_000;
 
+/// Streams whose floors one transaction of [`admin::Admin::apply_retention`] raises. An append to one of them
+/// waits for at most one such transaction.
+const FLOOR_BATCH: i64 = 1_000;
+
+/// SQLSTATE `deadlock_detected`.
+const DEADLOCK_DETECTED: &str = "40P01";
+
 /// A position past every log row, for a scan with no stop row.
 const END_OF_LOG: i64 = i64::MAX;
 
@@ -799,42 +815,26 @@ async fn retire_leaf(
             (!streams.is_empty()).then_some(RefusalReason::MissingSnapshots(streams))
         }
     };
+    tx.rollback().await?;
     if let Some(reason) = blocking {
-        tx.rollback().await?;
         return Ok(LeafOutcome::Refused(reason));
     }
 
-    // Nested loops only: a hash or merge join would read every streams partition for each leaf.
-    tx.execute(statement::PROBE_JOINS.sql()).await?;
-    statement::raise_floors::Query::render(&leaf_values)
-        .bind(statement::raise_floors::Params {})
-        .execute(&mut *tx)
-        .await?;
-    tx.execute(statement::PLAN_JOINS.sql()).await?;
-    let raised = admin
-        .sql()
-        .raise_horizon
-        .bind(statement::raise_horizon::Params {
-            category_id: category.id.get(),
-            horizon: scan.horizon,
-            first_kept: scan.first_kept,
-        })
-        .fetch_one(&mut *tx)
-        .await?;
+    // The floors go first, in batches: a floor raised before the horizon only refuses reads of versions
+    // that are about to be dropped. Lock waits refuse the leaf rather than stop the run.
+    match raise_floors(conn, &leaf_values).await {
+        Err(e) if lock_conflict(&e) => return Ok(LeafOutcome::Refused(RefusalReason::Busy)),
+        raised => raised?,
+    }
+    let raised = match raise_horizon(conn, admin, category.id, leaf.upper, &scan, &retire).await {
+        Err(HorizonError::Database(e)) if lock_conflict(&e) => {
+            return Ok(LeafOutcome::Refused(RefusalReason::Busy));
+        }
+        Err(HorizonError::Database(e)) => return Err(e.into()),
+        Err(HorizonError::Halted(reason)) => return Err(RetentionError::SequencerHalted(reason)),
+        Ok(raised) => raised,
+    };
     let horizon = raised.horizon_position;
-    // In the horizon's transaction: once it commits, no store-wide read reaches these log rows.
-    admin
-        .sql()
-        .forget_deleted
-        .bind(statement::forget_deleted::Params {
-            category_id: category.id.get(),
-            upper: leaf.upper,
-            scan_from: *retire.scan_from,
-            horizon,
-        })
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
 
     detach_and_drop(conn, store, parent, &leaf.name).await?;
 
@@ -857,6 +857,100 @@ async fn retire_leaf(
         horizon: to_position(horizon),
         start: to_position(raised.start_position),
     }))
+}
+
+/// Raises the floor of every stream with commits in the leaf to its newest version there, [`FLOOR_BATCH`]
+/// streams per transaction, in stream id order.
+async fn raise_floors(
+    conn: &mut PgConnection,
+    leaf_values: &template::Values,
+) -> Result<(), sqlx::Error> {
+    let raise = statement::raise_floors::Query::render(leaf_values);
+    let mut from = Uuid::nil();
+
+    loop {
+        let mut tx = conn.begin().await?;
+        // Nested loops only: a hash or merge join would read every streams partition for each batch.
+        tx.execute(statement::PROBE_JOINS.sql()).await?;
+        let batch = raise
+            .bind(statement::raise_floors::Params {
+                from,
+                batch: FLOOR_BATCH,
+            })
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        let next = batch
+            .last_stream_id
+            .and_then(|last| last.as_u128().checked_add(1));
+        match next {
+            Some(next) if batch.streams == Some(FLOOR_BATCH) => from = Uuid::from_u128(next),
+            _ => return Ok(()),
+        }
+    }
+}
+
+/// Why [`raise_horizon`] did not raise the horizon.
+enum HorizonError {
+    Halted(String),
+    Database(sqlx::Error),
+}
+
+impl From<sqlx::Error> for HorizonError {
+    fn from(source: sqlx::Error) -> Self {
+        Self::Database(source)
+    }
+}
+
+/// Raises the category's horizon and start position past the leaf, and forgets the deleted commits the
+/// horizon now covers, in one transaction.
+async fn raise_horizon(
+    conn: &mut PgConnection,
+    admin: &admin::Admin,
+    category_id: category::CategoryId,
+    upper: Uuid,
+    scan: &Scan,
+    retire: &Retire<'_>,
+) -> Result<statement::raise_horizon::Row, HorizonError> {
+    let mut tx = conn.begin().await?;
+    if let Some(reason) = halted(&mut tx).await? {
+        tx.rollback().await?;
+        return Err(HorizonError::Halted(reason));
+    }
+    let raised = admin
+        .sql()
+        .raise_horizon
+        .bind(statement::raise_horizon::Params {
+            category_id: category_id.get(),
+            horizon: scan.horizon,
+            first_kept: scan.first_kept,
+        })
+        .fetch_one(&mut *tx)
+        .await?;
+    // In the horizon's transaction: once it commits, no store-wide read reaches these log rows.
+    admin
+        .sql()
+        .forget_deleted
+        .bind(statement::forget_deleted::Params {
+            category_id: category_id.get(),
+            upper,
+            scan_from: *retire.scan_from,
+            horizon: raised.horizon_position,
+        })
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    Ok(raised)
+}
+
+/// Whether `error` is a lock wait that hit the session's `lock_timeout`, or a deadlock.
+fn lock_conflict(error: &sqlx::Error) -> bool {
+    matches!(
+        error::sqlstate(error).as_deref(),
+        Some(admin::LOCK_NOT_AVAILABLE | DEADLOCK_DETECTED)
+    )
 }
 
 /// Finds the leaf's horizon and whether every commit in it has a log row, scanning the category's log
