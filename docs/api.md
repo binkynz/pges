@@ -581,7 +581,8 @@ set `append_routing` to `AppendRouting::Streams`.
 - `UnitOfWork::wrap(&store, &mut tx)` takes `&mut PgConnection` and returns a `WrappedUnitOfWork`, which has
   `conn`, `append`, `append_many` and `finish`, and no `commit` or `rollback`. `finish()` fails with `Aborted`
   if the transaction was aborted (a failed append or a failed statement); the caller ends its own
-  transaction.
+  transaction. On a connection outside a transaction, each `append` with `snapshot_after` and each
+  `append_many` runs in a transaction of its own, so each is all or nothing; they do not commit together.
 - Savepoints on `conn()` are allowed, but in sqlx 0.9.1 a savepoint begin that fails or is dropped ends the
   whole transaction. A unit of work that sees its connection leave the transaction it was in at `begin` /
   `wrap` refuses appends (`AppendError::TransactionEnded`) and fails `commit` / `finish` with `Aborted`; the
@@ -589,7 +590,8 @@ set `append_routing` to `AppendRouting::Streams`.
 - `append_in` is not retried after a lost connection, and after an error the caller must roll its
   transaction back. A crate-generated commit id that fell behind is replaced under the stream's row lock
   inside the caller's transaction. Outside a transaction that lock ends with its statement, so
-  `CommitIdOutOfOrder` remains possible after 5 new ids.
+  `CommitIdOutOfOrder` remains possible after 5 new ids. Outside a transaction, an append with
+  `snapshot_after` runs in a transaction of its own, so its events and its snapshot commit together.
 - Crate-generated commit ids never fail an `ExpectedVersion::Any` append under contention: an id that fell
   behind the stream's last one is replaced while the stream's row is locked (schema.md, Append). A
   caller-supplied id fails at once with `CommitIdOutOfOrder`.

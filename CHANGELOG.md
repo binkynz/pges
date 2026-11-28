@@ -20,6 +20,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 - Subscriptions and backfills no longer skip a log row whose commit is missing for no known reason. They read
   the page again until the commit is visible and fail with `Corrupt` after 10 s. Listed reads now check
   `deleted_commits` like store-wide reads.
+- `append_many` on a `UnitOfWork::wrap` of a connection outside a transaction runs in a transaction of its
+  own. Before, it could commit part of the batch and then fail, so a retry appended those streams twice.
+- `snapshot_after` on a connection outside a transaction (`append_in`, or a wrapped unit of work) writes the
+  events and the snapshot in one transaction. Before, the events could commit while the snapshot failed.
 - An append or `append_many` whose backend is terminated or shut down (SQLSTATE 57P01-57P03, class 08) is
   retried once with the same commit id, as after a lost connection, instead of failing.
 

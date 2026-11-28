@@ -985,6 +985,122 @@ async fn append_in_uses_the_callers_connection() -> Result<()> {
     f.finish().await
 }
 
+async fn commits(f: &Fixture, id: stream::StreamId) -> Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT count(*) FROM es.commits WHERE stream_id = $1")
+            .bind(id.as_uuid())
+            .fetch_one(&f.pool)
+            .await?,
+    )
+}
+
+/// On a connection outside a transaction, a wrapped unit of work runs each `append_many` in a transaction of
+/// its own: a batch with one conflicting entry writes none of its streams. As in a transaction, `finish`
+/// then reports the unit of work aborted.
+#[tokio::test]
+async fn a_wrapped_append_many_in_autocommit_writes_every_stream_or_none() -> Result<()> {
+    let f = Fixture::new().await?;
+    let job = stream_with(&f, &[JobEvent::created("a")]).await?;
+    let other = stream_with(&f, &[JobEvent::created("b")]).await?;
+    let fresh = stream::StreamId::new_v7();
+    let jobs = [JobEvent::assigned()];
+    let mut conn = f.pool.acquire().await?;
+
+    let mut uow = unit_of_work::UnitOfWork::wrap(&f.store, &mut conn);
+    let error = uow
+        .append_many([
+            append::AppendEntry::new(fresh, version::ExpectedVersion::NoStream, &jobs),
+            append::AppendEntry::new(other, version::ExpectedVersion::Any, &jobs),
+            append::AppendEntry::new(job, version::ExpectedVersion::Exact(v(7)), &jobs),
+        ])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, append::AppendError::Conflict { stream_id, .. } if stream_id == job),
+        "{error}"
+    );
+    assert_eq!(
+        (commits(&f, fresh).await?, commits(&f, other).await?),
+        (0, 1),
+        "the failed batch wrote nothing"
+    );
+    let error = uow.finish().await.unwrap_err();
+    assert!(
+        matches!(error, unit_of_work::TransactionError::Aborted),
+        "{error}"
+    );
+
+    let mut uow = unit_of_work::UnitOfWork::wrap(&f.store, &mut conn);
+    let results = uow
+        .append_many([
+            append::AppendEntry::new(fresh, version::ExpectedVersion::NoStream, &jobs),
+            append::AppendEntry::new(job, version::ExpectedVersion::Exact(v(1)), &jobs),
+        ])
+        .await?;
+    assert_eq!(results.len(), 2);
+    uow.finish().await?;
+    assert_eq!((commits(&f, fresh).await?, commits(&f, job).await?), (1, 2));
+    drop(conn);
+    f.finish().await
+}
+
+/// On a connection outside a transaction, an append with `snapshot_after` writes its events and the snapshot
+/// in one transaction: when the snapshot cannot be written, the events are not either. Both through
+/// `append_in` and through a wrapped unit of work.
+#[tokio::test]
+async fn an_append_with_a_snapshot_in_autocommit_writes_both_or_neither() -> Result<()> {
+    let f = Fixture::new().await?;
+    let id = stream_with(&f, &[JobEvent::created("a")]).await?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_snapshot() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'no snapshots'; END $$;
+         CREATE TRIGGER refuse_snapshot BEFORE INSERT OR UPDATE ON es.snapshots
+           FOR EACH ROW EXECUTE FUNCTION refuse_snapshot();",
+    )
+    .execute(&f.pool)
+    .await?;
+    let jobs = [JobEvent::assigned()];
+    let state = common::Job::default();
+    let mut conn = f.pool.acquire().await?;
+
+    let error = f
+        .store
+        .append_in(&mut conn, id, version::ExpectedVersion::Exact(v(1)), &jobs)
+        .snapshot_after(&state)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, append::AppendError::Database(_)), "{error}");
+    assert_eq!(commits(&f, id).await?, 1, "append_in wrote nothing");
+
+    let mut uow = unit_of_work::UnitOfWork::wrap(&f.store, &mut conn);
+    let error = uow
+        .append(id, version::ExpectedVersion::Exact(v(1)), &jobs)
+        .snapshot_after(&state)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, append::AppendError::Database(_)), "{error}");
+    assert!(uow.finish().await.is_err());
+    assert_eq!(commits(&f, id).await?, 1, "the unit of work wrote nothing");
+
+    sqlx::query("DROP TRIGGER refuse_snapshot ON es.snapshots")
+        .execute(&f.pool)
+        .await?;
+    let mut uow = unit_of_work::UnitOfWork::wrap(&f.store, &mut conn);
+    let result = uow
+        .append(id, version::ExpectedVersion::Exact(v(1)), &jobs)
+        .snapshot_after(&state)
+        .await?;
+    uow.finish().await?;
+    assert_eq!(result.versions, v(2)..=v(2));
+    let snapshot: i64 = sqlx::query_scalar("SELECT version FROM es.snapshots WHERE stream_id = $1")
+        .bind(id.as_uuid())
+        .fetch_one(&f.pool)
+        .await?;
+    assert_eq!(snapshot, 2);
+    drop(conn);
+    f.finish().await
+}
+
 /// The planner's view of `streams` when the appends start.
 #[derive(Debug, Clone, Copy)]
 enum Regime {

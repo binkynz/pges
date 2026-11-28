@@ -44,7 +44,9 @@ impl store::Store {
     /// The append is not retried after a lost connection, and after an error the caller must roll the
     /// transaction back. A crate-generated commit id that fell behind the stream's last one is replaced while
     /// the transaction holds the stream's row lock; outside a transaction that lock ends with its statement,
-    /// so the append can still fail with [`AppendError::CommitIdOutOfOrder`] under heavy contention.
+    /// so the append can still fail with [`AppendError::CommitIdOutOfOrder`] under heavy contention. Outside
+    /// a transaction, an append with [`Append::snapshot_after`] runs in a transaction of its own, so its
+    /// events and its snapshot commit together.
     pub fn append_in<'a, E: event::Event>(
         &'a self,
         conn: &'a mut PgConnection,
@@ -484,8 +486,14 @@ impl<'a, E: event::Event> Append<'a, E> {
                 if let Some(state) = state.as_deref_mut() {
                     *state = unit_of_work::State::Failed;
                 }
-                let result =
-                    append_in_transaction(store, conn, &mut prepared, snapshot.as_ref()).await;
+                // Outside a transaction each statement would commit on its own: the events could commit
+                // without their snapshot.
+                let result = match snapshot.as_ref() {
+                    Some(snapshot) if !conn.is_in_transaction() => {
+                        append_with_snapshot(store, conn, &mut prepared, snapshot).await
+                    }
+                    snapshot => append_in_transaction(store, conn, &mut prepared, snapshot).await,
+                };
                 let aborted = result.as_ref().is_err_and(AppendError::aborts_transaction);
                 if let (false, Some(state), Some(before)) = (aborted, state, before) {
                     *state = before;
@@ -559,7 +567,13 @@ impl<'a> AppendMany<'a> {
                 if let Some(state) = state.as_deref_mut() {
                     *state = unit_of_work::State::Failed;
                 }
-                let result = append_many_with_custom_plans(store, conn, &mut prepared).await;
+                // Outside a transaction each statement would commit on its own: part of the batch could
+                // commit before another part fails.
+                let result = if conn.is_in_transaction() {
+                    append_many_with_custom_plans(store, conn, &mut prepared).await
+                } else {
+                    append_many_in_own_transaction(store, conn, &mut prepared).await
+                };
                 if let (Ok(_), Some(state), Some(before)) = (&result, state, before) {
                     *state = before;
                 }
@@ -935,10 +949,10 @@ async fn append_pooled(
     }
 }
 
-/// Appends and writes the snapshot in one transaction.
+/// Appends and writes the snapshot in one transaction, on a connection outside a transaction.
 async fn append_with_snapshot(
     store: &store::Store,
-    conn: &mut PoolConnection<Postgres>,
+    conn: &mut PgConnection,
     prepared: &mut Prepared,
     snapshot: &SnapshotWrite,
 ) -> Result<AppendResult, AppendError> {
@@ -1499,19 +1513,7 @@ async fn append_many_pooled(
 
     loop {
         let mut conn = store.inner.pool.acquire().await?;
-        let result = async {
-            loop {
-                let mut tx = conn.begin_with(statement::BEGIN_MANY.sql()).await?;
-                match append_many_on(store, &mut tx, prepared, LockWait::Skip).await? {
-                    Batch::Written(results) => {
-                        tx.commit().await?;
-                        return Ok(results);
-                    }
-                    Batch::Restart => tx.rollback().await?,
-                }
-            }
-        }
-        .await;
+        let result = append_many_in_own_transaction(store, &mut conn, prepared).await;
 
         match result {
             Err(AppendError::Database(error))
@@ -1521,6 +1523,25 @@ async fn append_many_pooled(
                 retried = Retried::Yes;
             }
             other => return other,
+        }
+    }
+}
+
+/// Appends a batch in a transaction of its own, on a connection outside a transaction. A stream another
+/// transaction holds starts the batch over in a new transaction.
+async fn append_many_in_own_transaction(
+    store: &store::Store,
+    conn: &mut PgConnection,
+    prepared: &mut [Prepared],
+) -> Result<Vec<AppendResult>, AppendError> {
+    loop {
+        let mut tx = conn.begin_with(statement::BEGIN_MANY.sql()).await?;
+        match append_many_on(store, &mut tx, prepared, LockWait::Skip).await? {
+            Batch::Written(results) => {
+                tx.commit().await?;
+                return Ok(results);
+            }
+            Batch::Restart => tx.rollback().await?,
         }
     }
 }
