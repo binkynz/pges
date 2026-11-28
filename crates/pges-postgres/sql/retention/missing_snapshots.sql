@@ -1,8 +1,8 @@
--- Finds streams with commits in a leaf that are not deleted and have no snapshot, of any state version in the
--- category, at or after their last version in the leaf. Any row refuses the leaf under snapshot-and-truncate
--- retention.
+-- Finds streams with commits in a leaf that are not deleted and have no snapshot, of at least a state version
+-- in the category, at or after their last version in the leaf. Any row refuses the leaf under
+-- snapshot-and-truncate retention.
 --
--- $1 category id, $2 the most streams to report.
+-- $1 category id, $2 the most streams to report, $3 the lowest state version that counts (1 for any).
 --
 -- Each of the leaf's streams is looked up on its own, so the cost follows the leaf, not the store, as in
 -- retention/live_streams.sql: a join could merge or hash every snapshots or streams partition. The LIMIT 1
@@ -14,7 +14,7 @@ FROM (SELECT d.stream_id
       FROM (SELECT stream_id, max(last_version) AS last_version FROM {store}.{leaf} GROUP BY stream_id) d
       LEFT JOIN LATERAL (SELECT 1 AS found FROM {store}.snapshots n
                          WHERE n.stream_id = d.stream_id AND n.category_id = $1
-                           AND n.version >= d.last_version
+                           AND n.version >= d.last_version AND n.state_version >= $3
                          LIMIT 1) snapshot ON true
       WHERE snapshot.found IS NULL
       OFFSET 0) m

@@ -308,3 +308,39 @@ impl aggregate::Aggregate for BusyJobV2 {
 impl aggregate::Snapshotted for BusyJobV2 {
     const SNAPSHOT_VERSION: NonZeroU16 = NonZeroU16::new(2).unwrap();
 }
+
+/// `BusyJob` after a second shape change, upcasting snapshots of state version 1.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BusyJobV3 {
+    pub count: u64,
+}
+
+impl aggregate::Aggregate for BusyJobV3 {
+    type Event = JobEvent;
+
+    fn apply(&mut self, _: &JobEvent) {
+        self.count += 1;
+    }
+}
+
+impl aggregate::Snapshotted for BusyJobV3 {
+    const SNAPSHOT_VERSION: NonZeroU16 = NonZeroU16::new(3).unwrap();
+
+    fn policy() -> aggregate::SnapshotPolicy {
+        aggregate::SnapshotPolicy::EveryN(NonZeroU32::new(100).unwrap())
+    }
+
+    fn upcast_snapshot<'de, D: serde::Deserializer<'de>>(
+        state_version: NonZeroU16,
+        state: D,
+    ) -> Result<Option<Self>, D::Error> {
+        if state_version != NonZeroU16::MIN {
+            return Ok(None);
+        }
+        let old = BusyJob::deserialize(state)?;
+
+        Ok(Some(Self {
+            count: u64::from(old.events),
+        }))
+    }
+}

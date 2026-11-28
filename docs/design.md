@@ -1874,6 +1874,11 @@ the halt, 43 recovered, 335 after.
     wins, but never below the floor": its floor check races retention's transaction, and old and new code
     still take turns. The cost: after rolling back to a lower `SNAPSHOT_VERSION`, that code's saves are
     skipped until it raises the version again (documented on `save_snapshot` and `SNAPSHOT_VERSION`).
+  - Raising `SNAPSHOT_VERSION` must not strand truncated streams. `Snapshotted::upcast_snapshot` (default:
+    none) reads a lower state version; a truncated stream whose snapshot is not usable fails with
+    `LoadError::SnapshotStateVersion`, not `Truncated`. Retention cannot know the code's state version, so
+    `RetentionConfig::snapshot_versions` lets the caller name the lowest one per category; without it any
+    state version counts, as before.
   - Bootstrap records `CommitsBeforeSlot` in `pges.sequencer.halted` (`lease/halt_unleased.sql`:
     `coalesce(halted, $1)`, only while no process holds the lease), so `resequence` keeps its one
     precondition and operators see the halt. Rejected: letting resequence also accept "no token and no
