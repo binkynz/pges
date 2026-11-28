@@ -138,7 +138,8 @@ impl Coordinator {
     /// Records this instance as alive, then releases the shards above its share or takes free ones up to
     /// it.
     /// Fails with [`subscription::SubscribeError::CrateTooOld`] when the database no longer supports this
-    /// crate; no shard is taken then.
+    /// crate, and with [`subscription::SubscribeError::SchemaBehind`] while its migrations have not run; no
+    /// shard is taken then.
     async fn rebalance(&mut self) -> Result<(), subscription::SubscribeError> {
         let members = self
             .ctx

@@ -1,10 +1,11 @@
--- Locks a shard's row for a run_pg batch, fenced, while the database still supports this crate, and returns
+-- Locks a shard's row for a run_pg batch, fenced, while the database supports this crate, and returns
 -- the id of the batch's transaction.
 --
 -- $1 the name, $2 the shard, $3 the fence, $4 the crate's newest shared (pges) schema version, $5 the store,
 -- $6 the crate's newest store schema version, $7 its newest outbox schema version, $8 to $10 the session's
--- tcp_keepalives_idle (s), tcp_keepalives_interval (s) and tcp_keepalives_count for the batch. Returns no row when the fence moved on (another instance took the shard over), or when a
--- migration raised a min_compatible above the crate's version, as subscription/renew.sql.
+-- tcp_keepalives_idle (s), tcp_keepalives_interval (s) and tcp_keepalives_count for the batch. Returns no
+-- row when the fence moved on (another instance took the shard over), or when the crate's version is
+-- outside a scope's window, as subscription/renew.sql.
 --
 -- The first statement of the batch's transaction, before the handler's. The row lock is the lease while the
 -- handler runs: acquire skips locked rows (SKIP LOCKED) and a redefine waits, so the fence cannot move
@@ -30,6 +31,7 @@ WITH keepalive AS MATERIALIZED (
 SELECT pg_current_xact_id()::text::int8 AS xact FROM keepalive, {store}.subscriptions
 WHERE name = $1 AND shard = $2 AND fence = $3
   AND NOT EXISTS (SELECT FROM pges.scopes
-                  WHERE (scope = 'pges' AND min_compatible > $4) OR (scope = $5 AND min_compatible > $6)
-                     OR (scope = $5 || '.outbox' AND min_compatible > $7))
+                  WHERE (scope = 'pges' AND $4 NOT BETWEEN min_compatible AND schema_version)
+                     OR (scope = $5 AND $6 NOT BETWEEN min_compatible AND schema_version)
+                     OR (scope = $5 || '.outbox' AND $7 NOT BETWEEN min_compatible AND schema_version))
 FOR NO KEY UPDATE OF subscriptions

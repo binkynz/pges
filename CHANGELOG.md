@@ -18,6 +18,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 - `migrate::run_all` migrates the shared schema and every existing store, without their definitions.
   `migrate::status` reports each scope's schema version against the crate's migrations.
 - `pges-sequencer migrate` runs `migrate::run_all` and prints each scope's status; `--status` only prints it.
+- `RunError::SchemaBehind` and `SubscribeError::SchemaBehind`: a sequencer or subscription stops, and takes
+  or keeps no lease, while a scope's schema is older than the crate needs. `migrate::schema_behind` names
+  the scope.
 
 ### Changed
 

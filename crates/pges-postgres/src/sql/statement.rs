@@ -514,6 +514,24 @@ crate::typed_query! {
 }
 
 crate::typed_query! {
+    /// Finds a scope whose schema version is below this crate's newest one.
+    pub BEHIND, mod behind {
+        name: "migrate/behind",
+        files: [sql_file!("migrate/behind.sql")],
+        params<'q> {
+            shared_version: i32,
+            store_version: i32,
+            store: Option<&'q str>,
+            outbox_version: i32,
+        },
+        row {
+            scope: String,
+            schema_version: i32,
+        },
+    }
+}
+
+crate::typed_query! {
     /// Whether `pges.migrations` exists.
     pub MIGRATIONS_TABLE_EXISTS, mod migrations_table_exists {
         name: "migrate/migrations_table_exists",
@@ -1538,6 +1556,7 @@ pub const ALL: &[&template::Statement] = &[
     &SCOPE,
     &MIN_COMPATIBLE,
     &TOO_OLD,
+    &BEHIND,
     &MIGRATIONS_TABLE_EXISTS,
     &SHARED_SCHEMA_OWNER,
     &APPLIED_MIGRATIONS,
@@ -1649,6 +1668,7 @@ pub const TYPED: &[typed::Shape] = &[
     typed::Shape::of::<scope::Query>(),
     typed::Shape::of::<min_compatible::Query>(),
     typed::Shape::of::<too_old::Query>(),
+    typed::Shape::of::<behind::Query>(),
     typed::Shape::of::<migrations_table_exists::Query>(),
     typed::Shape::of::<shared_schema_owner::Query>(),
     typed::Shape::of::<applied_migrations::Query>(),
