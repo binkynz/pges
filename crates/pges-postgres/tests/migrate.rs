@@ -440,6 +440,92 @@ async fn crate_too_old_names_the_first_scope_past_the_crate() -> Result<()> {
     db.cleanup().await
 }
 
+/// `schema_behind` reads the scopes `crate_too_old` reads, in the same order, and names the first one whose
+/// schema version is below this crate's.
+#[tokio::test]
+async fn schema_behind_names_the_first_scope_below_the_crate() -> Result<()> {
+    let db = pges_testing::TestDb::new().await?;
+    let mut conn = db.connect().await?;
+    run(&mut conn, store_name!("m8")).await?;
+    run(&mut conn, store_name!("m9")).await?;
+    let (m8, m9) = (store_name!("m8"), store_name!("m9"));
+    sqlx::query(
+        "INSERT INTO pges.scopes (schema_version, min_compatible, scope) VALUES (0, 0, 'm8.other')",
+    )
+    .execute(&mut conn)
+    .await?;
+    assert_eq!(
+        migrate::schema_behind(&mut conn, migrate::Scopes::AllStores).await?,
+        None
+    );
+
+    sqlx::query(
+        "INSERT INTO pges.scopes (schema_version, min_compatible, scope) VALUES (0, 0, 'm8.outbox')",
+    )
+    .execute(&mut conn)
+    .await?;
+    let behind = migrate::schema_behind(&mut conn, migrate::Scopes::OneStore(&m8))
+        .await?
+        .unwrap();
+    assert_eq!(
+        (
+            behind.scope.as_str(),
+            behind.database.get(),
+            behind.required
+        ),
+        ("m8.outbox", 0, migrate::latest_version(migrate::OUTBOX))
+    );
+    assert_eq!(
+        migrate::schema_behind(&mut conn, migrate::Scopes::OneStore(&m9)).await?,
+        None
+    );
+    sqlx::query("DELETE FROM pges.scopes WHERE scope = 'm8.outbox'")
+        .execute(&mut conn)
+        .await?;
+
+    sqlx::query("UPDATE pges.scopes SET schema_version = 0, min_compatible = 0 WHERE scope = 'm9'")
+        .execute(&mut conn)
+        .await?;
+    assert_eq!(
+        migrate::schema_behind(&mut conn, migrate::Scopes::OneStore(&m8)).await?,
+        None
+    );
+    let behind = migrate::schema_behind(&mut conn, migrate::Scopes::OneStore(&m9))
+        .await?
+        .unwrap();
+    assert_eq!(
+        (
+            behind.scope.as_str(),
+            behind.database.get(),
+            behind.required
+        ),
+        ("m9", 0, migrate::latest_version(migrate::STORE))
+    );
+    assert_eq!(
+        migrate::schema_behind(&mut conn, migrate::Scopes::AllStores).await?,
+        Some(behind)
+    );
+
+    sqlx::query(
+        "UPDATE pges.scopes SET schema_version = 0, min_compatible = 0 WHERE scope = 'pges'",
+    )
+    .execute(&mut conn)
+    .await?;
+    let behind = migrate::schema_behind(&mut conn, migrate::Scopes::OneStore(&m8))
+        .await?
+        .unwrap();
+    assert_eq!(
+        (
+            behind.scope.as_str(),
+            behind.database.get(),
+            behind.required
+        ),
+        ("pges", 0, migrate::latest_version(migrate::SHARED))
+    );
+    conn.close().await?;
+    db.cleanup().await
+}
+
 async fn store_names(conn: &mut sqlx::PgConnection) -> Result<Vec<String>> {
     Ok(
         sqlx::query_scalar("SELECT schema_name FROM pges.stores ORDER BY schema_name")

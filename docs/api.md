@@ -728,7 +728,8 @@ a `u64`.
 `min_compatible`, SHA-256 checksum); versions and `min_compatible` are `migrate::SchemaVersion`. `migrate::latest_version(migrations)`
 is the newest version a list knows, and `migrate::crate_too_old(conn, Scopes::OneStore(&name) | Scopes::AllStores)`
 returns the first scope whose `min_compatible` is above it (`migrate::CrateTooOld { scope, min_compatible,
-crate_version }`), the check `Store::open` makes at start. `register_category` is idempotent, creates the category and its partitions in one
+crate_version }`), the check `Store::open` makes at start. `migrate::schema_behind(conn, scopes)` returns the
+first scope whose schema version is below it (`migrate::SchemaBehind { scope, database, required }`). `register_category` is idempotent, creates the category and its partitions in one
 transaction, and never changes an existing category's bucket. When a rollback fails too, it returns the
 error of the failed attempt, not the rollback's. `change_bucket` does, from the upper bound of
 the newest leaf, so leaves never overlap. `maintain` must run on a schedule: besides leaves, it creates the
@@ -1205,7 +1206,7 @@ The first `.categories(..)` takes a `NonEmpty<CategoryName>`, later ones any ite
 
 | Error | Variants |
 |---|---|
-| `subscription::SubscribeError` | `PoolTooSmall { max_connections, needed }`, `UnknownCategory(CategoryName)`, `DefinitionChanged { stored, requested }`, `ShardsChanged { stored, requested }`, `CursorBeforeHorizon { category, cursor, horizon }`, `HandlerFailed { first, last, source }`, `UnknownEventType { position, category, type_id }`, `Frame { position, source }`, `Corrupt { position, reason }`, `CrateTooOld { scope, min_compatible, crate_version }`, `Wake(WakeError)`, `Database(DbError)`, `Aborted` |
+| `subscription::SubscribeError` | `PoolTooSmall { max_connections, needed }`, `UnknownCategory(CategoryName)`, `DefinitionChanged { stored, requested }`, `ShardsChanged { stored, requested }`, `CursorBeforeHorizon { category, cursor, horizon }`, `HandlerFailed { first, last, source }`, `UnknownEventType { position, category, type_id }`, `Frame { position, source }`, `Corrupt { position, reason }`, `CrateTooOld { scope, min_compatible, crate_version }`, `SchemaBehind { scope, database, required }`, `Wake(WakeError)`, `Database(DbError)`, `Aborted` |
 | `waker::WakeError` | `Closed`, `Database(DbError)`, `Other(BoxError)` |
 | `waker::grpc::TlsError` (`pges_core::tls::TlsError`) | `NoCertificate`, `UnreadableCertificate { reason }`, `InvalidCertificate { reason }`, `NoPrivateKey`, `UnreadablePrivateKey { reason }`, `MultiplePrivateKeys { count }`, `KeyMismatch`, `NoCaCertificate`, `UnreadableCaCertificate { reason }`, `InvalidCaCertificate { reason }`, `Rejected { reason }` (Core types) |
 | `backfill::BackfillError` | `PoolTooSmall { max_connections, needed }`, `UnknownCategory(CategoryName)`, `UnknownSubscription(SubscriptionName)`, `DefinitionChanged { stored, requested: Definition }`, `UntilAhead { until, head }`, `Overtaken`, `HandlerFailed { first, last, source }`, `UnknownEventType { position, category, type_id }`, `Frame { position, source }`, `Corrupt { position, reason }`, `Database(DbError)` |
@@ -1372,6 +1373,9 @@ pub enum RunError {
     CrateTooOld { scope: String, min_compatible: SchemaVersion, crate_version: SchemaVersion },
                                              // a migration dropped support for this release; found
                                              // at the next lease renewal or acquire (Versioning)
+    SchemaBehind { scope: String, database: SchemaVersion, required: SchemaVersion },
+                                             // this release's migrations have not run; found at
+                                             // the next lease renewal or acquire (Versioning)
 }
 ```
 
@@ -2089,7 +2093,7 @@ They are ordinary subscribers, so they get leases, checkpoints and backfills for
 | What | Where | Rule |
 |---|---|---|
 | Crates | Cargo | semver; before 1.0 a minor bump is breaking |
-| Database schema, per scope | `pges.migrations`, `pges.scopes` | migrations are embedded and checksummed. `Store::open` fails if the database is behind (run `pges-sequencer migrate`, call `migrate::run_all`, or enable auto-migrate), and fails if the crate's version is below `min_compatible`. Running subscriptions and sequencers check again whenever they renew or take a lease (Rolling upgrades). Migrations are expand/contract: a new schema version stays usable by the previous crate release, so `min_compatible` only moves in a later release. Migration 0001 is frozen from 0.1.0 on: schema changes are new migrations, never edits (schema.md, Migrations) |
+| Database schema, per scope | `pges.migrations`, `pges.scopes` | migrations are embedded and checksummed. `Store::open` fails if the database is behind (run `pges-sequencer migrate`, call `migrate::run_all`, or enable auto-migrate), and fails if the crate's version is below `min_compatible`. Running subscriptions and sequencers check both again whenever they renew or take a lease (Rolling upgrades). Migrations are expand/contract: a new schema version stays usable by the previous crate release, so `min_compatible` only moves in a later release. Migration 0001 is frozen from 0.1.0 on: schema changes are new migrations, never edits (schema.md, Migrations) |
 | Payload frame | `commits.format`, `snapshots.format` | readers support every format ever written. Writers switch to a new format only via `StoreConfig::write_format`, after all readers are upgraded |
 | Event schemas | per event, inside the frame | additive, defaulted fields need no bump. Anything else, including a codec change, bumps `version` and adds an upcaster. Type names never change |
 | New event types and versions | writers | a writer may emit a new type or a new version only after every reader understands it, or after readers use `OnUnknown::Skip`; the same rule as the frame format |
@@ -2121,6 +2125,12 @@ it raises `min_compatible`, and the releases below it no longer work. (2026-11-2
   checkpoint carried the refused renewal is rolled back. A refused acquire takes no lease, changes no fence
   and stops the standby with the same error, whether or not the lease was free; it is not retried. So only
   a standby of a supported release takes over the released lease.
+- Run a release's migrations before its processes start. `Store::open` without auto-migrate fails with
+  `OpenError::SchemaBehind` while a scope is behind. A subscription or sequencer of the new release that
+  runs on a scope its migrations have not reached yet takes no lease, or gives up the one it holds, and
+  stops with `SubscribeError::SchemaBehind` or `RunError::SchemaBehind`, by the same renewal and acquire
+  check: the statements also refuse while the crate's version is above a scope's `schema_version`. The
+  sequencer checks every store, so one store not yet migrated stops it.
 - Between the migration and that renewal, an old leader keeps working for up to half a lease. Appends,
   reads and backfills run no lease and are not checked after `Store::open`.
 - The check costs nothing extra while the crate is supported: it is a subquery on `pges.scopes` in the

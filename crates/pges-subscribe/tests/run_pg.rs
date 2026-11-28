@@ -2149,6 +2149,140 @@ async fn a_subscription_past_its_crate_does_not_take_a_released_lease() -> Resul
     Ok(())
 }
 
+/// A subscription of a release newer than the schema (the shared scope, the store or its outbox scope set
+/// back below the crate's schema version, as before a release's migrations ran) stops at its next lease
+/// renewal with `SchemaBehind`, sharded or not, and releases its leases.
+#[tokio::test]
+async fn a_schema_behind_the_crate_stops_subscriptions_at_renewal() -> Result<()> {
+    for (outbox, behind) in [
+        (pges_postgres::store::Outbox::Disabled, "pges"),
+        (pges_postgres::store::Outbox::Disabled, "es"),
+        (pges_postgres::store::Outbox::Enabled, "es.outbox"),
+    ] {
+        let f = Fixture::new(outbox).await?;
+        f.append(Cat::Jobs, stream::StreamId::new_v7(), 1).await?;
+        f.sequence_all().await?;
+
+        let builder = |name: &str| {
+            f.store
+                .subscription(subscription::SubscriptionName::parse(name).unwrap())
+                .categories(non_empty![category!("jobs")])
+                .lease(interval!(400 ms))
+        };
+        let single = common::Running::spawn(builder("new").run_pg(Recorder::new("new")));
+        let sharded = common::Running::spawn(
+            builder("new_sharded")
+                .sharded(pges_subscribe::shards!(2))
+                .run_pg(Recorder::new("new_sharded")),
+        );
+        delivered(&f, "new", 1).await?;
+        delivered(&f, "new_sharded", 1).await?;
+
+        let updated = sqlx::query(
+            "UPDATE pges.scopes SET schema_version = 0, min_compatible = 0 WHERE scope = $1",
+        )
+        .bind(behind)
+        .execute(&f.pool)
+        .await?;
+        assert_eq!(updated.rows_affected(), 1, "{behind}");
+        for running in [single, sharded] {
+            let error = running.stopped().await?;
+            assert!(
+                matches!(
+                    &error,
+                    subscription::SubscribeError::SchemaBehind { scope, database, required }
+                        if scope == behind && database.get() == 0 && required.get() == 1
+                ),
+                "{behind}: {error}"
+            );
+        }
+        let leased: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM es.subscriptions WHERE lease_until IS NOT NULL",
+        )
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!(leased, 0, "{behind}: the leases were released");
+        f.finish().await?;
+    }
+    Ok(())
+}
+
+/// A subscription of a release newer than the schema (the shared scope, the store or its outbox scope below
+/// the crate's schema version) does not take a released lease, sharded or not: it stops with
+/// `SchemaBehind` without recovering first, and every shard's fence and lease are left as they were.
+#[tokio::test]
+async fn a_subscription_ahead_of_the_schema_does_not_take_a_released_lease() -> Result<()> {
+    for (outbox, behind) in [
+        (pges_postgres::store::Outbox::Disabled, "pges"),
+        (pges_postgres::store::Outbox::Disabled, "es"),
+        (pges_postgres::store::Outbox::Enabled, "es.outbox"),
+    ] {
+        let f = Fixture::new(outbox).await?;
+        f.append(Cat::Jobs, stream::StreamId::new_v7(), 1).await?;
+        f.sequence_all().await?;
+
+        let builder = |name: &str| {
+            f.store
+                .subscription(subscription::SubscriptionName::parse(name).unwrap())
+                .categories(non_empty![category!("jobs")])
+                .lease(interval!(400 ms))
+        };
+        let single = || common::Running::spawn(builder("new").run_pg(Recorder::new("new")));
+        let sharded = || {
+            common::Running::spawn(
+                builder("new_sharded")
+                    .sharded(pges_subscribe::shards!(2))
+                    .run_pg(Recorder::new("new_sharded")),
+            )
+        };
+        let (first, first_sharded) = (single(), sharded());
+        delivered(&f, "new", 1).await?;
+        delivered(&f, "new_sharded", 1).await?;
+        first.stop().await?;
+        first_sharded.stop().await?;
+
+        let leases = || {
+            sqlx::query_as::<_, (String, i16, i64, Option<String>, bool)>(
+                "SELECT name, shard, fence, lease_owner::text, lease_until IS NULL FROM es.subscriptions \
+                 ORDER BY name, shard",
+            )
+            .fetch_all(&f.pool)
+        };
+        let before = leases().await?;
+        assert_eq!(before.len(), 3);
+        assert!(
+            before.iter().all(|row| row.4),
+            "every lease was released: {before:?}"
+        );
+
+        let updated = sqlx::query(
+            "UPDATE pges.scopes SET schema_version = 0, min_compatible = 0 WHERE scope = $1",
+        )
+        .bind(behind)
+        .execute(&f.pool)
+        .await?;
+        assert_eq!(updated.rows_affected(), 1, "{behind}");
+        for running in [single(), sharded()] {
+            let error = running.stopped().await?;
+            assert!(
+                matches!(
+                    &error,
+                    subscription::SubscribeError::SchemaBehind { scope, database, required }
+                        if scope == behind && database.get() == 0 && required.get() == 1
+                ),
+                "{behind}: {error}"
+            );
+        }
+        assert_eq!(
+            leases().await?,
+            before,
+            "{behind}: no lease was taken or changed"
+        );
+        f.finish().await?;
+    }
+    Ok(())
+}
+
 /// Counts its calls; the first waits until the test lets it go. Implements both handler kinds.
 #[derive(Clone)]
 struct FirstWaits {

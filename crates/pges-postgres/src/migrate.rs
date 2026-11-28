@@ -449,7 +449,7 @@ pub fn latest_version(migrations: &[Migration]) -> SchemaVersion {
     migrations.last().map_or(SchemaVersion::NONE, |m| m.version)
 }
 
-/// The scopes [`crate_too_old`] reads.
+/// The scopes [`crate_too_old`] and [`schema_behind`] read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Scopes<'a> {
@@ -512,6 +512,61 @@ pub async fn crate_too_old(
         },
         scope: row.scope,
         min_compatible: SchemaVersion(row.min_compatible),
+    }))
+}
+
+/// A scope whose schema is older than this crate needs: the release's migrations have not run on it yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SchemaBehind {
+    /// `pges`, a store's name, or a store's outbox scope (`<store>.outbox`).
+    pub scope: String,
+    /// The scope's schema version in the database.
+    pub database: SchemaVersion,
+    /// The schema version this crate needs for the scope.
+    pub required: SchemaVersion,
+}
+
+/// Finds a scope whose schema is older than this crate needs, the check [`store::Store::open`] makes at start
+/// ([`store::OpenError::SchemaBehind`]): the shared scope first, then stores by name, each store's outbox scope
+/// right after the store. `None` when every scope read is at this crate's version or newer.
+///
+/// Subscriptions and the sequencer run it after a lease renewal or acquire was refused, as [`crate_too_old`]:
+/// both statements also refuse while a scope is behind, so a process started before the migrations ran
+/// takes no lease, and stops instead of running its statements on the older schema.
+pub async fn schema_behind(
+    conn: &mut PgConnection,
+    scopes: Scopes<'_>,
+) -> Result<Option<SchemaBehind>, error::DbError> {
+    let (shared_version, store_version, outbox_version) = (
+        latest_version(SHARED),
+        latest_version(STORE),
+        latest_version(OUTBOX),
+    );
+    let store = match scopes {
+        Scopes::OneStore(store) => Some(store.as_str()),
+        Scopes::AllStores => None,
+    };
+    let row = statement::behind::Query::fixed()
+        .bind(statement::behind::Params {
+            shared_version: shared_version.get(),
+            store_version: store_version.get(),
+            store,
+            outbox_version: outbox_version.get(),
+        })
+        .fetch_optional(conn)
+        .await?;
+
+    Ok(row.map(|row| SchemaBehind {
+        required: if row.scope == SHARED_SCOPE {
+            shared_version
+        } else if row.scope.ends_with(&format!(".{OUTBOX_SCOPE_SUFFIX}")) {
+            outbox_version
+        } else {
+            store_version
+        },
+        scope: row.scope,
+        database: SchemaVersion(row.schema_version),
     }))
 }
 

@@ -402,6 +402,19 @@ pub enum RunError {
         /// The newest schema version this crate knows for the scope.
         crate_version: migrate::SchemaVersion,
     },
+    /// The shared scope's or a store's schema is older than this crate needs: the release's migrations have
+    /// not run on it yet. Found on the next lease renewal or attempt to take the lease, which the database then
+    /// refuses: a leader releases its lease, and a standby does not take it. Fatal. Run the migrations, then
+    /// start the sequencer again.
+    #[error("scope {scope} is at schema version {database}; this crate needs {required}")]
+    SchemaBehind {
+        /// `pges`, a store's name, or a store's outbox scope (`<store>.outbox`).
+        scope: String,
+        /// The scope's schema version in the database.
+        database: migrate::SchemaVersion,
+        /// The schema version this crate needs for the scope.
+        required: migrate::SchemaVersion,
+    },
 }
 
 impl RunError {
@@ -492,13 +505,9 @@ async fn standby<S: source::Source>(
             Ok(Some(mut term)) => match lead(ctx, source, &mut term, shutdown.as_mut()).await? {
                 Ended::Shutdown => return Ok(()),
                 Ended::LeaseLost => {
-                    if let Some(too_old) = crate_too_old(ctx).await {
+                    if let Some(error) = incompatible(ctx).await {
                         release(ctx, &mut term).await;
-                        return Err(RunError::CrateTooOld {
-                            scope: too_old.scope,
-                            min_compatible: too_old.min_compatible,
-                            crate_version: too_old.crate_version,
-                        });
+                        return Err(error);
                     }
                     ctx.watch.set_status(Status::Standby);
                 }
@@ -524,14 +533,10 @@ async fn acquire(
     let acquired = match lease::acquire(&mut conn, ctx.ttl, ctx.config.leader.as_deref()).await? {
         lease::Acquire::Taken(acquired) => acquired,
         lease::Acquire::Held => return Ok(None),
-        lease::Acquire::TooOld => {
+        lease::Acquire::Incompatible => {
             drop(conn);
-            return match crate_too_old(ctx).await {
-                Some(too_old) => Err(RunError::CrateTooOld {
-                    scope: too_old.scope,
-                    min_compatible: too_old.min_compatible,
-                    crate_version: too_old.crate_version,
-                }),
+            return match incompatible(ctx).await {
+                Some(error) => Err(error),
                 None => Ok(None),
             };
         }
@@ -610,16 +615,32 @@ async fn lead_term<S: source::Source>(
     }
 }
 
-/// After a refused renewal or acquire: the scope that no longer supports this crate, if a migration is why.
-/// Both check every scope, as the sequencer writes to every store. `None` also when the check fails: a term
-/// then ends as a lost lease and a standby tries again, and the next renewal or acquire checks again.
-async fn crate_too_old(ctx: &Ctx<'_>) -> Option<migrate::CrateTooOld> {
+/// After a refused renewal or acquire: why the database does not support this crate, if that is why
+/// ([`RunError::CrateTooOld`] or [`RunError::SchemaBehind`]). Both check every scope, as the sequencer writes
+/// to every store. `None` also when the check fails: a term then ends as a lost lease and a standby tries
+/// again, and the next renewal or acquire checks again.
+async fn incompatible(ctx: &Ctx<'_>) -> Option<RunError> {
     let mut conn = ctx.pool.acquire().await.ok()?;
 
-    migrate::crate_too_old(&mut conn, migrate::Scopes::AllStores)
+    if let Some(too_old) = migrate::crate_too_old(&mut conn, migrate::Scopes::AllStores)
         .await
-        .ok()
-        .flatten()
+        .ok()?
+    {
+        return Some(RunError::CrateTooOld {
+            scope: too_old.scope,
+            min_compatible: too_old.min_compatible,
+            crate_version: too_old.crate_version,
+        });
+    }
+    let behind = migrate::schema_behind(&mut conn, migrate::Scopes::AllStores)
+        .await
+        .ok()??;
+
+    Some(RunError::SchemaBehind {
+        scope: behind.scope,
+        database: behind.database,
+        required: behind.required,
+    })
 }
 
 /// Gives the lease up, on the term's connection or, if that one failed, on a new one.

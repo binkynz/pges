@@ -325,3 +325,84 @@ async fn a_sequencer_past_its_crate_does_not_take_a_free_lease() -> Result<()> {
     }
     Ok(())
 }
+
+/// A sequencer of a release newer than the schema (here the shared scope, a store or its outbox scope set
+/// back below the crate's schema version, as before a release's migrations ran) stops at its next lease
+/// renewal with `SchemaBehind`, and its lease is released.
+#[tokio::test]
+async fn a_schema_behind_the_crate_stops_the_leader_at_renewal() -> Result<()> {
+    for behind in ["pges", "es", "es.outbox"] {
+        let f = Fixture::new().await?;
+        let running = f.start(common::fast()).await?;
+        running.wait_leading().await?;
+        f.append(Target::Job(stream::StreamId::new_v7()), 1).await?;
+        common::wait_sequenced(&f.pool, 1).await?;
+
+        let updated = sqlx::query(
+            "UPDATE pges.scopes SET schema_version = 0, min_compatible = 0 WHERE scope = $1",
+        )
+        .bind(behind)
+        .execute(&f.pool)
+        .await?;
+        assert_eq!(updated.rows_affected(), 1, "{behind}");
+        let result = running.result().await;
+
+        assert!(
+            matches!(
+                result.as_ref().map_err(|error| &**error),
+                Err(sequencer::RunError::SchemaBehind { scope, database, required })
+                    if scope == behind && database.get() == 0 && required.get() == 1
+            ),
+            "{behind}: {result:?}"
+        );
+        let released: bool = sqlx::query_scalar("SELECT lease_until IS NULL FROM pges.sequencer")
+            .fetch_one(&f.pool)
+            .await?;
+        assert!(released, "{behind}");
+        f.finish().await?;
+    }
+    Ok(())
+}
+
+/// A sequencer of a release newer than the schema (the shared scope, a store or its outbox scope below the
+/// crate's schema version) does not take a free lease: it stops with `SchemaBehind`, and the lease row is
+/// left as it was.
+#[tokio::test]
+async fn a_sequencer_ahead_of_the_schema_does_not_take_a_free_lease() -> Result<()> {
+    for behind in ["pges", "es", "es.outbox"] {
+        let f = Fixture::new().await?;
+        let updated = sqlx::query(
+            "UPDATE pges.scopes SET schema_version = 0, min_compatible = 0 WHERE scope = $1",
+        )
+        .bind(behind)
+        .execute(&f.pool)
+        .await?;
+        assert_eq!(updated.rows_affected(), 1, "{behind}");
+        let lease_row = || {
+            sqlx::query_as::<_, (i64, Option<String>, bool)>(
+                "SELECT fence, leader, lease_until IS NULL FROM pges.sequencer",
+            )
+            .fetch_one(&f.pool)
+        };
+        let before = lease_row().await?;
+        assert!(before.2, "the lease is free");
+
+        let result = f.start(common::fast()).await?.result().await;
+
+        assert!(
+            matches!(
+                result.as_ref().map_err(|error| &**error),
+                Err(sequencer::RunError::SchemaBehind { scope, database, required })
+                    if scope == behind && database.get() == 0 && required.get() == 1
+            ),
+            "{behind}: {result:?}"
+        );
+        assert_eq!(
+            lease_row().await?,
+            before,
+            "{behind}: the lease was not touched"
+        );
+        f.finish().await?;
+    }
+    Ok(())
+}

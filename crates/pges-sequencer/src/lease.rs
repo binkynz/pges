@@ -13,9 +13,10 @@ pub(crate) enum Acquire {
     Taken(Acquired),
     /// Another sequencer holds the lease.
     Held,
-    /// A migration raised the shared or a store's `min_compatible` above this crate's schema version
-    /// ([`migrate::crate_too_old`] tells which); the lease was not taken.
-    TooOld,
+    /// This crate's schema version is outside the window of the shared scope or a store's: below its
+    /// `min_compatible` ([`migrate::crate_too_old`]) or above its schema version
+    /// ([`migrate::schema_behind`]). The lease was not taken.
+    Incompatible,
 }
 
 /// A lease taken.
@@ -30,7 +31,7 @@ pub(crate) struct StoredToken {
     pub(crate) token: Option<Vec<u8>>,
 }
 
-/// Takes the lease if it is free or expired, bumping the fence, unless the database no longer supports this
+/// Takes the lease if it is free or expired, bumping the fence, unless the database does not support this
 /// crate.
 pub(crate) async fn acquire(
     conn: &mut PgConnection,
@@ -48,8 +49,8 @@ pub(crate) async fn acquire(
         .fetch_one(&mut *conn)
         .await?;
 
-    Ok(match (row.too_old, row.fence) {
-        (Some(true), _) => Acquire::TooOld,
+    Ok(match (row.incompatible, row.fence) {
+        (Some(true), _) => Acquire::Incompatible,
         (_, Some(fence)) => Acquire::Taken(Acquired {
             fence: sequencer::Fence::new(fence),
             halted: row.halted,
@@ -108,8 +109,8 @@ pub(crate) async fn halt_unleased(
     Ok(())
 }
 
-/// Extends the lease. `false`: another sequencer took it over, or the database no longer supports this
-/// crate ([`migrate::crate_too_old`]); stand down.
+/// Extends the lease. `false`: another sequencer took it over, or the database does not support this crate
+/// ([`migrate::crate_too_old`], [`migrate::schema_behind`]); stand down.
 pub(crate) async fn renew(
     conn: &mut PgConnection,
     fence: sequencer::Fence,

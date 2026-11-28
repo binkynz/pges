@@ -711,6 +711,7 @@ impl BackfillError {
             | E::ShardsChanged { .. }
             | E::HandlerFailed { .. }
             | E::CrateTooOld { .. }
+            | E::SchemaBehind { .. }
             | E::Wake(_)
             | E::Aborted => Self::Corrupt {
                 position: position::Position::BEGINNING,

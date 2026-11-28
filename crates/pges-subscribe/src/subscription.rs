@@ -1094,6 +1094,19 @@ pub enum SubscribeError {
         /// The newest schema version this crate knows for the scope.
         crate_version: migrate::SchemaVersion,
     },
+    /// The shared scope's, the store's or its outbox scope's schema is older than this crate needs: the
+    /// release's migrations have not run on it yet. Found on the next lease renewal or attempt to take a
+    /// lease, which the database then refuses: a holder releases its lease, and a standby does not take one.
+    /// Run the migrations, then start the subscription again.
+    #[error("scope {scope} is at schema version {database}; this crate needs {required}")]
+    SchemaBehind {
+        /// `pges`, the store's name, or its outbox scope (`<store>.outbox`).
+        scope: String,
+        /// The scope's schema version in the database.
+        database: migrate::SchemaVersion,
+        /// The schema version this crate needs for the scope.
+        required: migrate::SchemaVersion,
+    },
     /// The waker failed. Retried.
     #[error(transparent)]
     Wake(waker::WakeError),
@@ -1815,7 +1828,7 @@ impl Ctx {
 
     /// Takes the lease of the lowest shard whose lease is free or lapsed. `None`: every shard is leased.
     /// Fails with [`SubscribeError::CrateTooOld`], taking nothing, once a migration dropped support for this
-    /// crate.
+    /// crate, and with [`SubscribeError::SchemaBehind`] while the release's migrations have not run.
     async fn acquire(&self) -> Result<Option<Term>, SubscribeError> {
         let sent = Instant::now();
         let row = self
@@ -1833,17 +1846,9 @@ impl Ctx {
             })
             .fetch_one(&self.pool)
             .await?;
-        if row.too_old == Some(true) {
-            let mut conn = self.pool.acquire().await?;
-            let too_old = migrate::crate_too_old(&mut conn, migrate::Scopes::OneStore(&self.store))
-                .await
-                .map_err(SubscribeError::Database)?;
-            return match too_old {
-                Some(too_old) => Err(SubscribeError::CrateTooOld {
-                    scope: too_old.scope,
-                    min_compatible: too_old.min_compatible,
-                    crate_version: too_old.crate_version,
-                }),
+        if row.incompatible == Some(true) {
+            return match self.incompatible().await? {
+                Some(error) => Err(error),
                 None => Ok(None),
             };
         }
@@ -2056,26 +2061,44 @@ impl Ctx {
     }
 
     /// Ends a term whose lease renewal or fenced checkpoint was refused. Renewals are also refused once a
-    /// migration dropped support for this crate; that stops the subscription with
-    /// [`SubscribeError::CrateTooOld`] instead of standing by. If the check itself fails, the term ends as a
-    /// lost lease and the next renewal checks again.
+    /// migration dropped support for this crate, or while the release's migrations have not run; that stops
+    /// the subscription with [`SubscribeError::CrateTooOld`] or [`SubscribeError::SchemaBehind`] instead of
+    /// standing by. If the check itself fails, the term ends as a lost lease and the next renewal checks
+    /// again.
     async fn lost_lease(&self, term: &Term) -> Result<Ended, SubscribeError> {
-        let too_old = match self.pool.acquire().await {
-            Ok(mut conn) => {
-                migrate::crate_too_old(&mut conn, migrate::Scopes::OneStore(&self.store)).await
-            }
-            Err(error) => Err(error.into()),
-        };
-        let Ok(Some(too_old)) = too_old else {
+        let Ok(Some(error)) = self.incompatible().await else {
             return Ok(Ended::LostLease);
         };
 
         self.release(term).await;
-        Err(SubscribeError::CrateTooOld {
-            scope: too_old.scope,
-            min_compatible: too_old.min_compatible,
-            crate_version: too_old.crate_version,
-        })
+        Err(error)
+    }
+
+    /// After a refused renewal or acquire: why the database does not support this crate, if that is why.
+    /// Reads the shared scope and the store's scopes, the ones the renewal and acquire statements check.
+    async fn incompatible(&self) -> Result<Option<SubscribeError>, SubscribeError> {
+        let mut conn = self.pool.acquire().await?;
+        let scopes = migrate::Scopes::OneStore(&self.store);
+
+        if let Some(too_old) = migrate::crate_too_old(&mut conn, scopes)
+            .await
+            .map_err(SubscribeError::Database)?
+        {
+            return Ok(Some(SubscribeError::CrateTooOld {
+                scope: too_old.scope,
+                min_compatible: too_old.min_compatible,
+                crate_version: too_old.crate_version,
+            }));
+        }
+        let behind = migrate::schema_behind(&mut conn, scopes)
+            .await
+            .map_err(SubscribeError::Database)?;
+
+        Ok(behind.map(|behind| SubscribeError::SchemaBehind {
+            scope: behind.scope,
+            database: behind.database,
+            required: behind.required,
+        }))
     }
 
     /// Gives the lease up, so a standby takes over at once. Best effort: if it fails, the lease lapses.

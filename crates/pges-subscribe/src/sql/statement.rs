@@ -206,7 +206,7 @@ pges_postgres::typed_query! {
             outbox_version: i32,
         },
         row {
-            too_old: Option<bool>,
+            incompatible: Option<bool>,
             shard: Option<i16>,
             fence: Option<i64>,
             position: Option<i64>,

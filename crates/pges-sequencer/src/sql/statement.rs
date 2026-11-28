@@ -21,7 +21,7 @@ macro_rules! sql_file {
 }
 
 pges_postgres::typed_query! {
-    /// Takes the lease if it is free or expired, while the database still supports this crate.
+    /// Takes the lease if it is free or expired, while the database supports this crate.
     pub LEASE_ACQUIRE, mod lease_acquire {
         name: "lease/acquire",
         files: [sql_file!("lease/acquire.sql")],
@@ -33,7 +33,7 @@ pges_postgres::typed_query! {
             outbox_version: i32,
         },
         row {
-            too_old: Option<bool>,
+            incompatible: Option<bool>,
             fence: Option<i64>,
             source: Option<String>,
             source_token: Option<Vec<u8>>,
