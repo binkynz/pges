@@ -502,6 +502,23 @@ crates and features in that step is generated from `cargo metadata`, and it also
 feature. GitHub service containers cannot pass `-c wal_level=logical` to PostgreSQL, so the tests start their
 own container. A separate nightly workflow repeats the concurrency tests under contention (Stress, below).
 
+Two more jobs guard releases:
+
+- `semver` runs `cargo-semver-checks` on every published crate against its newest release on crates.io. A
+  breaking change fails it unless the workspace version has the next minor version. It skips
+  `#[doc(hidden)]` items (`pges_postgres::sql`, the `__private` modules): the crates depend on each other with
+  exact versions, so only crates of one release use them.
+- `upgrade` starts `postgres:18` as a service, builds a database with the previous release from crates.io
+  (`ci/upgrade`, outside the workspace: a store with the outbox, two commits, sequenced, and a `run_pg`
+  subscription that handled them), then runs `crates/pges/tests/upgrade.rs` on it with `--ignored`: it
+  migrates, reads the stream, appends, and the sequencer and subscription resume from the stored token and
+  cursor. To run it locally, run `ci/upgrade` with `DATABASE_URL` set to an empty database, then
+  `cargo test -p pges --features wake-inproc,sequencer-outbox --test upgrade -- --ignored` with
+  `PGES_UPGRADE_DATABASE_URL` set to the same database.
+
+`.github/workflows/release.yml` runs this workflow on the tagged commit and publishes only when it passes
+(AGENTS.md, Releasing).
+
 The test job also runs `cargo test -p pges-core -p pges-postgres -p pges-subscribe -p pges-sequencer` on
 default features (since 79b7004). `pges-examples` enables optional features of `pges` (`otel` among them),
 and feature unification turns them on for every crate in a workspace run, even without `--all-features`. So

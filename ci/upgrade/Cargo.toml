@@ -1,0 +1,18 @@
+# Builds a database with the previous pges release, for the upgrade job in .github/workflows/ci.yml. Not part
+# of the workspace: it depends on the published crates, not on the code in this repository. After a release,
+# pin the release before it here.
+[package]
+name = "pges-upgrade"
+description = "Builds a database with the previous pges release"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1.0.105"
+pges = { version = "=0.1.0", default-features = false, features = ["derive", "subscribe", "wake-inproc", "sequencer-outbox"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid"] }
+tokio = { version = "1.44", features = ["macros", "rt-multi-thread", "sync", "time"] }

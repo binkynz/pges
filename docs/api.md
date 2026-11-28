@@ -2092,7 +2092,7 @@ They are ordinary subscribers, so they get leases, checkpoints and backfills for
 
 | What | Where | Rule |
 |---|---|---|
-| Crates | Cargo | semver; before 1.0 a minor bump is breaking |
+| Crates | Cargo | semver; before 1.0 a minor bump is breaking. The crates are released together with one version and depend on each other with exact versions (`=0.1.0`), so an application uses one release of all of them |
 | Database schema, per scope | `pges.migrations`, `pges.scopes` | migrations are embedded and checksummed. `Store::open` fails if the database is behind (run `pges-sequencer migrate`, call `migrate::run_all`, or enable auto-migrate), and fails if the crate's version is below `min_compatible`. Running subscriptions and sequencers check both again whenever they renew or take a lease (Rolling upgrades). Migrations are expand/contract: a new schema version stays usable by the previous crate release, so `min_compatible` only moves in a later release. Migration 0001 is frozen from 0.1.0 on: schema changes are new migrations, never edits (schema.md, Migrations) |
 | Payload frame | `commits.format`, `snapshots.format` | readers support every format ever written. Writers switch to a new format only via `StoreConfig::write_format`, after all readers are upgraded |
 | Event schemas | per event, inside the frame | additive, defaulted fields need no bump. Anything else, including a codec change, bumps `version` and adds an upcaster. Type names never change |

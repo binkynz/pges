@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # release.yml runs it on the tagged commit before publishing.
+  workflow_call:
 
 env:
   CARGO_TERM_COLOR: always
@@ -69,3 +71,45 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # Compares each published crate with its newest release on crates.io: a breaking change needs a minor
+  # version bump (0.1 to 0.2). It skips #[doc(hidden)] items (pges_postgres::sql, pges_core::__private,
+  # pges_subscribe::__private). Only crates of one release use them: the crates depend on each other with
+  # exact versions.
+  semver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+
+  # Builds a database with the previous release from crates.io (ci/upgrade), then runs this code on it:
+  # migrate, read, append, sequence and subscribe (crates/pges/tests/upgrade.rs).
+  upgrade:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: pges
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            ci/upgrade -> target
+      - run: cargo run --locked --manifest-path ci/upgrade/Cargo.toml
+        env:
+          DATABASE_URL: postgres://postgres:pges@localhost:5432/postgres
+      - run: cargo test -p pges --features wake-inproc,sequencer-outbox --test upgrade -- --ignored
+        env:
+          PGES_UPGRADE_DATABASE_URL: postgres://postgres:pges@localhost:5432/postgres
