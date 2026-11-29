@@ -93,7 +93,7 @@ pub(super) async fn deliver_pg(
     let xact = match ctx.hold(&mut tx, term).await {
         Ok(checkpoint::Held::Locked(xact)) => xact,
         Ok(checkpoint::Held::Fenced) => {
-            let _ = tx.rollback().await;
+            handler::roll_back(tx).await;
             return Ok(Delivered::LostLease);
         }
         // The handler has not run, so no error here counts against the retry policy. Under REPEATABLE READ or
@@ -103,7 +103,7 @@ pub(super) async fn deliver_pg(
         // fence are read again, so a moved fence finds the lease lost and a moved cursor is read on from.
         Err(error) => {
             if is_refused(&error) {
-                let _ = tx.rollback().await;
+                handler::roll_back(tx).await;
             }
             return Err(database(error));
         }
@@ -111,7 +111,7 @@ pub(super) async fn deliver_pg(
 
     if let Err(error) = handler.handle(&mut tx, batch).await {
         let error = unless_ended(&mut tx, error).await.map_err(database)?;
-        let _ = tx.rollback().await;
+        handler::roll_back(tx).await;
         return Err(Failure::Handler(error));
     }
     // Without this, the checkpoint would move in autocommit and the commit below do nothing. The handler's
@@ -130,13 +130,13 @@ pub(super) async fn deliver_pg(
     {
         Ok(checkpoint::HeldCheckpoint::Moved(renewed)) => renewed,
         Ok(checkpoint::HeldCheckpoint::Refused) => {
-            let _ = tx.rollback().await;
+            handler::roll_back(tx).await;
             return Ok(Delivered::Refused);
         }
         // A bug in the handler, and its writes may have committed: retrying cannot make the batch exactly
         // once.
         Ok(checkpoint::HeldCheckpoint::OutsideBatch) => {
-            let _ = tx.rollback().await;
+            handler::roll_back(tx).await;
             return Err(Failure::Handler(handler::HandlerError::Fatal(Box::new(
                 HandlerEndedTransaction { after: None },
             ))));
@@ -145,14 +145,14 @@ pub(super) async fn deliver_pg(
         Err(error) if is_aborted_transaction(&error) => {
             let error = handler::HandlerError::Transient(Box::new(AbortedTransaction));
             let error = unless_ended(&mut tx, error).await.map_err(database)?;
-            let _ = tx.rollback().await;
+            handler::roll_back(tx).await;
             return Err(Failure::Handler(error));
         }
         Err(error) if is_refused(&error) => {
             let error = unless_ended(&mut tx, refused(error))
                 .await
                 .map_err(database)?;
-            let _ = tx.rollback().await;
+            handler::roll_back(tx).await;
             return Err(Failure::Handler(error));
         }
         Err(error) => return Err(database(error)),

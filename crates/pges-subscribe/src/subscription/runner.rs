@@ -379,7 +379,13 @@ impl Runner {
                 Err(deliver::Failure::Handler(handler::HandlerError::Transient(source)))
                     if attempt < self.pacing.retry.max_attempts.get() =>
                 {
-                    drop(source);
+                    tracing::warn!(
+                        subscription = %self.ctx.id.name,
+                        shard = term.shard,
+                        attempt,
+                        error = &*source as &dyn std::error::Error,
+                        "the handler failed on a batch; retrying it"
+                    );
                     let backoff = sleep_or_shutdown(self.pacing.retry.wait(attempt), shutdown);
                     // Shutdown first: the shutdown future is fused, so a resolved one never fires again.
                     match lease::renewing(&self.ctx, term, backoff).await {
@@ -450,6 +456,11 @@ impl Runner {
     }
 
     pub(super) fn recovering(&self, error: subscription::SubscribeError) {
+        tracing::warn!(
+            subscription = %self.ctx.id.name,
+            error = &error as &dyn std::error::Error,
+            "the subscription is recovering"
+        );
         self.set_state(subscription::State::Recovering(Arc::new(error)));
     }
 
