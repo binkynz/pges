@@ -1,6 +1,7 @@
-# Builds a database with the previous pges release, for the upgrade job in .github/workflows/ci.yml. Not part
-# of the workspace: it depends on the published crates, not on the code in this repository. After a release,
-# pin the release before it here.
+# Builds a database with the previous pges release, for the upgrade job in .github/workflows/ci.yml
+# (ci/upgrade.sh). Not part of the workspace: it depends on the published crates, not on the code in this
+# repository. After a release, pin it here. ci/upgrade.sh skips the job while the pin is older than 0.2.0,
+# which replaced migration 0001.
 [package]
 name = "pges-upgrade"
 description = "Builds a database with the previous pges release"
