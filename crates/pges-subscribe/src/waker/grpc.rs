@@ -1,14 +1,18 @@
 //! Waking from the sequencer's gRPC watch, `pges.watch.v1.Watch`: the production default, for subscribers in
 //! other processes than the sequencer.
 
-use std::{collections::BTreeMap, fmt, str::FromStr, time::Duration};
+use std::{fmt, str::FromStr, time::Duration};
 
 use tokio::time::Instant;
 
-use pges_core::{category, high_water, interval, lsn, non_empty, position, store};
+use pges_core::{high_water, interval, non_empty, position, store};
 use pges_watch_proto::v1;
 
 use crate::waker;
+
+mod connect;
+mod seen;
+mod tls;
 
 /// Why a [`ClientTls`] could not be built: the same type as [`pges_core::tls::TlsError`].
 #[cfg(feature = "wake-grpc-tls")]
@@ -64,14 +68,14 @@ pub use pges_core::tls::TlsError;
 /// ```
 pub struct GrpcWaker {
     store: store::StoreId,
-    endpoints: Vec<Target>,
+    endpoints: Vec<connect::Target>,
     config: GrpcConfig,
     next_endpoint: usize,
     watching: Option<Watching>,
-    seen: Seen,
+    seen: seen::Seen,
     recheck: Recheck,
     backoff: waker::backoff::Backoff,
-    round: Round,
+    round: connect::Round,
     unreachable_since: Option<Instant>,
 }
 
@@ -99,107 +103,12 @@ impl GrpcWaker {
             config,
             next_endpoint: 0,
             watching: None,
-            seen: Seen::default(),
+            seen: seen::Seen::default(),
             recheck: Recheck::NotDue,
             backoff: waker::backoff::Backoff::default(),
-            round: Round::default(),
+            round: connect::Round::default(),
             unreachable_since: None,
         }
-    }
-
-    /// Opens a stream on the first endpoint that serves one, starting with the one that served last. Fails
-    /// once every endpoint has failed since the last stream opened: with a [`Rejected`] if an endpoint
-    /// refused in a way retrying does not fix, otherwise with the last failure.
-    ///
-    /// Every attempt is recorded before it is awaited, and a dropped attempt counts as failed: a round of
-    /// slow endpoints ends even when the subscriber drops each call before an attempt completes.
-    async fn connect(&mut self) -> Result<Watching, RoundFailed> {
-        while self.round.failed < self.endpoints.len() {
-            let index = self.next_endpoint % self.endpoints.len();
-            self.next_endpoint = index + 1;
-            self.round.failed += 1;
-            self.round.last = format!("{}: the attempt was interrupted", self.endpoints[index].uri);
-            self.unreachable_since.get_or_insert_with(Instant::now);
-
-            // Bounds the HTTP/2 handshake and the response headers too, which the endpoint's own connect
-            // timeout does not.
-            let attempt =
-                tokio::time::timeout(self.config.connect_timeout.get(), self.watch(index)).await;
-            let attempt = attempt.unwrap_or_else(|_| {
-                Err(Failed {
-                    reason: "timed out".to_owned(),
-                    rejection: None,
-                })
-            });
-            match attempt {
-                Ok(stream) => {
-                    self.next_endpoint = index;
-                    self.round = Round::default();
-                    self.unreachable_since = None;
-
-                    return Ok(Watching {
-                        stream,
-                        opened: Instant::now(),
-                        first: First::Awaited,
-                    });
-                }
-                Err(failed) => {
-                    let endpoint = &self.endpoints[index].uri;
-                    self.round.last = format!("{endpoint}: {}", failed.reason);
-                    if let Some(rejection) = failed.rejection {
-                        tracing::warn!(
-                            store = self.store.get(),
-                            endpoint,
-                            reason = failed.reason,
-                            "a gRPC watch endpoint refused the waker"
-                        );
-                        self.round.rejected = Some(Rejected {
-                            store: self.store,
-                            endpoint: endpoint.clone(),
-                            rejection,
-                            reason: failed.reason,
-                        });
-                    }
-                }
-            }
-        }
-
-        let round = std::mem::take(&mut self.round);
-        Err(match round.rejected {
-            Some(rejected) => RoundFailed::Rejected(rejected),
-            None => RoundFailed::Unreachable(round.last),
-        })
-    }
-
-    async fn watch(
-        &self,
-        index: usize,
-    ) -> Result<tonic::codec::Streaming<v1::WatchResponse>, Failed> {
-        let endpoint = match &self.endpoints[index].endpoint {
-            Ok(endpoint) => endpoint,
-            Err(reason) => {
-                return Err(Failed {
-                    reason: reason.clone(),
-                    rejection: Some(Rejection::FailedPrecondition),
-                });
-            }
-        };
-        let channel = endpoint.connect().await.map_err(|error| Failed {
-            reason: chain(&error),
-            rejection: tls_rejection(&error),
-        })?;
-        let mut client = v1::watch_client::WatchClient::new(channel);
-        let response = client
-            .watch(v1::WatchRequest {
-                store_id: self.store.get(),
-            })
-            .await
-            .map_err(|status| Failed {
-                reason: chain(&status),
-                rejection: Rejection::of(&status),
-            })?;
-
-        Ok(response.into_inner())
     }
 }
 
@@ -235,11 +144,11 @@ impl waker::Waker for GrpcWaker {
                             self.backoff.connected();
                             self.watching.insert(watching)
                         }
-                        Err(RoundFailed::Rejected(rejected)) => {
+                        Err(connect::RoundFailed::Rejected(rejected)) => {
                             self.backoff.failed(Instant::now());
                             return Err(waker::WakeError::Other(Box::new(rejected)));
                         }
-                        Err(RoundFailed::Unreachable(last)) => {
+                        Err(connect::RoundFailed::Unreachable(last)) => {
                             let now = Instant::now();
                             self.backoff.failed(now);
                             let since = *self.unreachable_since.get_or_insert(now);
@@ -264,7 +173,7 @@ impl waker::Waker for GrpcWaker {
             match received {
                 Received::Value(Some(term)) => {
                     // The first value of a new stream: values sent while no stream was open are gone.
-                    if watching.first == First::Awaited || term == Term::New {
+                    if watching.first == First::Awaited || term == seen::Term::New {
                         watching.first = First::Received;
                         self.recheck = Recheck::Due;
                     }
@@ -368,153 +277,6 @@ pub struct ClientTls {
     config: tonic::transport::ClientTlsConfig,
 }
 
-#[cfg(feature = "wake-grpc-tls")]
-impl ClientTls {
-    /// Trusts the operating system's root certificates. If none can be loaded, every `https` endpoint fails
-    /// with that reason.
-    pub fn system_roots() -> Self {
-        Self {
-            config: tonic::transport::ClientTlsConfig::new()
-                .with_native_roots()
-                .timeout(TLS_HANDSHAKE_TIMEOUT),
-        }
-    }
-
-    /// Trusts only `ca`, PEM: servers must present a certificate it signed.
-    ///
-    /// Fails with [`TlsError`] when `ca` holds no certificate, unreadable PEM, or a certificate that
-    /// cannot be a trust anchor.
-    pub fn ca(ca: impl AsRef<[u8]>) -> Result<Self, TlsError> {
-        ca_certificates(ca.as_ref())?;
-
-        Self::checked(
-            tonic::transport::ClientTlsConfig::new()
-                .ca_certificate(tonic::transport::Certificate::from_pem(ca))
-                .timeout(TLS_HANDSHAKE_TIMEOUT),
-        )
-    }
-
-    /// Presents the certificate chain `cert` with its private key `key`, both PEM, to servers that require
-    /// client certificates.
-    ///
-    /// Fails with [`TlsError`] when they cannot be used: no certificate or no private key, more than one
-    /// key, unreadable PEM, an invalid certificate, or a key that does not match it. With
-    /// [`ClientTls::system_roots`], also when the system has no root certificates.
-    pub fn identity(self, cert: impl AsRef<[u8]>, key: impl AsRef<[u8]>) -> Result<Self, TlsError> {
-        certificates(cert.as_ref())?;
-        private_key(key.as_ref())?;
-
-        Self::checked(
-            self.config
-                .identity(tonic::transport::Identity::from_pem(cert, key)),
-        )
-    }
-
-    /// Builds the rustls configuration once, so bad certificates fail here, not on every connection attempt.
-    fn checked(config: tonic::transport::ClientTlsConfig) -> Result<Self, TlsError> {
-        tonic::transport::Endpoint::from_static("https://localhost")
-            .tls_config(config.clone())
-            .map_err(|error| refused(&error))?;
-
-        Ok(Self { config })
-    }
-}
-
-/// Checks that `pem` holds certificates, and only readable ones: tonic accepts text with none.
-#[cfg(feature = "wake-grpc-tls")]
-fn certificates(pem: &[u8]) -> Result<(), TlsError> {
-    match pem_certificates(pem) {
-        Ok(certificates) if certificates.is_empty() => Err(TlsError::NoCertificate),
-        Ok(_) => Ok(()),
-        Err(error) => Err(TlsError::UnreadableCertificate {
-            reason: error.to_string(),
-        }),
-    }
-}
-
-/// Checks that `pem` holds certificates that can all be trust anchors: tonic skips those that cannot.
-#[cfg(feature = "wake-grpc-tls")]
-fn ca_certificates(pem: &[u8]) -> Result<(), TlsError> {
-    let certificates =
-        pem_certificates(pem).map_err(|error| TlsError::UnreadableCaCertificate {
-            reason: error.to_string(),
-        })?;
-    if certificates.is_empty() {
-        return Err(TlsError::NoCaCertificate);
-    }
-
-    let mut roots = rustls::RootCertStore::empty();
-    for certificate in certificates {
-        roots
-            .add(certificate)
-            .map_err(|error| TlsError::InvalidCaCertificate {
-                reason: error.to_string(),
-            })?;
-    }
-
-    Ok(())
-}
-
-/// Checks that `pem` holds exactly one private key: tonic takes the first and ignores the rest.
-#[cfg(feature = "wake-grpc-tls")]
-fn private_key(pem: &[u8]) -> Result<(), TlsError> {
-    use rustls_pki_types::pem::PemObject as _;
-
-    let keys = rustls_pki_types::PrivateKeyDer::pem_slice_iter(pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| TlsError::UnreadablePrivateKey {
-            reason: error.to_string(),
-        })?;
-
-    match keys.len() {
-        0 => Err(TlsError::NoPrivateKey),
-        1 => Ok(()),
-        count => Err(TlsError::MultiplePrivateKeys { count }),
-    }
-}
-
-/// The certificates in `pem`, skipping its other sections.
-#[cfg(feature = "wake-grpc-tls")]
-fn pem_certificates(
-    pem: &[u8],
-) -> Result<Vec<rustls_pki_types::CertificateDer<'static>>, rustls_pki_types::pem::Error> {
-    use rustls_pki_types::pem::PemObject as _;
-
-    rustls_pki_types::CertificateDer::pem_slice_iter(pem).collect()
-}
-
-/// Why tonic refused the settings, from the rustls error it wraps. The PEM was checked before, so what is
-/// left is the key and the certificate themselves.
-#[cfg(feature = "wake-grpc-tls")]
-fn refused(error: &tonic::transport::Error) -> TlsError {
-    let mut source = std::error::Error::source(error);
-    while let Some(cause) = source {
-        match cause.downcast_ref::<rustls::Error>() {
-            Some(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch)) => {
-                return TlsError::KeyMismatch;
-            }
-            Some(tls @ rustls::Error::InvalidCertificate(_)) => {
-                return TlsError::InvalidCertificate {
-                    reason: tls.to_string(),
-                };
-            }
-            Some(_) => break,
-            None => source = cause.source(),
-        }
-    }
-
-    TlsError::Rejected {
-        reason: chain(error),
-    }
-}
-
-#[cfg(feature = "wake-grpc-tls")]
-impl fmt::Debug for ClientTls {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ClientTls").finish_non_exhaustive()
-    }
-}
-
 /// The address of a sequencer's gRPC watch: an `http://host:port` URI, or `https://host:port` with the
 /// `wake-grpc-tls` feature, parsed from text with [`str::parse`].
 ///
@@ -529,30 +291,6 @@ impl fmt::Debug for ClientTls {
 /// ```
 #[derive(Debug, Clone)]
 pub struct Endpoint(tonic::transport::Endpoint);
-
-impl Endpoint {
-    fn configured(self, config: &GrpcConfig) -> Target {
-        let uri = self.0.uri().to_string();
-        let endpoint = self
-            .0
-            .connect_timeout(config.connect_timeout.get())
-            .http2_keep_alive_interval(config.keepalive_interval.get())
-            .keep_alive_timeout(config.keepalive_timeout.get())
-            .keep_alive_while_idle(true)
-            .tcp_nodelay(true);
-        #[cfg(feature = "wake-grpc-tls")]
-        let endpoint = match endpoint.uri().scheme_str() {
-            Some("https") => endpoint
-                .tls_config(config.tls.config.clone())
-                .map_err(|error| format!("TLS cannot be set up: {}", chain(&error))),
-            _ => Ok(endpoint),
-        };
-        #[cfg(not(feature = "wake-grpc-tls"))]
-        let endpoint = Ok(endpoint);
-
-        Target { uri, endpoint }
-    }
-}
 
 impl FromStr for Endpoint {
     type Err = EndpointError;
@@ -682,48 +420,8 @@ pub enum Rejection {
     Protocol,
 }
 
-impl Rejection {
-    /// The rejection a gRPC status means, if retrying does not fix it.
-    fn of(status: &tonic::Status) -> Option<Self> {
-        match status.code() {
-            tonic::Code::Unimplemented => Some(Self::Unimplemented),
-            tonic::Code::InvalidArgument => Some(Self::InvalidArgument),
-            tonic::Code::PermissionDenied => Some(Self::PermissionDenied),
-            tonic::Code::Unauthenticated => Some(Self::Unauthenticated),
-            tonic::Code::FailedPrecondition => Some(Self::FailedPrecondition),
-            _ => tls_rejection(status),
-        }
-    }
-}
-
 /// Whether `https` endpoints are supported.
 const TLS: bool = cfg!(feature = "wake-grpc-tls");
-
-/// How long a TLS handshake may take.
-#[cfg(feature = "wake-grpc-tls")]
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// An endpoint, ready to connect, or why it cannot be.
-struct Target {
-    uri: String,
-    endpoint: Result<tonic::transport::Endpoint, String>,
-}
-
-/// An error with its sources, `: `-separated: tonic's transport errors say little on their own.
-fn chain(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        let cause_text = cause.to_string();
-        if !text.ends_with(&cause_text) {
-            text.push_str(": ");
-            text.push_str(&cause_text);
-        }
-        source = cause.source();
-    }
-
-    text
-}
 
 /// An open stream.
 struct Watching {
@@ -732,83 +430,10 @@ struct Watching {
     first: First,
 }
 
-/// The connection attempts since the last stream opened.
-#[derive(Debug, Default)]
-struct Round {
-    failed: usize,
-    last: String,
-    /// The last refusal that retrying does not fix.
-    rejected: Option<Rejected>,
-}
-
-/// Why a round ended without a stream.
-enum RoundFailed {
-    /// An endpoint refused in a way retrying does not fix.
-    Rejected(Rejected),
-    /// Every endpoint failed for reasons that may pass; the last one.
-    Unreachable(String),
-}
-
-/// One attempt's failure.
-struct Failed {
-    reason: String,
-    rejection: Option<Rejection>,
-}
-
 /// What a stream delivered: a value (`None` if it holds a position no sequencer sends), or its end.
 enum Received {
-    Value(Option<Term>),
+    Value(Option<seen::Term>),
     End,
-}
-
-/// [`Rejection::Tls`] if `error`, or an error it wraps, is a TLS failure caused by a certificate.
-#[cfg(feature = "wake-grpc-tls")]
-fn tls_rejection(error: &(dyn std::error::Error + 'static)) -> Option<Rejection> {
-    let mut next = Some(error);
-    while let Some(current) = next {
-        if let Some(tls) = current.downcast_ref::<rustls::Error>() {
-            return certificate_failure(tls).then_some(Rejection::Tls);
-        }
-        // `io::Error::source` skips the error it wraps, which is where rustls puts its own.
-        if let Some(io) = current.downcast_ref::<std::io::Error>()
-            && let Some(inner) = io.get_ref()
-            && let Some(rejection) = tls_rejection(inner)
-        {
-            return Some(rejection);
-        }
-        next = current.source();
-    }
-
-    None
-}
-
-#[cfg(not(feature = "wake-grpc-tls"))]
-fn tls_rejection(_error: &(dyn std::error::Error + 'static)) -> Option<Rejection> {
-    None
-}
-
-/// Whether a TLS error comes from a certificate, which a retry does not change.
-#[cfg(feature = "wake-grpc-tls")]
-fn certificate_failure(error: &rustls::Error) -> bool {
-    use rustls::AlertDescription as Alert;
-
-    match error {
-        rustls::Error::InvalidCertificate(_)
-        | rustls::Error::NoCertificatesPresented
-        | rustls::Error::PeerIncompatible(_) => true,
-        rustls::Error::AlertReceived(alert) => matches!(
-            alert,
-            Alert::BadCertificate
-                | Alert::UnsupportedCertificate
-                | Alert::CertificateRevoked
-                | Alert::CertificateExpired
-                | Alert::CertificateUnknown
-                | Alert::UnknownCA
-                | Alert::AccessDenied
-                | Alert::CertificateRequired
-        ),
-        _ => false,
-    }
 }
 
 /// Whether a stream's first value has arrived.
@@ -825,63 +450,11 @@ enum Recheck {
     NotDue,
 }
 
-/// Whether a value came from a leader with a higher fence than the one before it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Term {
-    New,
-    Known,
-}
-
-/// The highest positions every leader announced.
-#[derive(Debug, Default)]
-struct Seen {
-    store: position::Position,
-    categories: BTreeMap<category::CategoryId, position::Position>,
-    lsn: Option<lsn::Lsn>,
-    fence: Option<u64>,
-}
-
-impl Seen {
-    /// Records the message's positions; `None`, recording nothing, if it holds a position above
-    /// [`position::Position::MAX`].
-    fn record(&mut self, message: &v1::WatchResponse) -> Option<Term> {
-        let high = message.high_water()?;
-        self.store = self.store.max(high.store());
-        self.lsn = self.lsn.max(high.lsn());
-        for (id, at) in high.categories() {
-            let newest = self.categories.entry(*id).or_default();
-            *newest = (*newest).max(*at);
-        }
-
-        Some(match self.fence {
-            Some(fence) if fence >= message.fence => Term::Known,
-            Some(_) => {
-                self.fence = Some(message.fence);
-                Term::New
-            }
-            None => {
-                self.fence = Some(message.fence);
-                Term::Known
-            }
-        })
-    }
-
-    fn high_water(&self) -> high_water::HighWater {
-        high_water::HighWater::new(
-            self.store,
-            self.categories.iter().map(|(id, at)| (*id, *at)).collect(),
-            self.lsn,
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
-
     use super::*;
 
-    fn message(
+    pub(super) fn message(
         fence: u64,
         store: u64,
         categories: &[(i32, u64)],
@@ -901,41 +474,8 @@ mod tests {
         }
     }
 
-    fn at(n: u64) -> position::Position {
+    pub(super) fn at(n: u64) -> position::Position {
         position::Position::new(n).unwrap()
-    }
-
-    #[test]
-    fn keeps_the_highest_positions_across_leaders() {
-        let mut seen = Seen::default();
-
-        assert_eq!(
-            seen.record(&message(3, 10, &[(1, 10), (2, 4)], Some(100))),
-            Some(Term::Known)
-        );
-        // A stale leader still streaming behind the new one.
-        assert_eq!(
-            seen.record(&message(2, 8, &[(1, 8), (3, 7)], Some(90))),
-            Some(Term::Known)
-        );
-        assert_eq!(
-            seen.record(&message(3, 11, &[(2, 11)], None)),
-            Some(Term::Known)
-        );
-        assert_eq!(
-            seen.record(&message(4, 11, &[], Some(120))),
-            Some(Term::New)
-        );
-        // A position no sequencer sends is not recorded, and neither is its fence.
-        assert_eq!(seen.record(&message(9, u64::MAX, &[], None)), None);
-        assert_eq!(seen.record(&message(5, 11, &[], None)), Some(Term::New));
-
-        let high = seen.high_water();
-        assert_eq!(high.store(), at(11));
-        assert_eq!(high.category(category::CategoryId::new(1)), at(10));
-        assert_eq!(high.category(category::CategoryId::new(2)), at(11));
-        assert_eq!(high.category(category::CategoryId::new(3)), at(7));
-        assert_eq!(high.lsn(), Some(lsn::Lsn::new(120)));
     }
 
     #[test]
@@ -967,88 +507,6 @@ mod tests {
         assert!(matches!(
             parse("http://exa mple:1"),
             Err(EndpointError::Invalid { .. })
-        ));
-    }
-
-    /// A PEM section that never ends.
-    #[cfg(feature = "wake-grpc-tls")]
-    const UNTERMINATED: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n";
-    /// A certificate whose DER is three zero bytes.
-    #[cfg(feature = "wake-grpc-tls")]
-    const GARBAGE_CERTIFICATE: &str =
-        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
-    /// A PKCS#8 private key whose DER is three zero bytes.
-    #[cfg(feature = "wake-grpc-tls")]
-    const GARBAGE_KEY: &str = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
-
-    #[cfg(feature = "wake-grpc-tls")]
-    #[test]
-    fn valid_tls_files_are_accepted() {
-        let pki = pges_testing::tls::Pki::generate().unwrap();
-
-        let tls = ClientTls::ca(&pki.ca).unwrap();
-        assert!(tls.identity(&pki.client_cert, &pki.client_key).is_ok());
-    }
-
-    #[cfg(feature = "wake-grpc-tls")]
-    #[test]
-    fn each_unusable_ca_is_refused_up_front_with_its_cause() {
-        let pki = pges_testing::tls::Pki::generate().unwrap();
-        let refused = |ca: &str| ClientTls::ca(ca).unwrap_err();
-
-        assert_eq!(refused("not a certificate"), TlsError::NoCaCertificate);
-        assert_eq!(refused(&pki.client_key), TlsError::NoCaCertificate);
-        assert!(matches!(
-            refused(UNTERMINATED),
-            TlsError::UnreadableCaCertificate { .. }
-        ));
-        assert!(matches!(
-            refused(&format!("{}{GARBAGE_CERTIFICATE}", pki.ca)),
-            TlsError::InvalidCaCertificate { .. }
-        ));
-    }
-
-    #[cfg(feature = "wake-grpc-tls")]
-    #[test]
-    fn each_unusable_client_identity_is_refused_up_front_with_its_cause() {
-        let pki = pges_testing::tls::Pki::generate().unwrap();
-        let tls = ClientTls::ca(&pki.ca).unwrap();
-        let refused = |cert: &str, key: &str| tls.clone().identity(cert, key).unwrap_err();
-
-        assert_eq!(
-            refused("not a certificate", &pki.client_key),
-            TlsError::NoCertificate
-        );
-        assert!(matches!(
-            refused(UNTERMINATED, &pki.client_key),
-            TlsError::UnreadableCertificate { .. }
-        ));
-        assert!(matches!(
-            refused(GARBAGE_CERTIFICATE, &pki.client_key),
-            TlsError::InvalidCertificate { .. }
-        ));
-        assert_eq!(
-            refused(&pki.client_cert, &pki.client_cert),
-            TlsError::NoPrivateKey
-        );
-        assert!(matches!(
-            refused(&pki.client_cert, "-----BEGIN PRIVATE KEY-----\nAAAA\n"),
-            TlsError::UnreadablePrivateKey { .. }
-        ));
-        assert_eq!(
-            refused(
-                &pki.client_cert,
-                &format!("{}{}", pki.client_key, pki.server_key)
-            ),
-            TlsError::MultiplePrivateKeys { count: 2 }
-        );
-        assert_eq!(
-            refused(&pki.client_cert, &pki.server_key),
-            TlsError::KeyMismatch
-        );
-        assert!(matches!(
-            refused(&pki.client_cert, GARBAGE_KEY),
-            TlsError::Rejected { .. }
         ));
     }
 
@@ -1272,46 +730,6 @@ mod tests {
         for _ in 0..3 {
             let reported = within(&mut waker, Duration::from_secs(10)).await;
             assert_eq!(rejection(reported), Rejection::Protocol);
-        }
-    }
-
-    fn messages() -> impl Strategy<Value = Vec<v1::WatchResponse>> {
-        let message = (
-            0_u64..5,
-            0_u64..1000,
-            prop::collection::vec((1_i32..6, 0_u64..1000), 0..6),
-            prop::option::of(0_u64..1000),
-        )
-            .prop_map(|(fence, store, categories, lsn)| message(fence, store, &categories, lsn));
-
-        prop::collection::vec(message, 1..40)
-    }
-
-    proptest! {
-        /// Whatever order values arrive in, from whichever leaders, the reported high-water mark never goes
-        /// down, and it covers every value received.
-        #[test]
-        fn never_goes_backwards(received in messages()) {
-            let mut seen = Seen::default();
-            let mut before = seen.high_water();
-
-            for message in &received {
-                seen.record(message);
-                let now = seen.high_water();
-                let value = message.high_water().unwrap();
-
-                prop_assert!(now.store() >= before.store());
-                prop_assert!(now.lsn() >= before.lsn());
-                for (id, at) in before.categories() {
-                    prop_assert!(now.category(*id) >= *at);
-                }
-                prop_assert!(now.store() >= value.store());
-                prop_assert!(now.lsn() >= value.lsn());
-                for (id, at) in value.categories() {
-                    prop_assert!(now.category(*id) >= *at);
-                }
-                before = now;
-            }
         }
     }
 }
