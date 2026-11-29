@@ -154,6 +154,7 @@ mod tests {
     use super::*;
 
     const JOBS: category::CategoryName = category!("jobs");
+    const ORDERS: category::CategoryName = category!("orders");
 
     #[test]
     fn stream_ids_convert_to_and_from_uuids_and_text() {
@@ -167,7 +168,6 @@ mod tests {
         assert_eq!(json, format!("\"{id}\""));
         assert_eq!(serde_json::from_str::<StreamId>(&json).unwrap(), stream_id);
     }
-    const ORDERS: category::CategoryName = category!("orders");
 
     #[test]
     fn key_derived_ids_are_stable_and_scoped_by_category() {
