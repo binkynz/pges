@@ -131,6 +131,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   format byte) fails `open` with `SourceError::Invalid`; there is no upgrade from 0.1.
 - `source::DynSource` and `waker::DynWaker` are sealed. Implement `Source` or `Waker` instead of their
   object-safe twins (every `Source` is a `DynSource`, every `Waker` a `DynWaker`, as before).
+- `SourceError::{Transient, Fatal, Halt}` return their error from `source()` and no longer repeat it in
+  their message (`source failed`, `source failed permanently`, `sequencing halted`), so the cause of a
+  `Status::Recovering` or `Status::Halted` error is in its chain. Print the chain to see it.
+  `pges.sequencer.halted` still records the halting error's own text.
 ### Removed
 
 - The `From<sqlx::Error>` impls of the operation error enums: `AppendError`, `ReadError`, `LoadError`,

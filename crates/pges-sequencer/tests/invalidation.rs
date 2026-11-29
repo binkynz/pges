@@ -133,7 +133,8 @@ async fn invalidate(container: &ContainerAsync<Postgres>) -> Result<()> {
     let sequencer::Status::Halted(error) = &status else {
         panic!("the status is {status:?}, not Halted");
     };
-    assert!(error.to_string().contains("wal_removed"), "{error}");
+    let chain = format!("{:#}", anyhow::Error::from(error.clone()));
+    assert!(chain.contains("wal_removed"), "{chain}");
     let (halted, released): (Option<String>, bool) =
         sqlx::query_as("SELECT halted, lease_until IS NULL FROM pges.sequencer")
             .fetch_one(&mut conn)

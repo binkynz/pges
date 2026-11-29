@@ -403,7 +403,9 @@ impl Running {
         tokio::spawn(async move {
             while status.changed().await.is_ok() {
                 if let sequencer::Status::Recovering(error) = &*status.borrow_and_update() {
-                    seen.lock().unwrap().push(error.to_string());
+                    seen.lock()
+                        .unwrap()
+                        .push(format!("{:#}", anyhow::Error::from(error.clone())));
                 }
             }
         });
