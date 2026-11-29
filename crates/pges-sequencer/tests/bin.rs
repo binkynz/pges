@@ -685,7 +685,6 @@ async fn slot_failover(f: &Fixture, slot: &str) -> Result<bool> {
     )
 }
 
-/// Runs the binary with `args` against the fixture's database until it exits by itself.
 /// `migrate` migrates every scope and prints where each stands; `migrate --status` only prints it, and both
 /// exit 1 when a scope does not support this release.
 #[tokio::test]
@@ -738,6 +737,7 @@ async fn migrate_reports_every_scope() -> Result<()> {
     f.finish().await
 }
 
+/// Runs the binary with `args` against the fixture's database until it exits by itself.
 async fn run_to_end(f: &Fixture, args: &[&str]) -> Result<std::process::Output> {
     run_to_end_with(f, args, None).await
 }

@@ -19,8 +19,10 @@
 //! [`MigrateError::LockTimeout`]. A migration statement waits at most one second for a table lock; the
 //! migration is then rolled back and tried again, up to 8 times in about 13 seconds, before it fails with
 //! [`MigrateError::Failed`] (SQLSTATE `55P03`). Store migrations run with `SET LOCAL search_path` set to the
-//! store, so their SQL uses unqualified names. A migration that was already applied is compared with the
-//! embedded text by its SHA-256 checksum; an edited migration fails with [`MigrateError::ChecksumMismatch`].
+//! store, so their SQL uses unqualified names. On a connection already in a transaction, each migration is
+//! a savepoint, and these `SET LOCAL` settings stay set until that transaction ends. A migration that was
+//! already applied is compared with the embedded text by its SHA-256 checksum; an edited migration fails with
+//! [`MigrateError::ChecksumMismatch`].
 //!
 //! Migrations are expand/contract: a database migrated by a newer release stays usable by older releases
 //! down to the scope's `min_compatible` version. A runner whose newest migration is below `min_compatible`
@@ -415,8 +417,9 @@ pub enum MigrateError {
         /// The database error.
         source: error::DbError,
     },
-    /// The migration lock stayed taken by another session for longer than [`MigrateConfig::lock_wait`].
-    /// The migrations applied before the wait stay applied; running it again continues.
+    /// The migration lock, or a store's maintenance lock, stayed taken by another session for longer than
+    /// [`MigrateConfig::lock_wait`]. The migrations applied before the wait stay applied; running it again
+    /// continues.
     #[error(transparent)]
     LockTimeout(lock::LockTimeout),
     /// The runner's own queries failed.
