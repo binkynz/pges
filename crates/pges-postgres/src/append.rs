@@ -14,7 +14,6 @@ pub(crate) mod single;
 mod stream_row;
 
 use std::{
-    collections::HashSet,
     fmt,
     future::{Future, IntoFuture},
     ops::RangeInclusive,
@@ -26,6 +25,7 @@ use sqlx::{Connection, PgConnection};
 use pges_core::{aggregate, category, commit, event, metadata, stream, version};
 
 use crate::{ambient, error, store, unit_of_work};
+
 impl store::Store {
     /// Appends `events` to one stream, checking `expected` first.
     ///
@@ -478,18 +478,12 @@ impl<'a, E: event::Event> Append<'a, E> {
                 single::append_pooled(store, &mut prepared, snapshot.as_ref()).await
             }
             Target::Connection {
-                store,
-                conn,
-                mut state,
-                ..
+                store, conn, state, ..
             } => {
                 // An append dropped while its statement runs leaves the statement's error, if it raises one,
                 // unread on the connection, and sqlx returns it at the next statement. So the unit of work
                 // counts as failed until the append ends without aborting the transaction.
-                let before = state.as_deref().copied();
-                if let Some(state) = state.as_deref_mut() {
-                    *state = unit_of_work::State::Failed;
-                }
+                let state = FailedUntilRestored::mark(state);
                 // Outside a transaction each statement would commit on its own: the events could commit
                 // without their snapshot.
                 let result = match snapshot.as_ref() {
@@ -500,9 +494,8 @@ impl<'a, E: event::Event> Append<'a, E> {
                         single::append_in_transaction(store, conn, &mut prepared, snapshot).await
                     }
                 };
-                let aborted = result.as_ref().is_err_and(AppendError::aborts_transaction);
-                if let (false, Some(state), Some(before)) = (aborted, state, before) {
-                    *state = before;
+                if !result.as_ref().is_err_and(AppendError::aborts_transaction) {
+                    state.restore();
                 }
 
                 result
@@ -535,11 +528,9 @@ impl<'a> AppendMany<'a> {
         }
         target.check_open()?;
 
-        let mut seen = HashSet::with_capacity(entries.len());
-        for entry in &entries {
-            if !seen.insert(entry.stream.id) {
-                return Err(AppendError::DuplicateStream(entry.stream.id));
-            }
+        if let Some(stream_id) = batch::first_duplicate(entries.iter().map(|entry| entry.stream.id))
+        {
+            return Err(AppendError::DuplicateStream(stream_id));
         }
 
         let store = target.store().clone();
@@ -563,17 +554,11 @@ impl<'a> AppendMany<'a> {
         let result = match target {
             Target::Pool(store) => batch::append_many_pooled(store, &mut prepared).await,
             Target::Connection {
-                store,
-                conn,
-                mut state,
-                ..
+                store, conn, state, ..
             } => {
                 // A batch that fails, or is dropped before it finishes, may have written some of its streams;
                 // only a rollback undoes that. So the unit of work counts as failed until the batch succeeds.
-                let before = state.as_deref().copied();
-                if let Some(state) = state.as_deref_mut() {
-                    *state = unit_of_work::State::Failed;
-                }
+                let state = FailedUntilRestored::mark(state);
                 // Outside a transaction each statement would commit on its own: part of the batch could
                 // commit before another part fails.
                 let result = if conn.is_in_transaction() {
@@ -581,8 +566,8 @@ impl<'a> AppendMany<'a> {
                 } else {
                     batch::append_many_in_own_transaction(store, conn, &mut prepared).await
                 };
-                if let (Ok(_), Some(state), Some(before)) = (&result, state, before) {
-                    *state = before;
+                if result.is_ok() {
+                    state.restore();
                 }
 
                 result
@@ -603,6 +588,31 @@ impl AppendError {
                 | Self::NoPartition { .. }
                 | Self::Database(_)
         )
+    }
+}
+
+/// A unit of work's state while an append runs in its transaction: [`unit_of_work::State::Failed`] until
+/// [`FailedUntilRestored::restore`] puts back the state it had. An append that is dropped, or fails in a way
+/// that leaves the transaction unusable, leaves it failed.
+struct FailedUntilRestored<'s> {
+    state: Option<&'s mut unit_of_work::State>,
+    before: Option<unit_of_work::State>,
+}
+
+impl<'s> FailedUntilRestored<'s> {
+    fn mark(mut state: Option<&'s mut unit_of_work::State>) -> Self {
+        let before = state.as_deref().copied();
+        if let Some(state) = state.as_deref_mut() {
+            *state = unit_of_work::State::Failed;
+        }
+
+        Self { state, before }
+    }
+
+    fn restore(self) {
+        if let (Some(state), Some(before)) = (self.state, self.before) {
+            *state = before;
+        }
     }
 }
 
@@ -639,6 +649,24 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    #[test]
+    fn a_unit_of_work_is_failed_until_its_append_restores_it() {
+        for before in [unit_of_work::State::Open, unit_of_work::State::Failed] {
+            let mut state = before;
+            let marked = FailedUntilRestored::mark(Some(&mut state));
+            marked.restore();
+            assert_eq!(state, before);
+
+            let mut state = before;
+            {
+                let _not_restored = FailedUntilRestored::mark(Some(&mut state));
+            }
+            assert_eq!(state, unit_of_work::State::Failed);
+        }
+
+        FailedUntilRestored::mark(None).restore();
+    }
 
     /// `streams.state` accepts exactly the codes `StreamState` knows.
     #[tokio::test]

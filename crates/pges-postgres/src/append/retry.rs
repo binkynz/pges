@@ -1,10 +1,15 @@
-use super::{
-    AppendError,
-    prepare::{Prepared, conflict, out_of_order},
-};
+//! How often an append runs again: after a race on its stream, with a new commit id, or on a new connection.
+
+use crate::{append, append::prepare};
+
+/// How many times an append with a crate-generated commit id may run again with a new id because the
+/// stream's last commit id was at or above it. The new id is chosen while the transaction holds the stream's
+/// row lock, so one is enough; more are needed only by [`store::Store::append_in`](crate::store::Store::append_in)
+/// on a connection outside a transaction, where the lock ends with its statement.
+pub(super) const NEW_COMMIT_ID_ATTEMPTS: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Retried {
+enum Retried {
     No,
     Yes,
 }
@@ -25,28 +30,6 @@ pub(super) enum Lock {
     Busy,
 }
 
-/// How many times an append with a crate-generated commit id may run again with a new id because the
-/// stream's last commit id was at or above it. The new id is chosen while the transaction holds the stream's
-/// row lock, so one is enough; more are needed only by [`store::Store::append_in`] on a connection outside a
-/// transaction, where the lock ends with its statement.
-pub(super) const NEW_COMMIT_ID_ATTEMPTS: u32 = 5;
-
-/// The reruns one append has used (see [`decide`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Retries {
-    /// After another append changed the stream while the statement ran.
-    pub(super) rerun: Retried,
-    /// With a new crate-generated commit id.
-    pub(super) new_commit_ids: u32,
-}
-
-impl Retries {
-    pub(super) const NONE: Self = Self {
-        rerun: Retried::No,
-        new_commit_ids: 0,
-    };
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Retry {
     /// Run the statement again as it is.
@@ -55,32 +38,90 @@ pub(super) enum Retry {
     NewCommitId,
 }
 
+/// The reruns one append has used (see [`append::classify::decide`]). Each kind has its own budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Retries {
+    /// After another append changed the stream while the statement ran: once.
+    rerun: Retried,
+    /// With a new crate-generated commit id: [`NEW_COMMIT_ID_ATTEMPTS`].
+    new_commit_ids: u32,
+}
+
+impl Retries {
+    pub(super) const NONE: Self = Self {
+        rerun: Retried::No,
+        new_commit_ids: 0,
+    };
+
+    /// Counts one more `retry`, or returns `false` when its budget is used up.
+    fn take(&mut self, retry: Retry) -> bool {
+        match retry {
+            Retry::Rerun if self.rerun == Retried::No => {
+                self.rerun = Retried::Yes;
+                true
+            }
+            Retry::NewCommitId if self.new_commit_ids < NEW_COMMIT_ID_ATTEMPTS => {
+                self.new_commit_ids += 1;
+                true
+            }
+            Retry::Rerun | Retry::NewCommitId => false,
+        }
+    }
+}
+
 /// Counts one more run of the append, or returns the error to report when its retries are used up.
 pub(super) fn take_retry(
-    prepared: &mut Prepared,
+    prepared: &mut prepare::Prepared,
     retry: Retry,
     actual: Option<i64>,
-) -> Result<(), AppendError> {
-    match retry {
-        Retry::Rerun if prepared.retries.rerun == Retried::No => {
-            prepared.retries.rerun = Retried::Yes;
-            Ok(())
+) -> Result<(), append::AppendError> {
+    if prepared.retries.take(retry) {
+        return Ok(());
+    }
+
+    Err(match retry {
+        Retry::Rerun => prepared.conflict(actual),
+        Retry::NewCommitId => prepared.out_of_order(),
+    })
+}
+
+/// The one retry an append on a pooled connection gets on a new connection after losing the first, with
+/// the same commit ids, so an attempt that committed is reported as deduplicated.
+#[derive(Debug)]
+pub(super) struct Reconnect {
+    retried: Retried,
+}
+
+impl Reconnect {
+    pub(super) fn new() -> Self {
+        Self {
+            retried: Retried::No,
         }
-        Retry::Rerun => Err(conflict(prepared, actual)),
-        Retry::NewCommitId if prepared.retries.new_commit_ids < NEW_COMMIT_ID_ATTEMPTS => {
-            prepared.retries.new_commit_ids += 1;
-            Ok(())
+    }
+
+    /// Whether to run the append again on a new connection after `error`; counts the retry if so.
+    pub(super) fn after(&mut self, error: &append::AppendError) -> bool {
+        let lost =
+            matches!(error, append::AppendError::Database(error) if error.is_connection_loss());
+        if !lost || self.retried == Retried::Yes {
+            return false;
         }
-        Retry::NewCommitId => Err(out_of_order(prepared)),
+
+        self.retried = Retried::Yes;
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use pges_core::version;
+    use proptest::prelude::*;
 
     use super::*;
-    use crate::append::prepare::{CommitIdOrigin, prepared};
+    use crate::append::{
+        AppendError,
+        prepare::{CommitIdOrigin, prepared},
+    };
 
     /// A generated id gets a new one at most `NEW_COMMIT_ID_ATTEMPTS` times, and a rerun after a race is
     /// taken once; neither budget uses up the other.
@@ -101,5 +142,39 @@ mod tests {
             take_retry(&mut p, Retry::Rerun, Some(1)),
             Err(AppendError::Conflict { .. })
         ));
+    }
+
+    proptest! {
+        /// In any order of requests, each kind is granted for a prefix of its own requests, up to its budget.
+        #[test]
+        fn budgets_are_independent_prefixes(requests in proptest::collection::vec(any::<bool>(), 0..20)) {
+            let mut retries = Retries::NONE;
+            let (mut reruns, mut new_ids) = (Vec::new(), Vec::new());
+            for new_id in requests {
+                if new_id {
+                    new_ids.push(retries.take(Retry::NewCommitId));
+                } else {
+                    reruns.push(retries.take(Retry::Rerun));
+                }
+            }
+
+            let granted = |taken: &[bool], budget: usize| {
+                let expected: Vec<bool> = (0..taken.len()).map(|i| i < budget).collect();
+                taken == expected.as_slice()
+            };
+            prop_assert!(granted(&reruns, 1));
+            prop_assert!(granted(&new_ids, NEW_COMMIT_ID_ATTEMPTS as usize));
+        }
+    }
+
+    #[test]
+    fn a_lost_connection_is_retried_once() {
+        let lost = || AppendError::from(sqlx::Error::Io(std::io::Error::other("reset")));
+        let mut reconnect = Reconnect::new();
+
+        assert!(!reconnect.after(&AppendError::NoEvents));
+        assert!(!reconnect.after(&AppendError::from(sqlx::Error::RowNotFound)));
+        assert!(reconnect.after(&lost()));
+        assert!(!reconnect.after(&lost()));
     }
 }
