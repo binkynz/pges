@@ -8,11 +8,18 @@
 //! - the outbox of a store created with [`store::Outbox::Enabled`], scope `<store>.outbox` ([`OUTBOX`],
 //!   applied by [`run_store`] when it creates the store).
 //!
+//! [`run_all`] migrates the shared scope and every existing store; [`status`] reports where each scope
+//! stands.
+//!
 //! Every migration runs in its own transaction holding the migration lock, a row lock on the `pges` row of
 //! `pges.scopes` (before the shared schema exists, the advisory lock `hashtext('pges.migrate')`), so
-//! concurrent runners apply each migration once. A run waits for the lock for at most
-//! [`MigrateConfig::lock_wait`] in all, then fails with [`MigrateError::LockTimeout`]. Store migrations
-//! run with `SET LOCAL search_path` set to the store, so their SQL uses unqualified names. A migration that was already applied is compared with the
+//! concurrent runners apply each migration once. A store's migrations also hold the store's maintenance
+//! lock, so they never run while an [`Admin`](crate::admin::Admin) operation of the store does. A run waits
+//! for these locks for at most [`MigrateConfig::lock_wait`] in all, then fails with
+//! [`MigrateError::LockTimeout`]. A migration statement waits at most one second for a table lock; the
+//! migration is then rolled back and tried again, up to 8 times in about 13 seconds, before it fails with
+//! [`MigrateError::Failed`] (SQLSTATE `55P03`). Store migrations run with `SET LOCAL search_path` set to the
+//! store, so their SQL uses unqualified names. A migration that was already applied is compared with the
 //! embedded text by its SHA-256 checksum; an edited migration fails with [`MigrateError::ChecksumMismatch`].
 //!
 //! Migrations are expand/contract: a database migrated by a newer release stays usable by older releases
@@ -28,7 +35,7 @@ use sqlx::{Connection, Executor, PgConnection};
 use pges_core::{interval, store as core_store};
 
 use crate::{
-    error, lock,
+    admin, error, lock,
     sql::{statement, template, typed::Query as _},
     store,
 };
@@ -40,8 +47,9 @@ pub const SHARED_SCOPE: &str = "pges";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MigrateConfig {
-    /// How long one run ([`run_shared`], [`run_store`] or [`run`]) waits in all for the migration lock
-    /// while other sessions hold it, before it fails with [`MigrateError::LockTimeout`]. Only time spent
+    /// How long one run ([`run_shared`], [`run_store`], [`run`] or [`run_all`]) waits in all for the migration
+    /// lock, and the maintenance locks of the stores it migrates, while other sessions hold them, before it
+    /// fails with [`MigrateError::LockTimeout`]. Only time spent
     /// waiting counts, not time spent applying migrations. Default [`lock::DEFAULT_WAIT`] (60 s). A run
     /// that finds every migration applied takes no lock and never waits.
     pub lock_wait: interval::Interval,
@@ -65,7 +73,7 @@ impl Default for MigrateConfig {
 }
 
 /// One embedded migration.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Migration {
     version: SchemaVersion,
     name: &'static str,
@@ -170,43 +178,8 @@ pub fn run_shared<'a>(
 ) -> BoxFuture<'a, Result<(), MigrateError>> {
     Box::pin(async move {
         let mut wait = lock::LockWait::new(config.lock_wait);
-        run_shared_inner(conn, &mut wait).await
+        migrate_scope(conn, Target::Shared, &mut wait).await
     })
-}
-
-async fn run_shared_inner(
-    conn: &mut PgConnection,
-    wait: &mut lock::LockWait,
-) -> Result<(), MigrateError> {
-    ensure_shared_schema_owned(conn).await?;
-    let latest = latest_version(SHARED);
-    let applied = applied_migrations(conn, SHARED_SCOPE)
-        .await
-        .map_err(MigrateError::database)?;
-    if is_current(SHARED_SCOPE, SHARED, &applied)? {
-        return ensure_supported(conn, SHARED_SCOPE, latest).await;
-    }
-
-    for migration in SHARED {
-        let mut tx = conn.begin().await.map_err(MigrateError::database)?;
-        lock(&mut tx, wait).await?;
-
-        let applied = applied_migrations(&mut tx, SHARED_SCOPE)
-            .await
-            .map_err(MigrateError::database)?;
-        if let Some(checksum) = applied.get(&migration.version) {
-            verify_checksum(SHARED_SCOPE, migration, checksum)?;
-            continue;
-        }
-        if !applied.is_empty() {
-            ensure_supported(&mut tx, SHARED_SCOPE, latest).await?;
-        }
-
-        apply(&mut tx, SHARED_SCOPE, migration).await?;
-        tx.commit().await.map_err(MigrateError::database)?;
-    }
-
-    Ok(())
 }
 
 /// Creates the store `name` from `definition` if it does not exist, then applies every [`STORE`] migration it
@@ -221,6 +194,10 @@ async fn run_shared_inner(
 /// (SQLSTATE 42501) when the `pges` publication exists and the role lacks the privileges of its owner, which
 /// adding the store's `commits` to it needs. Without the publication the store is created outside it, and the
 /// logical source adds it.
+///
+/// Each store migration also holds the store's maintenance lock, so it never runs while an
+/// [`Admin`](crate::admin::Admin) operation of the store does. It waits for that lock as for the migration
+/// lock, within [`MigrateConfig::lock_wait`].
 ///
 /// Unlike [`run_shared`], it does not check who owns the schema `pges`: it trusts the schema the owner
 /// migrated, so a role granted the store creator's privileges there can create stores without owning it. Call
@@ -239,94 +216,8 @@ pub fn run_store<'a>(
 ) -> BoxFuture<'a, Result<(), MigrateError>> {
     Box::pin(async move {
         let mut wait = lock::LockWait::new(config.lock_wait);
-        run_store_inner(conn, name, definition, &mut wait).await
+        migrate_store(conn, name, Some(definition), &mut wait).await
     })
-}
-
-async fn run_store_inner(
-    conn: &mut PgConnection,
-    store_name: &core_store::StoreName,
-    definition: &store::StoreDefinition,
-    wait: &mut lock::LockWait,
-) -> Result<(), MigrateError> {
-    let scope = store_name.as_str();
-
-    let latest = latest_version(STORE);
-    if store_exists(conn, scope).await? {
-        let applied = applied_migrations(conn, scope)
-            .await
-            .map_err(MigrateError::database)?;
-        if is_current(scope, STORE, &applied)? {
-            ensure_supported(conn, scope, latest).await?;
-            return run_outbox(conn, store_name, wait).await;
-        }
-    }
-
-    for migration in STORE {
-        let mut tx = conn.begin().await.map_err(MigrateError::database)?;
-        lock(&mut tx, wait).await?;
-
-        if !store_exists(&mut tx, scope).await? {
-            create_store(&mut tx, store_name, definition, migration).await?;
-            tx.commit().await.map_err(MigrateError::database)?;
-            continue;
-        }
-
-        let applied = applied_migrations(&mut tx, scope)
-            .await
-            .map_err(MigrateError::database)?;
-        if let Some(checksum) = applied.get(&migration.version) {
-            verify_checksum(scope, migration, checksum)?;
-            continue;
-        }
-        ensure_supported(&mut tx, scope, latest).await?;
-
-        set_search_path(&mut tx, store_name).await?;
-        apply(&mut tx, scope, migration).await?;
-        tx.commit().await.map_err(MigrateError::database)?;
-    }
-
-    run_outbox(conn, store_name, wait).await
-}
-
-/// Checks the applied [`OUTBOX`] migrations of a store with the outbox and applies the missing ones. A store
-/// without the outbox has none applied, and gets none.
-async fn run_outbox(
-    conn: &mut PgConnection,
-    store_name: &core_store::StoreName,
-    wait: &mut lock::LockWait,
-) -> Result<(), MigrateError> {
-    let scope = outbox_scope(store_name);
-    let latest = latest_version(OUTBOX);
-    let applied = applied_migrations(conn, &scope)
-        .await
-        .map_err(MigrateError::database)?;
-    if applied.is_empty() {
-        return Ok(());
-    }
-    if is_current(&scope, OUTBOX, &applied)? {
-        return ensure_supported(conn, &scope, latest).await;
-    }
-
-    for migration in OUTBOX {
-        let mut tx = conn.begin().await.map_err(MigrateError::database)?;
-        lock(&mut tx, wait).await?;
-
-        let applied = applied_migrations(&mut tx, &scope)
-            .await
-            .map_err(MigrateError::database)?;
-        if let Some(checksum) = applied.get(&migration.version) {
-            verify_checksum(&scope, migration, checksum)?;
-            continue;
-        }
-        ensure_supported(&mut tx, &scope, latest).await?;
-
-        set_search_path(&mut tx, store_name).await?;
-        apply(&mut tx, &scope, migration).await?;
-        tx.commit().await.map_err(MigrateError::database)?;
-    }
-
-    Ok(())
 }
 
 /// Runs [`run_shared`], then [`run_store`]. [`MigrateConfig::lock_wait`] bounds both together.
@@ -343,9 +234,117 @@ pub fn run<'a>(
 ) -> BoxFuture<'a, Result<(), MigrateError>> {
     Box::pin(async move {
         let mut wait = lock::LockWait::new(config.lock_wait);
-        run_shared_inner(conn, &mut wait).await?;
-        run_store_inner(conn, name, definition, &mut wait).await
+        migrate_scope(conn, Target::Shared, &mut wait).await?;
+        migrate_store(conn, name, Some(definition), &mut wait).await
     })
+}
+
+/// Migrates the whole database: runs [`run_shared`], then applies the missing [`STORE`] and [`OUTBOX`]
+/// migrations of every existing store, in name order. It creates no store. [`MigrateConfig::lock_wait`]
+/// bounds the whole run.
+///
+/// Run it as the owner of the schema `pges`, as [`run_shared`] requires, before a release that needs the new
+/// schema starts. It stops at the first scope that fails; the scopes migrated before stay migrated, and
+/// running it again continues. [`status`] shows where each scope stands.
+///
+/// Run it on a connection outside a transaction, as [`run`].
+pub fn run_all(
+    conn: &mut PgConnection,
+    config: MigrateConfig,
+) -> BoxFuture<'_, Result<(), MigrateError>> {
+    Box::pin(async move {
+        let mut wait = lock::LockWait::new(config.lock_wait);
+        migrate_scope(conn, Target::Shared, &mut wait).await?;
+        for store_name in store_names(conn).await.map_err(MigrateError::database)? {
+            migrate_store(conn, &store_name, None, &mut wait).await?;
+        }
+
+        Ok(())
+    })
+}
+
+/// Reports where each scope of the database stands against this crate's migrations: the shared scope, then
+/// each store by name, each store's outbox scope right after the store. It changes nothing and takes no lock.
+///
+/// A database without the shared schema reports only the shared scope, as [`ScopeState::Missing`].
+pub async fn status(conn: &mut PgConnection) -> Result<Vec<ScopeStatus>, error::DbError> {
+    let shared = scope_status(conn, Scope::Shared).await?;
+    if shared.state == ScopeState::Missing {
+        return Ok(vec![shared]);
+    }
+
+    let mut report = vec![shared];
+    for store_name in store_names(conn).await? {
+        report.push(scope_status(conn, Scope::Store(store_name.clone())).await?);
+        let outbox = scope_status(conn, Scope::Outbox(store_name)).await?;
+        if outbox.state != ScopeState::Missing {
+            report.push(outbox);
+        }
+    }
+
+    Ok(report)
+}
+
+/// Where a scope stands against this crate's migrations, as [`status`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ScopeStatus {
+    /// The scope.
+    pub scope: Scope,
+    /// Its schema version: the newest migration applied, by this crate or a newer release.
+    /// [`SchemaVersion::NONE`] if the scope does not exist.
+    pub schema_version: SchemaVersion,
+    /// The oldest schema version crates must support to use it. [`SchemaVersion::NONE`] if the scope does not
+    /// exist.
+    pub min_compatible: SchemaVersion,
+    /// The newest migration this crate embeds for the scope.
+    pub embedded: SchemaVersion,
+    /// The embedded migrations not applied yet, in order: what [`run_all`] would apply.
+    pub pending: Vec<Migration>,
+    /// What that means for this crate.
+    pub state: ScopeState,
+}
+
+/// A migration scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Scope {
+    /// The shared `pges` schema.
+    Shared,
+    /// A store's schema.
+    Store(core_store::StoreName),
+    /// A store's outbox, scope `<store>.outbox`.
+    Outbox(core_store::StoreName),
+}
+
+impl fmt::Display for Scope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Shared => f.write_str(SHARED_SCOPE),
+            Self::Store(store_name) => f.write_str(store_name.as_str()),
+            Self::Outbox(store_name) => f.write_str(&outbox_scope(store_name)),
+        }
+    }
+}
+
+/// How a scope compares with this crate's migrations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+#[non_exhaustive]
+pub enum ScopeState {
+    /// Every embedded migration is applied, and no newer one.
+    Current,
+    /// A newer release migrated the scope further, and it still supports this crate.
+    Ahead,
+    /// Embedded migrations are missing: [`run_all`] applies them. This crate refuses to open a store whose
+    /// scopes are behind.
+    Behind,
+    /// The scope's `min_compatible` is above this crate's newest migration: a newer release retired this one.
+    CrateTooOld,
+    /// An applied migration differs from the embedded one with this version.
+    ChecksumMismatch(SchemaVersion),
+    /// The scope does not exist: the shared schema was never migrated.
+    Missing,
 }
 
 /// The migrations could not be applied.
@@ -402,7 +401,9 @@ pub enum MigrateError {
         /// Its outbox setting.
         outbox: store::Outbox,
     },
-    /// A migration's SQL failed.
+    /// A migration's SQL failed. A statement that kept timing out waiting for a table lock fails with SQLSTATE
+    /// `55P03`, after the migration was rolled back and tried again for about 13 seconds; nothing of it is
+    /// applied, and running the migrations again retries.
     #[error("migration {version} ({name}) of scope {scope} failed: {source}")]
     Failed {
         /// The scope.
@@ -426,6 +427,16 @@ pub enum MigrateError {
 impl MigrateError {
     fn database(source: sqlx::Error) -> Self {
         Self::Database(source.into())
+    }
+
+    /// A statement timed out waiting for a table lock (SQLSTATE 55P03), and the migration was rolled back.
+    fn is_lock_not_available(&self) -> bool {
+        let code = match self {
+            Self::Failed { source, .. } | Self::Database(source) => source.code(),
+            _ => None,
+        };
+
+        code.as_deref() == Some(admin::LOCK_NOT_AVAILABLE)
     }
 }
 
@@ -526,45 +537,27 @@ pub(crate) async fn compatibility(
     scope: &str,
     migrations: &[Migration],
 ) -> Result<Compatibility, sqlx::Error> {
-    let crate_version = latest_version(migrations);
-    let scope_row = statement::scope::Query::fixed()
-        .bind(statement::scope::Params { scope })
-        .fetch_optional(&mut *conn)
-        .await?;
-    let Some(scope_row) = scope_row else {
+    let Some(row) = scope_row(conn, scope).await? else {
         return Ok(Compatibility::Missing);
     };
-    let (schema_version, min_compatible) = (
-        SchemaVersion(scope_row.schema_version),
-        SchemaVersion(scope_row.min_compatible),
-    );
-
-    if min_compatible > crate_version {
-        return Ok(Compatibility::CrateTooOld {
-            min_compatible,
-            crate_version,
-        });
-    }
-    if schema_version < crate_version {
-        return Ok(Compatibility::Behind {
-            database: schema_version,
-            required: crate_version,
-        });
-    }
-
+    let crate_version = latest_version(migrations);
     let applied = applied_migrations(conn, scope).await?;
-    for migration in migrations {
-        match applied.get(&migration.version) {
-            Some(checksum) if checksum.as_slice() != migration.checksum() => {
-                return Ok(Compatibility::ChecksumMismatch {
-                    version: migration.version,
-                });
-            }
-            _ => {}
-        }
-    }
 
-    Ok(Compatibility::Compatible)
+    Ok(
+        match compare(row.schema_version, row.min_compatible, migrations, &applied) {
+            ScopeState::CrateTooOld => Compatibility::CrateTooOld {
+                min_compatible: row.min_compatible,
+                crate_version,
+            },
+            ScopeState::Behind => Compatibility::Behind {
+                database: row.schema_version,
+                required: crate_version,
+            },
+            ScopeState::ChecksumMismatch(version) => Compatibility::ChecksumMismatch { version },
+            ScopeState::Missing => Compatibility::Missing,
+            ScopeState::Current | ScopeState::Ahead => Compatibility::Compatible,
+        },
+    )
 }
 
 /// SQLSTATE raised by `pges.check_one_source_kind` when a store's outbox flag differs from the other
@@ -645,24 +638,222 @@ async fn ensure_shared_schema_owned(conn: &mut PgConnection) -> Result<(), Migra
     }
 }
 
-/// Takes the migration lock for the rest of the transaction, trying until `wait` runs out.
-async fn lock(conn: &mut PgConnection, wait: &mut lock::LockWait) -> Result<(), MigrateError> {
-    loop {
-        if try_lock(conn).await.map_err(MigrateError::database)? {
-            wait.taken();
+/// What one pass of the runner migrates.
+#[derive(Debug, Clone, Copy)]
+enum Target<'a> {
+    Shared,
+    /// A store, created from the definition if it does not exist. Without one, a missing store is skipped.
+    Store(
+        &'a core_store::StoreName,
+        Option<&'a store::StoreDefinition>,
+    ),
+    Outbox(&'a core_store::StoreName),
+}
+
+impl Target<'_> {
+    fn scope(&self) -> String {
+        match self {
+            Self::Shared => SHARED_SCOPE.to_owned(),
+            Self::Store(store_name, _) => store_name.as_str().to_owned(),
+            Self::Outbox(store_name) => outbox_scope(store_name),
+        }
+    }
+
+    fn migrations(&self) -> &'static [Migration] {
+        match self {
+            Self::Shared => SHARED,
+            Self::Store(..) => STORE,
+            Self::Outbox(_) => OUTBOX,
+        }
+    }
+
+    fn store(&self) -> Option<&core_store::StoreName> {
+        match self {
+            Self::Shared => None,
+            Self::Store(store_name, _) | Self::Outbox(store_name) => Some(store_name),
+        }
+    }
+}
+
+/// How one try at a migration ended.
+enum Attempt {
+    /// Applied, or found applied.
+    Done,
+    /// A lock was taken by another session; nothing was done.
+    Busy(lock::Lock),
+}
+
+/// Migrates a store's scope, then its outbox scope.
+async fn migrate_store(
+    conn: &mut PgConnection,
+    store_name: &core_store::StoreName,
+    definition: Option<&store::StoreDefinition>,
+    wait: &mut lock::LockWait,
+) -> Result<(), MigrateError> {
+    migrate_scope(conn, Target::Store(store_name, definition), wait).await?;
+    migrate_scope(conn, Target::Outbox(store_name), wait).await
+}
+
+/// Applies the migrations of one scope that are missing, each in a transaction of its own. A migration whose
+/// statement times out waiting for a table lock is rolled back and tried again ([`admin::LockRetry`]).
+async fn migrate_scope(
+    conn: &mut PgConnection,
+    target: Target<'_>,
+    wait: &mut lock::LockWait,
+) -> Result<(), MigrateError> {
+    let scope = target.scope();
+    let migrations = target.migrations();
+    let latest = latest_version(migrations);
+
+    if let Target::Shared = target {
+        ensure_shared_schema_owned(conn).await?;
+    }
+    let exists = match target {
+        Target::Store(store_name, definition) => {
+            let exists = store_exists(conn, store_name.as_str()).await?;
+            if !exists && definition.is_none() {
+                return Ok(());
+            }
+            exists
+        }
+        Target::Shared | Target::Outbox(_) => true,
+    };
+    if exists {
+        let applied = applied_migrations(conn, &scope)
+            .await
+            .map_err(MigrateError::database)?;
+        // A store created without the outbox has no outbox scope, and never gets one.
+        if let Target::Outbox(_) = target
+            && applied.is_empty()
+        {
             return Ok(());
         }
-        wait.busy();
-        if wait.exhausted() {
-            let holder = lock_holder(conn).await.map_err(MigrateError::database)?;
-            return Err(MigrateError::LockTimeout(lock::LockTimeout {
-                lock: lock::Lock::Migration,
-                waited: wait.waited(),
-                holder,
-            }));
+        if is_current(&scope, migrations, &applied)? {
+            return ensure_supported(conn, &scope, latest).await;
         }
+    }
 
-        wait.pause().await;
+    for migration in migrations {
+        let mut retry = admin::LockRetry::new();
+        loop {
+            match migrate_one(conn, target, &scope, migration, latest, wait).await {
+                Ok(Attempt::Done) => break,
+                Ok(Attempt::Busy(busy)) => {
+                    wait.busy();
+                    if wait.exhausted() {
+                        return Err(lock_timeout(conn, busy, wait).await);
+                    }
+                    wait.pause().await;
+                }
+                Err(error) if error.is_lock_not_available() && retry.can_retry() => {
+                    retry.pause().await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Applies one migration in a transaction of its own, unless it is applied already. The transaction holds
+/// the migration lock and, for a store's scopes, the store's maintenance lock; it is rolled back as soon as
+/// either is taken by another session, so a waiting runner holds neither.
+async fn migrate_one(
+    conn: &mut PgConnection,
+    target: Target<'_>,
+    scope: &str,
+    migration: &Migration,
+    latest: SchemaVersion,
+    wait: &mut lock::LockWait,
+) -> Result<Attempt, MigrateError> {
+    let mut tx = conn.begin().await.map_err(MigrateError::database)?;
+    if let Some(busy) = try_locks(&mut tx, target)
+        .await
+        .map_err(MigrateError::database)?
+    {
+        tx.rollback().await.map_err(MigrateError::database)?;
+        return Ok(Attempt::Busy(busy));
+    }
+    wait.taken();
+    tx.execute(statement::MIGRATE_SESSION.sql())
+        .await
+        .map_err(MigrateError::database)?;
+
+    if let Target::Store(store_name, definition) = target
+        && !store_exists(&mut tx, scope).await?
+    {
+        if let Some(definition) = definition {
+            create_store(&mut tx, store_name, definition, migration).await?;
+            tx.commit().await.map_err(MigrateError::database)?;
+        }
+        return Ok(Attempt::Done);
+    }
+
+    let applied = applied_migrations(&mut tx, scope)
+        .await
+        .map_err(MigrateError::database)?;
+    if let Some(checksum) = applied.get(&migration.version) {
+        verify_checksum(scope, migration, checksum)?;
+        return Ok(Attempt::Done);
+    }
+    if !applied.is_empty() {
+        ensure_supported(&mut tx, scope, latest).await?;
+    }
+
+    if let Some(store_name) = target.store() {
+        set_search_path(&mut tx, store_name).await?;
+    }
+    apply(&mut tx, scope, migration).await?;
+    tx.commit().await.map_err(MigrateError::database)?;
+
+    Ok(Attempt::Done)
+}
+
+/// Tries the locks a migration of `target` holds: the migration lock, then for a store's scopes the store's
+/// maintenance lock. `None`: both taken until the transaction ends; otherwise the lock that was busy.
+async fn try_locks(
+    conn: &mut PgConnection,
+    target: Target<'_>,
+) -> Result<Option<lock::Lock>, sqlx::Error> {
+    if !try_lock(conn).await? {
+        return Ok(Some(lock::Lock::Migration));
+    }
+    let Some(store_name) = target.store() else {
+        return Ok(None);
+    };
+
+    let taken = statement::migrate_maintain_lock::Query::fixed()
+        .bind(statement::migrate_maintain_lock::Params {
+            store: store_name.as_str(),
+        })
+        .fetch_one(conn)
+        .await?
+        .pg_try_advisory_xact_lock;
+
+    Ok((!taken).then(|| lock::Lock::Maintenance(store_name.clone())))
+}
+
+/// The error of a run whose lock wait ran out while `busy` was taken, naming its holder.
+async fn lock_timeout(
+    conn: &mut PgConnection,
+    busy: lock::Lock,
+    wait: &lock::LockWait,
+) -> MigrateError {
+    let holder = match &busy {
+        lock::Lock::Maintenance(store_name) => {
+            admin::maintain_lock_holder(conn, store_name.as_str()).await
+        }
+        _ => lock_holder(conn).await,
+    };
+
+    match holder {
+        Ok(holder) => MigrateError::LockTimeout(lock::LockTimeout {
+            lock: busy,
+            waited: wait.waited(),
+            holder,
+        }),
+        Err(error) => MigrateError::database(error),
     }
 }
 
@@ -740,6 +931,109 @@ async fn applied_migrations(
         .into_iter()
         .map(|row| (SchemaVersion(row.version), row.checksum))
         .collect())
+}
+
+/// The stores of the database, by name.
+async fn store_names(conn: &mut PgConnection) -> Result<Vec<core_store::StoreName>, sqlx::Error> {
+    let rows = statement::list_stores::Query::fixed()
+        .bind(statement::list_stores::Params {})
+        .fetch_all(conn)
+        .await?;
+
+    rows.into_iter()
+        .map(|row| {
+            core_store::StoreName::parse(row.schema_name)
+                .map_err(|error| sqlx::Error::Decode(error.into()))
+        })
+        .collect()
+}
+
+/// A scope's row in `pges.scopes`.
+struct ScopeRow {
+    schema_version: SchemaVersion,
+    min_compatible: SchemaVersion,
+}
+
+async fn scope_row(conn: &mut PgConnection, scope: &str) -> Result<Option<ScopeRow>, sqlx::Error> {
+    let scopes_exist = scopes_table_exists(conn).await?;
+    if !scopes_exist {
+        return Ok(None);
+    }
+
+    let row = statement::scope::Query::fixed()
+        .bind(statement::scope::Params { scope })
+        .fetch_optional(conn)
+        .await?;
+
+    Ok(row.map(|row| ScopeRow {
+        schema_version: SchemaVersion(row.schema_version),
+        min_compatible: SchemaVersion(row.min_compatible),
+    }))
+}
+
+async fn scope_status(conn: &mut PgConnection, scope: Scope) -> Result<ScopeStatus, sqlx::Error> {
+    let migrations = match &scope {
+        Scope::Shared => SHARED,
+        Scope::Store(_) => STORE,
+        Scope::Outbox(_) => OUTBOX,
+    };
+    let name = scope.to_string();
+    let row = scope_row(conn, &name).await?;
+    let applied = applied_migrations(conn, &name).await?;
+    let pending = migrations
+        .iter()
+        .filter(|migration| !applied.contains_key(&migration.version))
+        .copied()
+        .collect();
+    let (schema_version, min_compatible, state) = match row {
+        Some(row) => (
+            row.schema_version,
+            row.min_compatible,
+            compare(row.schema_version, row.min_compatible, migrations, &applied),
+        ),
+        None => (
+            SchemaVersion::NONE,
+            SchemaVersion::NONE,
+            ScopeState::Missing,
+        ),
+    };
+
+    Ok(ScopeStatus {
+        scope,
+        schema_version,
+        min_compatible,
+        embedded: latest_version(migrations),
+        pending,
+        state,
+    })
+}
+
+/// Where an existing scope stands against `migrations`. A crate the scope no longer supports comes first,
+/// then a scope behind the crate, then an edited migration.
+fn compare(
+    schema_version: SchemaVersion,
+    min_compatible: SchemaVersion,
+    migrations: &[Migration],
+    applied: &BTreeMap<SchemaVersion, Vec<u8>>,
+) -> ScopeState {
+    let crate_version = latest_version(migrations);
+    if min_compatible > crate_version {
+        return ScopeState::CrateTooOld;
+    }
+    if schema_version < crate_version {
+        return ScopeState::Behind;
+    }
+
+    let edited = migrations.iter().find(|migration| {
+        applied
+            .get(&migration.version)
+            .is_some_and(|checksum| checksum.as_slice() != migration.checksum())
+    });
+    match edited {
+        Some(migration) => ScopeState::ChecksumMismatch(migration.version),
+        None if schema_version > crate_version => ScopeState::Ahead,
+        None => ScopeState::Current,
+    }
 }
 
 async fn store_exists(conn: &mut PgConnection, store: &str) -> Result<bool, MigrateError> {

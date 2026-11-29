@@ -150,6 +150,13 @@ async fn ddl_statements_run() -> Result<()> {
         &other_values,
     )
     .await?;
+    run(
+        &mut tx,
+        &mut ran,
+        &statement::MIGRATE_SESSION,
+        &template::Values::new(),
+    )
+    .await?;
     tx.rollback().await?;
     let mut tx = conn.begin().await?;
     run(
