@@ -134,6 +134,14 @@ impl FromStr for SubscriptionName {
     }
 }
 
+impl TryFrom<String> for SubscriptionName {
+    type Error = SubscriptionNameError;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        Self::parse(name)
+    }
+}
+
 /// Why a subscription or backfill name is invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -1198,6 +1206,10 @@ mod tests {
         );
         assert_eq!(
             "jobs-board.v3".parse::<SubscriptionName>(),
+            Ok(crate::subscription_name!("jobs-board.v3"))
+        );
+        assert_eq!(
+            SubscriptionName::try_from(String::from("jobs-board.v3")),
             Ok(crate::subscription_name!("jobs-board.v3"))
         );
     }

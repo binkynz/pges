@@ -733,7 +733,7 @@ async fn maintain(conn: &mut PgConnection, admin: &Admin) -> Result<(), Maintain
     for row in categories {
         let category_id = category::CategoryId::new(row.category_id);
         // Names become part of DDL; the categories table's CHECK already enforces this.
-        let Some(category) = pges_core::__private::intern_category(&row.name) else {
+        let Ok(category) = category::CategoryName::parse(row.name.as_str()) else {
             continue;
         };
         let Some(bucket) = Bucket::from_interval(&row.bucket) else {
@@ -1079,7 +1079,7 @@ async fn partition_headroom(
     let mut categories = Vec::with_capacity(rows.len());
     for row in rows {
         // Names become part of DDL; the categories table's CHECK already enforces this.
-        let Some(category) = pges_core::__private::intern_category(&row.name) else {
+        let Ok(category) = category::CategoryName::parse(row.name.as_str()) else {
             continue;
         };
         let Some(bucket) = Bucket::from_interval(&row.bucket) else {

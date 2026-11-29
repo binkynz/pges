@@ -85,7 +85,7 @@ fn category_names_follow_the_documented_rule() {
     within_deadline(|| {
         proptest!(|(name in name_text())| {
             let expected = identifier(&name, 40) && !name.contains("__");
-            match category::CategoryName::leak(name.clone()) {
+            match category::CategoryName::parse(name.clone()) {
                 Ok(parsed) => {
                     prop_assert!(expected, "{name:?}");
                     prop_assert_eq!(parsed.as_str(), name.as_str());

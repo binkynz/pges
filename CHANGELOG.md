@@ -39,6 +39,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 - `#[derive(Event)]` takes `write_version` and `downcast(N => f, ...)` on a variant, so a release can read a
   new schema version while it still writes the previous one, until every reader decodes the new one.
   `codec::json::encode_downcast` and `codec::json::Downcaster` do the same for hand-written impls.
+- The name types share one set of constructors and conversions: `new` (a `const fn` for a `&'static str`),
+  `parse(impl Into<String>)`, `FromStr`, `TryFrom<String>`, `AsRef<str>`, `Display` and `as_str`.
+  `CategoryName` gains `FromStr`, `TryFrom<String>` and `AsRef<str>`; `StoreName` and `SubscriptionName`
+  gain `TryFrom<String>`.
 
 ### Changed
 
@@ -68,6 +72,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   on `pges.stores` and each store's `categories`, and `UPDATE (fence, lease_until, leader, halted, source,
   source_token)` on `pges.sequencer` (`resequence` also `UPDATE (resequenced_from, resequenced_through)` on
   `categories`), instead of `UPDATE` on the tables. Replace the table-level grants with these.
+- `CategoryName::leak(name)` is now `CategoryName::parse(name)`. It keeps each distinct name once per
+  process, so parsing a name again no longer leaks another copy.
+- `category::CategoryError` is renamed `category::CategoryNameError`, like `StoreNameError` and
+  `SubscriptionNameError`.
+- `StreamId::from_key(category, key)` is now `StreamRef::from_key(category, key)`: it returns a `StreamRef`,
+  so the constructor lives on that type. The id it derives is unchanged.
 - `DbError::code` returns `Option<&str>` instead of `Option<String>`: `error.code().as_deref() == Some("40001")`
   becomes `error.code() == Some("40001")`.
 ### Removed

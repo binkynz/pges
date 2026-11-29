@@ -145,8 +145,8 @@ impl read::Reader {
             .db()?;
         for row in rows {
             let id = category::CategoryId::new(row.category_id);
-            let interned =
-                pges_core::__private::intern_category(&row.name).ok_or(INVALID_CATEGORY_NAME)?;
+            let interned = category::CategoryName::parse(row.name.as_str())
+                .map_err(|_| INVALID_CATEGORY_NAME)?;
             self.categories.add(Watched::new(
                 &self.store,
                 id,
@@ -184,7 +184,7 @@ pub(crate) async fn resolve(
         .into_iter()
         .map(|(id, name)| {
             let interned =
-                pges_core::__private::intern_category(&name).ok_or(INVALID_CATEGORY_NAME)?;
+                category::CategoryName::parse(name).map_err(|_| INVALID_CATEGORY_NAME)?;
             Ok(Watched::new(store, id, interned, sharding))
         })
         .collect()

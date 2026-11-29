@@ -17,7 +17,7 @@ fn core_errors_are_send_sync_and_static() {
         category, event, frame, high_water, interval, lsn, metadata, non_empty, store, tls,
     };
 
-    error::<category::CategoryError>();
+    error::<category::CategoryNameError>();
     error::<event::CodecError>();
     error::<frame::FrameError>();
     error::<high_water::NoticeError>();

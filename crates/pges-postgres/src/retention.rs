@@ -683,7 +683,7 @@ async fn apply_retention(
     let mut report = RetentionReport::default();
     for category in categories {
         // Names become part of DDL; the categories table's CHECK already enforces this.
-        let Some(category_name) = pges_core::__private::intern_category(&category.name) else {
+        let Ok(category_name) = category::CategoryName::parse(category.name.as_str()) else {
             continue;
         };
         let (retain_for, policy) = match (category.code, &category.retain_for) {

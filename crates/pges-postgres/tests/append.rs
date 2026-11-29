@@ -36,7 +36,7 @@ async fn stream_with(f: &Fixture, events: &[JobEvent]) -> Result<stream::StreamI
 #[tokio::test]
 async fn appends_assign_versions_and_store_the_key() -> Result<()> {
     let f = Fixture::new().await?;
-    let key = stream::StreamId::from_key(common::JOBS, "JOB-1");
+    let key = stream::StreamRef::from_key(common::JOBS, "JOB-1");
 
     let first = f
         .store

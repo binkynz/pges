@@ -160,7 +160,7 @@ mod tests {
 
         for category in categories {
             assert!(
-                pges_core::category::CategoryName::leak(category.to_owned()).is_ok(),
+                pges_core::category::CategoryName::parse(category.to_owned()).is_ok(),
                 "{category}"
             );
             let mut names = vec![

@@ -110,7 +110,7 @@ impl Catalog {
             if self.categories.contains_key(id) {
                 continue;
             }
-            let Some(name) = pges_core::__private::intern_category(name) else {
+            let Ok(name) = category::CategoryName::parse(name.as_str()) else {
                 continue;
             };
 
