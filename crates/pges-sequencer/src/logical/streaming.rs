@@ -109,13 +109,16 @@ impl Streaming {
 /// at once instead of after `wal_sender_timeout`. Gives up after [`source::CLOSE_TIMEOUT`].
 pub(super) async fn stop(stream: stream::ReplicationStream) {
     let stopped = tokio::time::timeout(source::CLOSE_TIMEOUT, async {
-        let connection = stream.stop().await.map_err(logical::transient)?;
-        connection.close().await.map_err(logical::transient)
+        let connection = stream.stop().await.map_err(source::BoxError::from)?;
+        connection.close().await.map_err(source::BoxError::from)
     })
     .await;
     match stopped {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::debug!(%error, "closing the replication stream failed"),
+        Ok(Err(error)) => tracing::debug!(
+            error = &*error as &dyn std::error::Error,
+            "closing the replication stream failed"
+        ),
         Err(_) => tracing::debug!("closing the replication stream timed out"),
     }
 }

@@ -191,7 +191,7 @@ async fn bind_all(
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     %addr,
-                    %error,
+                    error = &error as &dyn std::error::Error,
                     "cannot serve the gRPC watch on this address; skipped",
                 );
             }

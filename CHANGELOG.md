@@ -97,6 +97,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   does, instead of a database error.
 - The gRPC waker gives an `https` endpoint's TLS handshake the whole `GrpcConfig::connect_timeout`. A fixed
   10 s handshake timeout cut attempts short when `connect_timeout` was longer.
+- `pges-sequencer` logs errors with their source chain, so a database error's log line shows the server's
+  message again, not only its SQLSTATE.
 
 ## [0.1.0] - 2026-11-28
 
