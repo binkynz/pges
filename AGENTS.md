@@ -367,10 +367,9 @@ examples/            pges-examples (publish = false): runnable examples
                      (cargo run -p pges-examples --example <name>), run by cargo test through tests/run.rs
 bench/               pges-bench (publish = false): benchmarks (see bench/README.md)
                      (cargo run -p pges-bench --release --
-                     <append|sequencer|outbox-notify|read|partitions|wake|scale|server|command|run-pg|
-                     retention-load>);
-                     <append|sequencer|outbox-notify|read|partitions|wake|sync-replica|failover|scale|
-                     server|report>); bench/run.sh runs them all for docs/benchmarks.md;
+                     <append|sequencer|outbox-notify|read|partitions|wake|command|run-pg|retention-load|
+                     sync-replica|failover|scale|server|report>); bench/run.sh runs them all for
+                     docs/benchmarks.md;
                      tests/smoke.rs runs each for about a second under cargo test
 docs/                concepts, operations, schema, testing, benchmarks, decisions/ (ADRs)
 README.md            workspace README; each crate also has one
