@@ -465,11 +465,29 @@ A leaf's retention cost grows with the number of streams in it, and the probes r
 
 Raise `max_locks_per_transaction` when categories carry many live leaves.
 
-### Log partitions
+### One store or several
 
-Log partitions hold the positions of every category in a store. A category that keeps its commits pins
-every log partition. Put short-lived, high-volume categories in a store of their own, or run `prune_log` for
-them.
+Categories in one store share its log, its positions and its partitions. Commits are already split per
+category, so most growth stays per category. Three things do not:
+
+- **Log partitions.** A log partition is dropped only when every category in it is past retention. A
+  category that keeps its commits pins every log partition, so a short-lived category in the same store
+  never frees its log rows. `prune_log` deletes them early.
+- **Horizons.** A store-wide subscription stops at the highest horizon of any category. One category with
+  short retention can stop it.
+- **Locks and planning.** A category read and `maintain` work over the store's partitions. Many categories
+  with many live leaves raise both.
+
+A separate store fixes all three. It has its own tables, log, positions and retention. What it gives up is
+one order across the stores: a subscription follows one store. Appends to two stores in the same database
+can still commit together: wrap the same transaction once per store with `UnitOfWork::wrap`.
+
+A separate store does not isolate throughput. One sequencer orders every store in a database, through one
+replication slot, so a burst of writes in one store delays positions in the others. Put a high-volume store
+in a database of its own when that matters; it then has its own slot and sequencer.
+
+Split by default along bounded contexts. Also split off short-lived, high-volume categories, and categories
+whose retention differs a lot from the rest.
 
 ### Connection pools
 
