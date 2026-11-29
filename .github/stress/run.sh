@@ -16,6 +16,7 @@
 #   STRESS_LIST             test list (default .github/stress/tests.txt)
 #   STRESS_OUT              output directory (default target/stress); emptied first
 #   STRESS_PG_IMAGE         server image (default postgres:18)
+#   STRESS_CHECK_ONLY       1: only check that the list names existing tests, then exit (ci.yml runs this)
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -103,6 +104,10 @@ done <"$list"
 if ((missing)); then
   echo "fix $list: it names tests that do not exist" >&2
   exit 1
+fi
+if [[ ${STRESS_CHECK_ONLY:-0} == 1 ]]; then
+  echo "$list names $(cut -f1 "$units" | sort -u | wc -l) existing tests"
+  exit 0
 fi
 if [[ -n $filter ]]; then
   awk -F'\t' -v f="$filter" '$1 ~ f' "$units" >"$units.filtered"

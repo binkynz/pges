@@ -63,6 +63,8 @@ jobs:
       # The examples crate enables optional features (otel among them), and feature unification would
       # turn them on for every crate in a workspace run. Test the library crates on their own defaults too.
       - run: cargo test -p pges-core -p pges-postgres -p pges-subscribe -p pges-sequencer
+      # The nightly stress run (stress.yml) refuses to start when its list names a renamed test; catch it here.
+      - run: STRESS_CHECK_ONLY=1 STRESS_OUT=target/stress-check .github/stress/run.sh
 
   msrv:
     runs-on: ubuntu-latest
