@@ -1034,7 +1034,7 @@ async fn forget_deleted(
 /// Whether `error` is a lock wait that hit the session's `lock_timeout`, or a deadlock.
 fn lock_conflict(error: &sqlx::Error) -> bool {
     matches!(
-        error::sqlstate(error).as_deref(),
+        error::sqlstate(error),
         Some(admin::LOCK_NOT_AVAILABLE | error::DEADLOCK_DETECTED)
     )
 }
@@ -1238,7 +1238,7 @@ async fn detach_and_drop(
 
         match conn.execute(statement.clone()).await {
             Ok(_) => break,
-            Err(e) if retry.retries(error::sqlstate(&e).as_deref()) => retry.pause().await,
+            Err(e) if retry.retries(error::sqlstate(&e)) => retry.pause().await,
             Err(e) => return Err(e),
         }
     }

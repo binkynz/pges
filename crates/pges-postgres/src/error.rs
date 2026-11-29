@@ -20,10 +20,7 @@ impl DbError {
             return true;
         }
 
-        matches!(
-            sqlstate(&self.source).as_deref(),
-            Some(SERIALIZATION_FAILURE | DEADLOCK_DETECTED)
-        )
+        matches!(self.code(), Some(SERIALIZATION_FAILURE | DEADLOCK_DETECTED))
     }
 
     /// Whether the operation may have taken effect although it failed: the connection ended while it ran.
@@ -43,10 +40,7 @@ impl DbError {
 
     /// The SQLSTATE code the server reported, if the error came from the server.
     pub fn code(&self) -> Option<&str> {
-        self.source
-            .as_database_error()?
-            .try_downcast_ref::<PgDatabaseError>()
-            .map(PgDatabaseError::code)
+        sqlstate(&self.source)
     }
 
     pub(crate) fn is_connection_loss(&self) -> bool {
@@ -98,7 +92,7 @@ pub(crate) const DEADLOCK_DETECTED: &str = "40P01";
 
 impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match sqlstate(&self.source) {
+        match self.code() {
             Some(code) => write!(f, "database error (SQLSTATE {code})"),
             None => f.write_str("database error"),
         }
@@ -131,11 +125,11 @@ impl<T> DbResult<T> for Result<T, sqlx::Error> {
     }
 }
 
-pub(crate) fn sqlstate(error: &sqlx::Error) -> Option<String> {
+pub(crate) fn sqlstate(error: &sqlx::Error) -> Option<&str> {
     error
-        .as_database_error()
-        .and_then(|e| e.code())
-        .map(|code| code.into_owned())
+        .as_database_error()?
+        .try_downcast_ref::<PgDatabaseError>()
+        .map(PgDatabaseError::code)
 }
 
 /// Whether the connection ended under the statement. The driver reports a FATAL error the server sends
@@ -146,7 +140,7 @@ pub(crate) fn is_connection_loss(error: &sqlx::Error) -> bool {
         | sqlx::Error::Tls(_)
         | sqlx::Error::Protocol(_)
         | sqlx::Error::WorkerCrashed => true,
-        _ => sqlstate(error).is_some_and(|code| ends_the_session(&code)),
+        _ => sqlstate(error).is_some_and(ends_the_session),
     }
 }
 

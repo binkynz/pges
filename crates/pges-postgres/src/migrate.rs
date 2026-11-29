@@ -1237,7 +1237,7 @@ async fn create_store(
         })
         .execute(&mut *conn)
         .await
-        .map_err(|e| match error::sqlstate(&e).as_deref() {
+        .map_err(|e| match error::sqlstate(&e) {
             Some(OUTBOX_MISMATCH) => MigrateError::OutboxMismatch {
                 store: store_name.clone(),
                 outbox: definition.outbox,
