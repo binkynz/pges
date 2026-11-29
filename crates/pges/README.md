@@ -65,6 +65,8 @@ use pges::postgres::{command, store};
 #[derive(Debug, pges::Event)]
 #[event(category = "accounts")]
 enum AccountEvent {
+    #[event(name = "account.deposited")]
+    Deposited { amount: u64 },
     #[event(name = "account.withdrawn")]
     Withdrawn { amount: u64 },
 }
@@ -78,8 +80,10 @@ impl aggregate::Aggregate for Account {
     type Event = AccountEvent;
 
     fn apply(&mut self, event: &AccountEvent) {
-        let AccountEvent::Withdrawn { amount } = event;
-        self.balance -= amount;
+        match event {
+            AccountEvent::Deposited { amount } => self.balance += amount,
+            AccountEvent::Withdrawn { amount } => self.balance -= amount,
+        }
     }
 }
 
