@@ -131,12 +131,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 - The logical source's stored token starts with a format byte (format 1: the byte, then the end LSN,
   big-endian), so a later release can change the format without being misread. A 0.1 token (8 bytes, no
   format byte) fails `open` with `SourceError::Invalid`; there is no upgrade from 0.1.
-- `source::DynSource` and `waker::DynWaker` are sealed. Implement `Source` or `Waker` instead of their
-  object-safe twins (every `Source` is a `DynSource`, every `Waker` a `DynWaker`, as before).
-- `pges_sequencer::source::DynSource`, `pges_subscribe::waker::DynWaker` and `subscription::Categories` are
-  sealed. Implement `Source` or
-  `Waker` instead of their object-safe twins (every `Source` is a `DynSource`, every `Waker` a `DynWaker`, as
-  before); `Categories` stays implemented for tuples of one to eight event types.
+- `pges_sequencer::source::DynSource` and `pges_subscribe::waker::DynWaker` are sealed. Implement `Source`
+  or `Waker` instead of their object-safe twins (every `Source` is a `DynSource`, every `Waker` a
+  `DynWaker`, as before).
 - `SourceError::{Transient, Fatal, Halt}` return their error from `source()` and no longer repeat it in
   their message (`source failed`, `source failed permanently`, `sequencing halted`), so the cause of a
   `Status::Recovering` or `Status::Halted` error is in its chain. Print the chain to see it.
