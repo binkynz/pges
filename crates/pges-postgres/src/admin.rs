@@ -1150,7 +1150,7 @@ pub(crate) async fn ddl(
             Ok(_) => return Ok(()),
             Err(e)
                 if on_timeout == OnLockTimeout::RetryStatement
-                    && retry.retries(error::sqlstate(&e).as_deref()) =>
+                    && retry.retries(error::sqlstate(&e)) =>
             {
                 retry.pause().await;
             }

@@ -335,7 +335,7 @@ impl<C: std::ops::DerefMut<Target = PgConnection>> Work<'_, C> {
 
         match conn.execute(sql::statement::CHECK_TRANSACTION.sql()).await {
             Ok(_) => Ok(()),
-            Err(error) if error::sqlstate(&error).as_deref() == Some(IN_FAILED_TRANSACTION) => {
+            Err(error) if error::sqlstate(&error) == Some(IN_FAILED_TRANSACTION) => {
                 self.state = State::Failed;
                 Ok(())
             }

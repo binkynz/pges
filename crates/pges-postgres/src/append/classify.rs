@@ -35,7 +35,7 @@ pub(super) enum StatementError {
 
 impl StatementError {
     pub(super) fn of(error: &sqlx::Error) -> Self {
-        Self::from_parts(error::sqlstate(error).as_deref(), error::constraint(error))
+        Self::from_parts(error::sqlstate(error), error::constraint(error))
     }
 
     /// The meaning of a SQLSTATE and the constraint the error names.
