@@ -520,13 +520,7 @@ async fn release(
     conn: &mut PgConnection,
     fence: sequencer::Fence,
 ) {
-    if lease::release(conn, fence).await.is_ok() {
-        return;
-    }
-    let released = match source.slot.pool().acquire().await {
-        Ok(mut fresh) => lease::release(&mut fresh, fence).await,
-        Err(error) => Err(error),
-    };
+    let released = lease::end(conn, source.slot.pool(), fence, lease::End::Release).await;
     if let Err(error) = released {
         tracing::warn!(%error, "could not release the lease; it expires by itself");
     }

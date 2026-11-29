@@ -2,7 +2,7 @@
 //! leader bumps the fence, and every batch checks it first, so a deposed leader cannot write.
 
 use pges_postgres::sql::typed::Query as _;
-use sqlx::{Executor, PgConnection, postgres::types::PgInterval};
+use sqlx::{Executor, PgConnection, PgPool, postgres::types::PgInterval};
 
 use pges_postgres::migrate;
 
@@ -130,6 +130,31 @@ pub(crate) async fn renew(
     Ok(done.rows_affected() == 1)
 }
 
+/// The last write of a term, under its fence.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum End<'a> {
+    /// [`release`]
+    Release,
+    /// [`halt`] with this reason.
+    Halt(&'a str),
+}
+
+/// Ends the term on `conn`, the term's connection, or, if that fails, on a fresh connection from `pool`.
+/// The error is the fresh connection's.
+pub(crate) async fn end(
+    conn: &mut PgConnection,
+    pool: &PgPool,
+    fence: sequencer::Fence,
+    end: End<'_>,
+) -> Result<(), sqlx::Error> {
+    if end_on(conn, fence, end).await.is_ok() {
+        return Ok(());
+    }
+
+    let mut fresh = pool.acquire().await?;
+    end_on(&mut fresh, fence, end).await
+}
+
 /// Gives the lease up, so a standby can take over at once instead of after the lease expires.
 pub(crate) async fn release(
     conn: &mut PgConnection,
@@ -211,4 +236,15 @@ pub(crate) async fn store_token(
         .await?;
 
     Ok(done.rows_affected() == 1)
+}
+
+async fn end_on(
+    conn: &mut PgConnection,
+    fence: sequencer::Fence,
+    end: End<'_>,
+) -> Result<(), sqlx::Error> {
+    match end {
+        End::Release => release(conn, fence).await,
+        End::Halt(reason) => halt(conn, fence, reason).await,
+    }
 }
