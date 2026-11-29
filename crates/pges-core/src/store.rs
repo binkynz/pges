@@ -2,6 +2,8 @@
 
 use std::{borrow::Cow, fmt, str::FromStr, time::Duration};
 
+use serde::{Deserialize, Serialize};
+
 use crate::category;
 
 /// The default of a store's `max_clock_skew`: how far a commit id's timestamp may be from the database
@@ -152,7 +154,10 @@ macro_rules! store_name {
 }
 
 /// A store's id in `pges.stores`. Each store has its own log and its own positions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+///
+/// Serializes as its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct StoreId(i32);
 
 impl StoreId {
@@ -340,6 +345,23 @@ const fn starts_with(bytes: &[u8], prefix: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_ids_serialize_as_numbers() {
+        assert_eq!(serde_json::to_string(&StoreId::new(7)).unwrap(), "7");
+        assert_eq!(
+            serde_json::from_str::<StoreId>("7").unwrap(),
+            StoreId::new(7)
+        );
+        assert_eq!(
+            serde_json::to_string(&category::CategoryId::new(3)).unwrap(),
+            "3"
+        );
+        assert_eq!(
+            serde_json::from_str::<category::CategoryId>("3").unwrap(),
+            category::CategoryId::new(3)
+        );
+    }
 
     #[test]
     fn validates_static_names() {

@@ -32,7 +32,7 @@ thiserror = "2"
 time = "0.3"
 tracing = { version = "0.1.41", default-features = false, features = ["std"], optional = true }
 tracing-opentelemetry = { version = "0.34.0", default-features = false, optional = true }
-uuid = { version = "1.26.1", features = ["v5", "v7"] }
+uuid = { version = "1.26.1", features = ["serde", "v5", "v7"] }
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }

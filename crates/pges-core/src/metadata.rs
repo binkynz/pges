@@ -12,8 +12,9 @@
 //! span through `tracing-opentelemetry`, and `TraceContext::to_context` turns a stored one back into an
 //! OpenTelemetry parent context.
 
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, str};
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::commit;
@@ -118,7 +119,10 @@ impl Metadata {
 ///
 /// A new chain starts with [`CorrelationId::new_v7`], or with the first commit's id
 /// ([`Metadata::follow_up`] does that when the cause had none).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+///
+/// Serializes as its UUID, and converts to and from [`Uuid`] and its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct CorrelationId(Uuid);
 
 impl CorrelationId {
@@ -151,11 +155,35 @@ impl fmt::Display for CorrelationId {
     }
 }
 
+impl From<Uuid> for CorrelationId {
+    fn from(id: Uuid) -> Self {
+        Self(id)
+    }
+}
+
+impl From<CorrelationId> for Uuid {
+    fn from(id: CorrelationId) -> Self {
+        id.0
+    }
+}
+
+/// Parses the id's UUID text, in any form [`Uuid`] parses.
+impl str::FromStr for CorrelationId {
+    type Err = uuid::Error;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.parse().map(Self)
+    }
+}
+
 /// The message, command or commit that caused a commit.
 ///
 /// For a commit caused by another commit it is that commit's id ([`Metadata::follow_up`]); for one caused
 /// by an outside message, the message's id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+///
+/// Serializes as its UUID, and converts to and from [`Uuid`] and its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct CausationId(Uuid);
 
 impl CausationId {
@@ -180,6 +208,27 @@ impl From<commit::CommitId> for CausationId {
 impl fmt::Display for CausationId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
+    }
+}
+
+impl From<Uuid> for CausationId {
+    fn from(id: Uuid) -> Self {
+        Self(id)
+    }
+}
+
+impl From<CausationId> for Uuid {
+    fn from(id: CausationId) -> Self {
+        id.0
+    }
+}
+
+/// Parses the id's UUID text, in any form [`Uuid`] parses.
+impl str::FromStr for CausationId {
+    type Err = uuid::Error;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.parse().map(Self)
     }
 }
 
@@ -369,6 +418,23 @@ fn uuid_field(bytes: Option<Vec<u8>>, field: &'static str) -> Result<Option<Uuid
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn correlation_and_causation_ids_convert_to_and_from_uuids_and_text() {
+        let id = Uuid::now_v7();
+        let correlation = CorrelationId::from(id);
+        let causation = CausationId::from(id);
+
+        assert_eq!((Uuid::from(correlation), Uuid::from(causation)), (id, id));
+        assert_eq!(id.to_string().parse(), Ok(correlation));
+        assert_eq!(id.to_string().parse(), Ok(causation));
+        let json = format!("\"{id}\"");
+        assert_eq!(serde_json::to_string(&correlation).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<CausationId>(&json).unwrap(),
+            causation
+        );
+    }
 
     fn full() -> Metadata {
         Metadata {

@@ -1,14 +1,18 @@
 //! Streams: their identity and the events read from them.
 
-use std::{fmt, sync::Arc};
+use std::{fmt, str, sync::Arc};
 
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{category, commit, metadata, version};
 
 /// Identifies a stream within a store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+///
+/// Serializes as its UUID, and converts to and from [`Uuid`] and its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct StreamId(Uuid);
 
 impl StreamId {
@@ -44,6 +48,27 @@ impl StreamId {
 impl fmt::Display for StreamId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
+    }
+}
+
+impl From<Uuid> for StreamId {
+    fn from(id: Uuid) -> Self {
+        Self(id)
+    }
+}
+
+impl From<StreamId> for Uuid {
+    fn from(id: StreamId) -> Self {
+        id.0
+    }
+}
+
+/// Parses the id's UUID text, in any form [`Uuid`] parses.
+impl str::FromStr for StreamId {
+    type Err = uuid::Error;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.parse().map(Self)
     }
 }
 
@@ -129,6 +154,19 @@ mod tests {
     use super::*;
 
     const JOBS: category::CategoryName = category!("jobs");
+
+    #[test]
+    fn stream_ids_convert_to_and_from_uuids_and_text() {
+        let id = Uuid::now_v7();
+        let stream_id = StreamId::from(id);
+
+        assert_eq!(Uuid::from(stream_id), id);
+        assert_eq!(id.to_string().parse(), Ok(stream_id));
+        assert!("nope".parse::<StreamId>().is_err());
+        let json = serde_json::to_string(&stream_id).unwrap();
+        assert_eq!(json, format!("\"{id}\""));
+        assert_eq!(serde_json::from_str::<StreamId>(&json).unwrap(), stream_id);
+    }
     const ORDERS: category::CategoryName = category!("orders");
 
     #[test]
