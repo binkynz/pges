@@ -70,13 +70,11 @@ pub struct GrpcWaker {
     store: store::StoreId,
     endpoints: Vec<connect::Target>,
     config: GrpcConfig,
-    next_endpoint: usize,
     watching: Option<Watching>,
     seen: seen::Seen,
     recheck: Recheck,
     backoff: waker::backoff::Backoff,
-    round: connect::Round,
-    unreachable_since: Option<Instant>,
+    rotation: connect::Rotation,
 }
 
 impl GrpcWaker {
@@ -92,6 +90,7 @@ impl GrpcWaker {
         endpoints: non_empty::NonEmpty<Endpoint>,
         config: GrpcConfig,
     ) -> Self {
+        let rotation = connect::Rotation::new(endpoints.len());
         let endpoints = endpoints
             .into_iter()
             .map(|endpoint| endpoint.configured(&config))
@@ -101,13 +100,11 @@ impl GrpcWaker {
             store,
             endpoints,
             config,
-            next_endpoint: 0,
             watching: None,
             seen: seen::Seen::default(),
             recheck: Recheck::NotDue,
             backoff: waker::backoff::Backoff::default(),
-            round: connect::Round::default(),
-            unreachable_since: None,
+            rotation,
         }
     }
 }
@@ -136,7 +133,7 @@ impl waker::Waker for GrpcWaker {
             let watching = match &mut self.watching {
                 Some(watching) => watching,
                 None => {
-                    if let Some(retry_at) = self.backoff.retry_at {
+                    if let Some(retry_at) = self.backoff.retry_at() {
                         tokio::time::sleep_until(retry_at).await;
                     }
                     match self.connect().await {
@@ -151,8 +148,7 @@ impl waker::Waker for GrpcWaker {
                         Err(connect::RoundFailed::Unreachable(last)) => {
                             let now = Instant::now();
                             self.backoff.failed(now);
-                            let since = *self.unreachable_since.get_or_insert(now);
-                            let unreachable = now.saturating_duration_since(since);
+                            let unreachable = self.rotation.unreachable_for(now);
                             if unreachable >= self.config.unreachable_after {
                                 return Err(waker::WakeError::Other(Box::new(Unreachable {
                                     store: self.store,
@@ -183,9 +179,7 @@ impl waker::Waker for GrpcWaker {
                 Received::Value(None) => {
                     self.watching = None;
                     self.backoff.failed(Instant::now());
-                    let endpoint = self.endpoints[self.next_endpoint % self.endpoints.len()]
-                        .uri
-                        .clone();
+                    let endpoint = self.endpoints[self.rotation.current()].uri.clone();
                     return Err(waker::WakeError::Other(Box::new(Rejected {
                         store: self.store,
                         endpoint,

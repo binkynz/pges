@@ -109,7 +109,7 @@ impl waker::Waker for NotifyWaker {
             let listening = match &mut self.listener {
                 Some(listening) => listening,
                 None => {
-                    if let Some(retry_at) = self.backoff.retry_at {
+                    if let Some(retry_at) = self.backoff.retry_at() {
                         tokio::time::sleep_until(retry_at).await;
                     }
                     let listener = match self.listen().await {

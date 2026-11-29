@@ -39,7 +39,8 @@ impl grpc::ClientTls {
     ///
     /// Fails with [`TlsError`] when they cannot be used: no certificate or no private key, more than one
     /// key, unreadable PEM, an invalid certificate, or a key that does not match it. With
-    /// [`ClientTls::system_roots`](grpc::ClientTls::system_roots), also when the system has no root certificates.
+    /// [`ClientTls::system_roots`](grpc::ClientTls::system_roots), also when the system has no root
+    /// certificates.
     pub fn identity(self, cert: impl AsRef<[u8]>, key: impl AsRef<[u8]>) -> Result<Self, TlsError> {
         certificates(cert.as_ref())?;
         private_key(key.as_ref())?;
@@ -155,11 +156,13 @@ impl fmt::Debug for grpc::ClientTls {
     }
 }
 
-/// How long a TLS handshake may take.
+/// How long a TLS handshake may take. It is set so that a stalled handshake ends; an attempt's own
+/// [`GrpcConfig::connect_timeout`](grpc::GrpcConfig::connect_timeout), 5 s by default, usually ends it first.
 #[cfg(feature = "wake-grpc-tls")]
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// [`Rejection::Tls`](grpc::Rejection::Tls) if `error`, or an error it wraps, is a TLS failure caused by a certificate.
+/// [`Rejection::Tls`](grpc::Rejection::Tls) if `error`, or an error it wraps, is a TLS failure caused by a
+/// certificate.
 #[cfg(feature = "wake-grpc-tls")]
 pub(super) fn tls_rejection(error: &(dyn std::error::Error + 'static)) -> Option<grpc::Rejection> {
     let mut next = Some(error);
