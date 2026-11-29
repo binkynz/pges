@@ -645,6 +645,59 @@ async fn append_many_reports_skewed_commit_ids() -> Result<()> {
     f.finish().await
 }
 
+/// A batch whose generated commit id is already in `commits` (23505 on the commits key) fails with
+/// `DuplicateCommit` naming that id, as a single append does. A trigger writes the id first, under another
+/// stream, as the batch inserts it.
+#[tokio::test]
+async fn a_batch_reusing_a_commit_id_is_a_duplicate() -> Result<()> {
+    let f = Fixture::new().await?;
+    let target = stream::StreamId::new_v7();
+    let other = stream::StreamId::new_v7();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION es.take_commit_id() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF pg_trigger_depth() = 1 AND NEW.stream_id = '{target}' THEN
+             INSERT INTO es.commits (last_version, commit_id, stream_id, category_id, event_count, format,
+                                     payload)
+             VALUES (NEW.last_version, NEW.commit_id, gen_random_uuid(), NEW.category_id, NEW.event_count,
+                     NEW.format, NEW.payload);
+           END IF;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER take_commit_id BEFORE INSERT ON es.commits
+           FOR EACH ROW EXECUTE FUNCTION es.take_commit_id();"
+    )))
+    .execute(&f.pool)
+    .await?;
+
+    let error = f
+        .store
+        .append_many([
+            append::AppendEntry::new(
+                other,
+                version::ExpectedVersion::NoStream,
+                &[JobEvent::created("a")],
+            ),
+            append::AppendEntry::new(
+                target,
+                version::ExpectedVersion::NoStream,
+                &[JobEvent::created("b")],
+            ),
+        ])
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, append::AppendError::DuplicateCommit(_)),
+        "{error:?}"
+    );
+    let written: i64 = sqlx::query_scalar("SELECT count(*) FROM es.commits")
+        .fetch_one(&f.pool)
+        .await?;
+    assert_eq!(written, 0);
+    f.finish().await
+}
+
 /// A commit id reused by a different append (23505 on the commits key).
 #[tokio::test]
 async fn reusing_a_commit_id_on_another_stream_is_a_duplicate() -> Result<()> {
