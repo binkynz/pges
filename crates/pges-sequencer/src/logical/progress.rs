@@ -115,6 +115,13 @@ impl Progress {
             return Ok(None);
         };
         self.acked = self.acked.max(acked);
+        // The sequencer stores only tokens of batches this stream handed out.
+        debug_assert!(
+            self.acked <= self.delivered,
+            "acknowledged {:?} past the newest token handed out, {:?}",
+            self.acked,
+            self.delivered
+        );
 
         Ok(Some(self.acked))
     }

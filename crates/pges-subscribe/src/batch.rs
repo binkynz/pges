@@ -119,6 +119,18 @@ impl Batch {
         on_unknown: event::OnUnknown,
         listed: Option<Arc<[category::CategoryName]>>,
     ) -> Self {
+        debug_assert!(
+            records
+                .windows(2)
+                .all(|pair| pair[0].position() < pair[1].position()),
+            "a batch's records are not in position order"
+        );
+        debug_assert!(
+            records
+                .last()
+                .is_none_or(|last| last.position() <= last_position),
+            "a batch's cut is behind its last record"
+        );
         Self {
             records,
             last_position,

@@ -64,6 +64,12 @@ impl Pending {
     }
 
     pub(super) fn push(&mut self, transaction: decoder::Transaction) {
+        debug_assert!(
+            self.buffer
+                .back()
+                .is_none_or(|last| last.end <= transaction.end),
+            "a transaction decoded out of commit order"
+        );
         self.commits += transaction.commits.len();
         self.buffer.push_back(transaction);
     }
@@ -96,6 +102,7 @@ impl Pending {
             .take_while(|transaction| !running.contains(&i64::from(transaction.xid.0)))
             .count();
         self.visible += newly;
+        debug_assert!(self.visible <= self.buffer.len());
     }
 
     /// Ends the wait for the front transaction.
