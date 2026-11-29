@@ -616,6 +616,10 @@ migrate::run_store(&mut conn, &name, &definition, config).await?; // creates the
                                                             // StoreDefinition if missing, then migrates it;
                                                             // each takes &mut PgConnection and returns a
                                                             // BoxFuture
+migrate::run_all(&mut conn, config).await?;       // run_shared, then every existing store; creates none
+let report = migrate::status(&mut conn).await?;   // Vec<ScopeStatus { scope: Scope, schema_version,
+                                                  //   min_compatible, embedded, pending: Vec<Migration>,
+                                                  //   state: ScopeState }>; changes nothing
 let admin = store.admin();                        // or admin::Admin::new(pool, store_name!("ops_es")),
                                                   // which cannot fail
 let admin = admin.with_lock_wait(interval!(5 min));   // wait for the maintenance lock; default 60 s
@@ -650,7 +654,17 @@ connection already inside a transaction each is a savepoint, and a future of `mi
 knowing, so its `commit` does nothing (sqlx 0.9.1's savepoint begin; design.md, Decided, sqlx 0.9.1).
 `Store::open` runs them on a pooled connection outside a transaction.
 
-`migrate::run` and `run_shared`, and so an auto-migrating `Store::open`, fail with
+`ScopeState` is `Current`, `Ahead` (a newer release migrated it, and it still supports this one), `Behind`
+(`run_all` applies the `pending` migrations), `CrateTooOld`, `ChecksumMismatch(version)` or `Missing` (no
+shared schema yet).
+
+A migration statement waits at most one second for a table lock. The runner then rolls the migration back
+and tries it again, up to 8 times with a growing pause, and fails with `MigrateError::Failed` (SQLSTATE
+`55P03`) after about 13 seconds. So a migration never queues appends behind a long reader for longer than
+that. A store migration also holds the store's maintenance lock, so it never runs while an `Admin`
+operation of the store does; it waits for that lock within `lock_wait`, like the migration lock.
+
+`migrate::run`, `run_shared` and `run_all`, and so an auto-migrating `Store::open`, fail with
 `MigrateError::SharedSchemaNotOwned { owner }` when the schema `pges` exists and its owner is not
 `current_user`, also when nothing is left to apply; a superuser or a member of the owner is refused too
 (schema.md, Migrations). Migrate as the owner: a login role that inherits from a NOLOGIN owner group runs
@@ -1501,6 +1515,13 @@ environment variable:
   store's recorded writer limits. It uses
   a pool of 3 connections, logs each store's recovered commits and the new slot's consistent point, and
   exits 0 when it recovered, or 1 when it refused or failed.
+- `pges-sequencer migrate [--database-url, --lock-wait, --status]` migrates the shared schema and every
+  store (`migrate::run_all`), then prints one line per scope to stdout: its name, schema version,
+  `min_compatible`, this release's newest migration, its state and its pending migrations. Run it as the
+  owner of the schema `pges`. `--lock-wait` (`PGES_LOCK_WAIT`, `60s`) bounds the wait for the migration
+  and maintenance locks. With `--status` it only prints the report (`migrate::status`). It exits 0 when every
+  scope is current or ahead, and 1 when one is behind, no longer supports this release, has an edited
+  migration, or the run failed. It is built with `bin`, with or without `source-logical`.
 - `pges-sequencer bootstrap [--database-url, --replication-url, --slot, --failover | --no-failover]`
   (`source-logical`)
   creates the publication and the slot if they are missing (`LogicalSource::bootstrap`, schema.md, Slot
@@ -2066,7 +2087,7 @@ They are ordinary subscribers, so they get leases, checkpoints and backfills for
 | What | Where | Rule |
 |---|---|---|
 | Crates | Cargo | semver; before 1.0 a minor bump is breaking |
-| Database schema, per scope | `pges.migrations`, `pges.scopes` | migrations are embedded and checksummed. `Store::open` fails if the database is behind (run `pges migrate` or enable auto-migrate), and fails if the crate's version is below `min_compatible`. Running subscriptions and sequencers check again whenever they renew or take a lease (Rolling upgrades). Migrations are expand/contract: a new schema version stays usable by the previous crate release, so `min_compatible` only moves in a later release. Migration 0001 is frozen from 0.1.0 on: schema changes are new migrations, never edits (schema.md, Migrations) |
+| Database schema, per scope | `pges.migrations`, `pges.scopes` | migrations are embedded and checksummed. `Store::open` fails if the database is behind (run `pges-sequencer migrate`, call `migrate::run_all`, or enable auto-migrate), and fails if the crate's version is below `min_compatible`. Running subscriptions and sequencers check again whenever they renew or take a lease (Rolling upgrades). Migrations are expand/contract: a new schema version stays usable by the previous crate release, so `min_compatible` only moves in a later release. Migration 0001 is frozen from 0.1.0 on: schema changes are new migrations, never edits (schema.md, Migrations) |
 | Payload frame | `commits.format`, `snapshots.format` | readers support every format ever written. Writers switch to a new format only via `StoreConfig::write_format`, after all readers are upgraded |
 | Event schemas | per event, inside the frame | additive, defaulted fields need no bump. Anything else, including a codec change, bumps `version` and adds an upcaster. Type names never change |
 | New event types and versions | writers | a writer may emit a new type or a new version only after every reader understands it, or after readers use `OnUnknown::Skip`; the same rule as the frame format |
@@ -2080,6 +2101,9 @@ They are ordinary subscribers, so they get leases, checkpoints and backfills for
 A release N migrates the schema so that release N-1 still works on it (expand). A later release contracts:
 it raises `min_compatible`, and the releases below it no longer work. (2026-11-27)
 
+- Deploy a release in this order: run its migrations (`pges-sequencer migrate` of that release, or
+  `migrate::run_all`), then start its processes. `pges-sequencer migrate --status` exits 0 once every scope
+  is current. A process of the new release refuses a store whose scopes are behind (`OpenError::SchemaBehind`).
 - Upgrade one release at a time, and finish rolling out N before a release that contracts runs its
   migrations. A process of N-1 or older that is still running then is refused, as follows.
 - `Store::open` fails with `OpenError::CrateTooOld`, so a process of a release the database no longer

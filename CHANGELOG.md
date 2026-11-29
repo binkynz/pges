@@ -15,11 +15,18 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   snapshot-and-truncate retention counts for a category.
 - `DbError::outcome_unknown`: whether a failed operation may still have taken effect, because its connection
   ended. An append retried after such an error must reuse its commit id.
+- `migrate::run_all` migrates the shared schema and every existing store, without their definitions.
+  `migrate::status` reports each scope's schema version against the crate's migrations.
+- `pges-sequencer migrate` runs `migrate::run_all` and prints each scope's status; `--status` only prints it.
 
 ### Changed
 
 - `load_snapshotted` of a truncated stream whose snapshot has another state version, not upcast, fails with
   the new `LoadError::SnapshotStateVersion` instead of `ReadError::Truncated`.
+- A migration statement waits at most one second for a table lock. The runner then rolls the migration back
+  and retries it, and fails after about 13 seconds, instead of queueing appends behind a long reader.
+- Store migrations hold the store's maintenance lock, so they never run while an `Admin` operation of the
+  store does.
 
 ### Fixed
 
@@ -41,6 +48,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 - A row lock held past retention's one-second lock wait, such as a long unit of work on one of a leaf's
   streams, now refuses that leaf with the new `RefusalReason::Busy`. The run goes on with the other
   categories and the log partitions instead of failing.
+- The docs named a `pges migrate` command that does not exist. It is now `pges-sequencer migrate`.
 
 ## [0.1.0] - 2026-11-28
 

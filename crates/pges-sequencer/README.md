@@ -29,8 +29,8 @@ that only sequences, or to write a source of your own.
   SIGTERM during that shutdown exits at once, with 130 (SIGINT) or 143 (SIGTERM), and may leave the lease
   to expire.
 
-With the logical source, create the slot before the first append: run the migrations, then
-`pges-sequencer bootstrap`, then start the writers. `pges-sequencer bootstrap --failover` creates the slot
+With the logical source, create the slot before the first append: run the migrations (`pges-sequencer
+migrate`), then `pges-sequencer bootstrap`, then start the writers. `pges-sequencer bootstrap --failover` creates the slot
 with `FAILOVER` (PostgreSQL 17+), so standbys with `sync_replication_slots` on keep a copy of it.
 
 | `bootstrap` flag | `PGES_FAILOVER` | New slot | Existing slot |

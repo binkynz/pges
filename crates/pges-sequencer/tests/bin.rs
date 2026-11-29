@@ -686,6 +686,58 @@ async fn slot_failover(f: &Fixture, slot: &str) -> Result<bool> {
 }
 
 /// Runs the binary with `args` against the fixture's database until it exits by itself.
+/// `migrate` migrates every scope and prints where each stands; `migrate --status` only prints it, and both
+/// exit 1 when a scope does not support this release.
+#[tokio::test]
+async fn migrate_reports_every_scope() -> Result<()> {
+    let f = Fixture::with(Kind::Outbox).await?;
+
+    for args in [&["migrate", "--status"][..], &["migrate"][..]] {
+        let output = run_to_end(&f, args).await?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        ensure!(
+            output.status.success(),
+            "{args:?}: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let states: Vec<(&str, &str)> = stdout
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                Some((*fields.first()?, *fields.get(4)?))
+            })
+            .collect();
+        ensure!(
+            states
+                == [
+                    ("pges", "current"),
+                    ("es", "current"),
+                    ("es.outbox", "current")
+                ],
+            "{args:?}: {stdout}"
+        );
+    }
+
+    sqlx::query("UPDATE pges.scopes SET schema_version = 9, min_compatible = 9 WHERE scope = 'es'")
+        .execute(&f.pool)
+        .await?;
+    for args in [&["migrate", "--status"][..], &["migrate"][..]] {
+        let output = run_to_end(&f, args).await?;
+        ensure!(output.status.code() == Some(1), "{args:?}: {output:?}");
+    }
+    let output = run_to_end(&f, &["migrate", "--status"]).await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("es ") && line.contains("crate_too_old")),
+        "{stdout}"
+    );
+
+    f.finish().await
+}
+
 async fn run_to_end(f: &Fixture, args: &[&str]) -> Result<std::process::Output> {
     run_to_end_with(f, args, None).await
 }
