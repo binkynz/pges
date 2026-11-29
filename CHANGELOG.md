@@ -141,6 +141,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   enum (`KerberosV5`, `Gssapi`, `Sspi`, `ScmCredential`, `Sasl { mechanisms }`) instead of a `String`; match
   the variant instead of its text. `error::Severity` displays as PostgreSQL writes it (`FATAL`), so a
   `ServerError` reads `FATAL: ... (57P01)` instead of `Fatal: ...`.
+- `grpc::ServeError` returns its cause from `source()` and no longer repeats it in its message.
 ### Removed
 
 - The `From<sqlx::Error>` impls of the operation error enums: `AppendError`, `ReadError`, `LoadError`,
