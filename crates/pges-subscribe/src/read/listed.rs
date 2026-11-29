@@ -176,12 +176,12 @@ mod tests {
 
     use super::*;
 
-    pub(super) fn at(n: u64) -> position::Position {
+    fn at(n: u64) -> position::Position {
         position::Position::new(n).unwrap()
     }
 
     #[test]
-    pub(super) fn cuts_at_the_lowest_full_page() {
+    fn cuts_at_the_lowest_full_page() {
         assert_eq!(
             cut(
                 at(50),
@@ -195,19 +195,13 @@ mod tests {
     }
 
     /// A log: one category per position (single-event commits keep the model small).
-    pub(super) fn log() -> impl Strategy<Value = Vec<u8>> {
+    fn log() -> impl Strategy<Value = Vec<u8>> {
         prop::collection::vec(0..4_u8, 0..60)
     }
 
     /// Simulates `Reader::read` over a log: each watched category returns its first `limit` positions in
     /// `(cursor, head]`, the cut is applied, and the rows at or below it are emitted.
-    pub(super) fn read(
-        log: &[u8],
-        watched: &[u8],
-        cursor: u64,
-        head: u64,
-        limit: usize,
-    ) -> (Vec<u64>, u64) {
+    fn read(log: &[u8], watched: &[u8], cursor: u64, head: u64, limit: usize) -> (Vec<u64>, u64) {
         let pages: BTreeMap<u8, Vec<u64>> = watched
             .iter()
             .map(|c| {

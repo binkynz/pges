@@ -383,9 +383,10 @@ impl Builder<NoScope> {
     /// Reads every category of the store, in store position order, including categories registered after
     /// the subscription started. It cannot be combined with listed categories.
     ///
-    /// Batches hold events of any category: read them with [`batch::Batch::iter`](crate::batch::Batch::iter), or decode one category
-    /// at a time with [`batch::Batch::decode`](crate::batch::Batch::decode), which skips the others. A cursor behind the retention horizon
-    /// of any category fails with [`SubscribeError::CursorBeforeHorizon`].
+    /// Batches hold events of any category: read them with
+    /// [`batch::Batch::iter`](crate::batch::Batch::iter), or decode one category at a time with
+    /// [`batch::Batch::decode`](crate::batch::Batch::decode), which skips the others. A cursor behind the
+    /// retention horizon of any category fails with [`SubscribeError::CursorBeforeHorizon`].
     pub fn all_categories(self) -> Builder<AllCategories> {
         let mut builder = self.scoped();
         builder.scope = read::Scope::All;
@@ -498,8 +499,8 @@ impl<S> Builder<S> {
         self
     }
 
-    /// What [`batch::Batch::decode`](crate::batch::Batch::decode) does with event types or versions the code does not know. Default
-    /// [`event::OnUnknown::Fail`].
+    /// What [`batch::Batch::decode`](crate::batch::Batch::decode) does with event types or versions the code
+    /// does not know. Default [`event::OnUnknown::Fail`].
     pub fn on_unknown(mut self, on_unknown: event::OnUnknown) -> Self {
         self.on_unknown = on_unknown;
         self

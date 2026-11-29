@@ -217,9 +217,9 @@ pub(super) fn is_refused(error: &sqlx::Error) -> bool {
 }
 
 /// The handler failure for an ERROR the server returned for `run_pg`'s checkpoint or COMMIT, which rolled the
-/// batch back. Transient, so the batch is retried and the [`RetryPolicy`](crate::subscription::RetryPolicy) still stops a batch
-/// that can never commit once its attempts run out: most such errors are not the batch's fault and pass (a
-/// lock or statement timeout behind a lost COMMIT's row lock, a serialization failure, a read-only
+/// batch back. Transient, so the batch is retried and the [`RetryPolicy`](super::RetryPolicy) still stops a
+/// batch that can never commit once its attempts run out: most such errors are not the batch's fault and pass
+/// (a lock or statement timeout behind a lost COMMIT's row lock, a serialization failure, a read-only
 /// transaction during a failover). Fatal for an integrity constraint violation (class 23, such as a deferred
 /// unique constraint) or a data exception (class 22, such as a deferred trigger's cast) at the COMMIT: the
 /// same batch fails the same way on every attempt.
