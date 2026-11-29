@@ -2,6 +2,7 @@
 
 use std::{future::Future, time::Duration};
 
+use sqlx::postgres::types::PgInterval;
 use tokio::time::Instant;
 
 use pges_core::{category, position};
@@ -55,6 +56,33 @@ const fn whole_seconds(seconds: u64) -> i32 {
         i32::MAX
     } else {
         seconds as i32
+    }
+}
+
+/// A lease's length, as the engine waits on it and as the statements take it.
+#[derive(Clone, Copy)]
+pub(super) struct Timing {
+    pub(super) length: Duration,
+    pub(super) interval: PgInterval,
+    /// The TCP settings of a `run_pg` batch's session, from the lease ([`Keepalive::for_lease`]).
+    pub(super) keepalive: Keepalive,
+}
+
+impl Timing {
+    pub(super) fn new(length: Duration) -> Self {
+        Self {
+            length,
+            interval: interval(length),
+            keepalive: Keepalive::for_lease(length),
+        }
+    }
+}
+
+fn interval(duration: Duration) -> PgInterval {
+    PgInterval {
+        months: 0,
+        days: 0,
+        microseconds: i64::try_from(duration.as_micros()).unwrap_or(i64::MAX),
     }
 }
 
@@ -140,14 +168,15 @@ impl ctx::Ctx {
         let sent = Instant::now();
         let row = self
             .sql
+            .lease
             .acquire
             .bind(sql::statement::acquire::Params {
-                name: &self.name,
-                owner: self.owner,
-                lease: self.interval,
-                shards: self.shards,
+                name: &self.id.name,
+                owner: self.id.owner,
+                lease: self.lease.interval,
+                shards: self.id.shards,
                 shared_version: migrate::latest_version(migrate::SHARED).get(),
-                store: self.store.as_str(),
+                store: self.id.store.as_str(),
                 store_version: migrate::latest_version(migrate::STORE).get(),
                 outbox_version: migrate::latest_version(migrate::OUTBOX).get(),
             })
@@ -160,7 +189,7 @@ impl ctx::Ctx {
             };
         }
 
-        Term::taken(row, sent + self.lease)
+        Term::taken(row, sent + self.lease.length)
     }
 
     /// Renews the lease in autocommit on a pool connection. Returns the new deadline, or `None` if the fence
@@ -173,14 +202,15 @@ impl ctx::Ctx {
         let sent = Instant::now();
         let updated = self
             .sql
+            .lease
             .renew
             .bind(sql::statement::renew::Params {
-                name: &self.name,
+                name: &self.id.name,
                 shard,
                 fence,
-                lease: self.interval,
+                lease: self.lease.interval,
                 shared_version: migrate::latest_version(migrate::SHARED).get(),
-                store: self.store.as_str(),
+                store: self.id.store.as_str(),
                 store_version: migrate::latest_version(migrate::STORE).get(),
                 outbox_version: migrate::latest_version(migrate::OUTBOX).get(),
             })
@@ -190,12 +220,12 @@ impl ctx::Ctx {
             return Ok(None);
         }
 
-        Ok(Some(sent + self.lease))
+        Ok(Some(sent + self.lease.length))
     }
 
     /// When the lease is due for renewal: once less than half of it is left.
     pub(super) fn renew_at(&self, term: &Term) -> Instant {
-        term.renew_at(self.lease)
+        term.renew_at(self.lease.length)
     }
 
     /// Ends a term whose lease renewal or fenced checkpoint was refused. Renewals are also refused once a
@@ -221,7 +251,7 @@ impl ctx::Ctx {
         &self,
     ) -> Result<Option<subscription::SubscribeError>, subscription::SubscribeError> {
         let mut conn = self.pool.acquire().await?;
-        let scopes = migrate::Scopes::OneStore(&self.store);
+        let scopes = migrate::Scopes::OneStore(&self.id.store);
 
         if let Some(too_old) = migrate::crate_too_old(&mut conn, scopes)
             .await
@@ -250,9 +280,10 @@ impl ctx::Ctx {
     pub(super) async fn release(&self, term: &Term) {
         let _ = self
             .sql
+            .lease
             .release
             .bind(sql::statement::release::Params {
-                name: &self.name,
+                name: &self.id.name,
                 shard: term.shard,
                 fence: term.fence,
             })
@@ -297,7 +328,7 @@ pub(super) async fn renewing<T>(
                 }
                 Ok(None) => return (work.await, Lease::Lost),
                 // Tried again soon; if the lease lapses meanwhile, the fenced checkpoint keeps it safe.
-                Err(_) => retry_at = Some(Instant::now() + ctx.lease / RENEW_RETRY_FRACTION),
+                Err(_) => retry_at = Some(Instant::now() + ctx.lease.length / RENEW_RETRY_FRACTION),
             },
         }
     }

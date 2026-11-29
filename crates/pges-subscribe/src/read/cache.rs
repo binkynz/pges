@@ -159,7 +159,7 @@ impl read::Reader {
 /// [`subscription::SubscribeError::UnknownCategory`] names the first that is not registered.
 pub(crate) async fn resolve(
     pool: &PgPool,
-    sql: &sql::Statements,
+    sql: &sql::Read,
     store: &store::StoreName,
     names: &[category::CategoryName],
     sharding: sql::Sharding,

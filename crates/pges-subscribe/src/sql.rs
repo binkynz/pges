@@ -7,19 +7,60 @@
 
 pub mod statement;
 
+use std::sync::Arc;
+
 use pges_core::{category, store};
 use pges_postgres::sql::{
     template,
     typed::{Query as _, Rendered},
 };
 
-/// Statements for one store.
+/// The statements of one store's subscriptions, by what they touch.
 #[derive(Debug)]
 pub(crate) struct Statements {
+    pub(crate) read: Arc<Read>,
+    pub(crate) definition: Definition,
+    pub(crate) lease: Lease,
+    pub(crate) members: Members,
+    pub(crate) checkpoint: Checkpoint,
+}
+
+impl Statements {
+    pub(crate) fn new(store: &store::StoreName) -> Self {
+        let values = template::Values::new().store(store);
+
+        Self {
+            read: Arc::new(Read::new(store)),
+            definition: Definition {
+                skip_through: statement::skip_through::Query::render(&values),
+                create: statement::create::Query::render(&values),
+                redefine: statement::redefine::Query::render(&values),
+            },
+            lease: Lease {
+                acquire: statement::acquire::Query::render(&values),
+                renew: statement::renew::Query::render(&values),
+                release: statement::release::Query::render(&values),
+            },
+            members: Members {
+                heartbeat: statement::heartbeat::Query::render(&values),
+                leave: statement::leave::Query::render(&values),
+            },
+            checkpoint: Checkpoint {
+                hold: statement::hold::Query::render(&values),
+                move_held: statement::checkpoint_held::Query::render(&values),
+                move_cursor: statement::checkpoint::Query::render(&values),
+                move_and_renew: statement::checkpoint_renew::Query::render(&values),
+                cursor: statement::cursor::Query::render(&values),
+            },
+        }
+    }
+}
+
+/// The statements that read the log and the categories, for a subscription or a backfill.
+#[derive(Debug)]
+pub(crate) struct Read {
     /// `H`, the store's newest position, 0 for an empty log.
     pub(crate) head: Rendered<statement::head::Query>,
-    /// The `skip_through` of a subscription started at `Start::Retained`.
-    pub(crate) skip_through: Rendered<statement::skip_through::Query>,
     /// Category ids by name.
     pub(crate) categories: Rendered<statement::categories::Query>,
     /// Category names by id.
@@ -31,70 +72,79 @@ pub(crate) struct Statements {
     /// The category with the highest retention horizon.
     pub(crate) highest_horizon: Rendered<statement::highest_horizon::Query>,
     /// A page of one category's log, checked against its retention horizon.
-    pub(crate) read_category_log: Rendered<statement::read_category_log::Query>,
+    pub(crate) category_log: Rendered<statement::read_category_log::Query>,
     /// A page of the log of every category, checked against the highest retention horizon.
-    pub(crate) read_log: Rendered<statement::read_log::Query>,
+    pub(crate) log: Rendered<statement::read_log::Query>,
     /// The same page without the rows at or below their category's start position, for a reader that skips
     /// dropped commits while its cursor is below `skip_through`.
-    pub(crate) read_log_retained: Rendered<statement::read_log::Query>,
+    pub(crate) log_retained: Rendered<statement::read_log::Query>,
     /// Which of some commits `delete_stream` deleted.
     pub(crate) deleted_commits: Rendered<statement::deleted_commits::Query>,
-    /// Creates every shard row of the subscription unless the subscription exists.
-    pub(crate) create: Rendered<statement::create::Query>,
-    /// Takes over the lapsed lease of the lowest free shard and bumps its fence.
-    pub(crate) acquire: Rendered<statement::acquire::Query>,
-    /// Replaces the stored definition and cursor of every shard (`redefine`).
-    pub(crate) redefine: Rendered<statement::redefine::Query>,
-    /// Locks the shard's row for a `run_pg` batch, fenced.
-    pub(crate) hold: Rendered<statement::hold::Query>,
-    /// Moves the cursor at the end of a `run_pg` batch and renews the lease, fenced.
-    pub(crate) checkpoint_held: Rendered<statement::checkpoint_held::Query>,
-    /// Moves the cursor, fenced.
-    pub(crate) checkpoint: Rendered<statement::checkpoint::Query>,
-    /// Moves the cursor and renews the lease, fenced.
-    pub(crate) checkpoint_renew: Rendered<statement::checkpoint_renew::Query>,
-    /// Renews the lease, fenced.
-    pub(crate) renew: Rendered<statement::renew::Query>,
-    /// Gives the lease up, fenced.
-    pub(crate) release: Rendered<statement::release::Query>,
-    /// The stored cursor, fenced: re-read after an error that may have hidden a commit.
-    pub(crate) cursor: Rendered<statement::cursor::Query>,
-    /// Records an instance of a sharded subscription as alive and counts the live instances.
-    pub(crate) heartbeat: Rendered<statement::heartbeat::Query>,
-    /// Removes an instance of a sharded subscription.
-    pub(crate) leave: Rendered<statement::leave::Query>,
 }
 
-impl Statements {
+impl Read {
     pub(crate) fn new(store: &store::StoreName) -> Self {
         let values = template::Values::new().store(store);
 
         Self {
             head: head(store),
-            skip_through: statement::skip_through::Query::render(&values),
             categories: statement::categories::Query::render(&values),
             categories_by_id: statement::categories_by_id::Query::render(&values),
             types: statement::event_types::Query::render(&values),
             horizons: statement::horizons::Query::render(&values),
             highest_horizon: statement::highest_horizon::Query::render(&values),
-            read_category_log: statement::read_category_log::Query::render(&values),
-            read_log: statement::read_log::Query::render(&values),
-            read_log_retained: Rendered::variant::<statement::read_log_retained::Query>(&values),
+            category_log: statement::read_category_log::Query::render(&values),
+            log: statement::read_log::Query::render(&values),
+            log_retained: Rendered::variant::<statement::read_log_retained::Query>(&values),
             deleted_commits: statement::deleted_commits::Query::render(&values),
-            create: statement::create::Query::render(&values),
-            acquire: statement::acquire::Query::render(&values),
-            redefine: statement::redefine::Query::render(&values),
-            hold: statement::hold::Query::render(&values),
-            checkpoint_held: statement::checkpoint_held::Query::render(&values),
-            checkpoint: statement::checkpoint::Query::render(&values),
-            checkpoint_renew: statement::checkpoint_renew::Query::render(&values),
-            renew: statement::renew::Query::render(&values),
-            release: statement::release::Query::render(&values),
-            cursor: statement::cursor::Query::render(&values),
-            heartbeat: statement::heartbeat::Query::render(&values),
-            leave: statement::leave::Query::render(&values),
         }
     }
+}
+
+/// The statements that create a subscription's rows and replace its definition.
+#[derive(Debug)]
+pub(crate) struct Definition {
+    /// The `skip_through` of a subscription started at `Start::Retained`.
+    pub(crate) skip_through: Rendered<statement::skip_through::Query>,
+    /// Creates every shard row of the subscription unless the subscription exists.
+    pub(crate) create: Rendered<statement::create::Query>,
+    /// Replaces the stored definition and cursor of every shard (`redefine`).
+    pub(crate) redefine: Rendered<statement::redefine::Query>,
+}
+
+/// The statements that take, keep and give up a shard's lease.
+#[derive(Debug)]
+pub(crate) struct Lease {
+    /// Takes over the lapsed lease of the lowest free shard and bumps its fence.
+    pub(crate) acquire: Rendered<statement::acquire::Query>,
+    /// Renews the lease, fenced.
+    pub(crate) renew: Rendered<statement::renew::Query>,
+    /// Gives the lease up, fenced.
+    pub(crate) release: Rendered<statement::release::Query>,
+}
+
+/// The statements that track the live instances of a sharded subscription.
+#[derive(Debug)]
+pub(crate) struct Members {
+    /// Records an instance as alive and counts the live instances.
+    pub(crate) heartbeat: Rendered<statement::heartbeat::Query>,
+    /// Removes an instance.
+    pub(crate) leave: Rendered<statement::leave::Query>,
+}
+
+/// The statements that move a shard's cursor, fenced.
+#[derive(Debug)]
+pub(crate) struct Checkpoint {
+    /// Locks the shard's row for a `run_pg` batch, fenced.
+    pub(crate) hold: Rendered<statement::hold::Query>,
+    /// Moves the cursor at the end of a `run_pg` batch and renews the lease, fenced.
+    pub(crate) move_held: Rendered<statement::checkpoint_held::Query>,
+    /// Moves the cursor, fenced.
+    pub(crate) move_cursor: Rendered<statement::checkpoint::Query>,
+    /// Moves the cursor and renews the lease, fenced.
+    pub(crate) move_and_renew: Rendered<statement::checkpoint_renew::Query>,
+    /// The stored cursor, fenced: re-read after an error that may have hidden a commit.
+    pub(crate) cursor: Rendered<statement::cursor::Query>,
 }
 
 /// A backfill's statements for one store.

@@ -275,7 +275,7 @@ impl Builder<subscription::Listed> {
         }
 
         let store = pges_postgres::sql::store_name(&self.store);
-        let statements = Arc::new(sql::Statements::new(store));
+        let statements = Arc::new(sql::Read::new(store));
         let backfill_sql = sql::Backfill::new(store);
         let watched = read::cache::resolve(
             &pool,
@@ -900,10 +900,7 @@ fn lane_of(stream_id: stream::StreamId, lanes: usize) -> usize {
     usize::try_from(stream_id.as_uuid().as_u128() % lanes).unwrap_or(0)
 }
 
-async fn head(
-    pool: &PgPool,
-    statements: &sql::Statements,
-) -> Result<position::Position, BackfillError> {
+async fn head(pool: &PgPool, statements: &sql::Read) -> Result<position::Position, BackfillError> {
     let head = statements
         .head
         .bind(statement::head::Params {})

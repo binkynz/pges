@@ -79,7 +79,7 @@ impl Page {
 #[derive(Debug, Clone)]
 pub(crate) struct Reader {
     pool: PgPool,
-    sql: Arc<sql::Statements>,
+    sql: Arc<sql::Read>,
     store: store::StoreName,
     categories: cache::Categories,
     /// The categories a listed reader was given, for [`batch::Batch::decode`]'s check; `None` for the whole
@@ -101,7 +101,7 @@ pub(crate) struct Reader {
 impl Reader {
     pub(crate) fn new(
         pool: PgPool,
-        sql: Arc<sql::Statements>,
+        sql: Arc<sql::Read>,
         store: &store::StoreName,
         categories: Vec<cache::Watched>,
         reading: Reading,
