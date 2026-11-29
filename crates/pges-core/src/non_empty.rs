@@ -146,7 +146,7 @@ impl<T> Extend<T> for NonEmpty<T> {
 #[error("the list is empty; at least one item is required")]
 pub struct EmptyError;
 
-/// A [`NonEmpty`](crate::non_empty::NonEmpty) of the given items, like `vec!`. It needs at least one item,
+/// A [`NonEmpty`] of the given items, like `vec!`. It needs at least one item,
 /// so `non_empty![]` does not compile.
 ///
 /// `use pges_core::non_empty;` imports both this macro and the module.

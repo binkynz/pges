@@ -248,7 +248,7 @@ impl AsRef<str> for SourceKind {
     }
 }
 
-/// A [`SourceKind`](crate::source::SourceKind) from a literal, checked at compile time.
+/// A [`SourceKind`] from a literal, checked at compile time.
 ///
 /// The macro expands to a block with a `const` item that checks the name, so an invalid name is a compile
 /// error (`cargo check` reports it too) and never a run-time panic. The argument must be a constant.

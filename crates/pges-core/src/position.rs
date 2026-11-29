@@ -69,7 +69,7 @@ impl Position {
     }
 }
 
-/// A [`Position`](crate::position::Position) from a literal, checked at compile time.
+/// A [`Position`] from a literal, checked at compile time.
 ///
 /// The macro expands to a block with a `const` item, so a value above
 /// [`Position::MAX`](crate::position::Position::MAX) is a compile error and never a run-time panic. The

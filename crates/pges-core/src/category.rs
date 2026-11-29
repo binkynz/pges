@@ -103,7 +103,7 @@ pub enum CategoryError {
     DoubleUnderscore,
 }
 
-/// A [`CategoryName`](crate::category::CategoryName) from a literal, checked at compile time.
+/// A [`CategoryName`] from a literal, checked at compile time.
 ///
 /// The macro expands to a block with a `const` item that checks the name, so an invalid name is a compile
 /// error (`cargo check` reports it too, also inside a generic function) and never a run-time panic.

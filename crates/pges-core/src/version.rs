@@ -70,7 +70,7 @@ impl Version {
     }
 }
 
-/// A [`Version`](crate::version::Version) from a literal, checked at compile time.
+/// A [`Version`] from a literal, checked at compile time.
 ///
 /// The macro expands to a block with a `const` item, so 0 or a value above
 /// [`Version::MAX`](crate::version::Version::MAX) is a compile error and never a run-time panic. The argument

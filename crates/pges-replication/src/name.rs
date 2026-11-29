@@ -173,7 +173,7 @@ pub enum NameError {
     Snapshot(String),
 }
 
-/// A [`SlotName`](crate::name::SlotName) from a literal, checked at compile time: an invalid name does
+/// A [`SlotName`] from a literal, checked at compile time: an invalid name does
 /// not compile, so nothing can fail at run time.
 ///
 /// ```
@@ -199,7 +199,7 @@ macro_rules! slot_name {
     }};
 }
 
-/// A [`PublicationName`](crate::name::PublicationName) from a literal, checked at compile time: an invalid
+/// A [`PublicationName`] from a literal, checked at compile time: an invalid
 /// name does not compile, so nothing can fail at run time.
 ///
 /// ```
