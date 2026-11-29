@@ -1,10 +1,10 @@
-//! Units of work: appends to several streams and the caller's own writes in one transaction.
+//! Units of work: appends to several streams, deletions and the caller's own writes in one transaction.
 
 use sqlx::{Connection, Executor, PgConnection, Postgres, Transaction};
 
 use pges_core::{aggregate, event, stream, version};
 
-use crate::{append, error, error::DbResult as _, load, read, sql, store};
+use crate::{append, delete, error, error::DbResult as _, load, read, sql, store};
 
 /// One transaction holding appends to several streams and any other writes made through
 /// [`UnitOfWork::conn`]. Nothing is visible to others until [`UnitOfWork::commit`]; dropping it without
@@ -19,7 +19,7 @@ use crate::{append, error, error::DbResult as _, load, read, sql, store};
 /// abort it; [`UnitOfWork::commit`] lists them. Loads ([`UnitOfWork::load`], [`UnitOfWork::handle`]) read on
 /// the transaction's connection, so they see its own appends.
 ///
-/// The first append or load of an event type the store has not registered yet needs a second pooled
+/// The first append, deletion or load of an event type the store has not registered yet needs a second pooled
 /// connection (see [`store::Store::register`]). A unit of work from [`store::Store::begin`] on a pool of size
 /// 1 then fails with [`append::AppendError::NoSpareConnection`] or [`load::LoadError::NoSpareConnection`].
 /// On a larger, exhausted pool it waits for the pool's acquire timeout. Call [`store::Store::register`] for
@@ -35,8 +35,9 @@ impl<'a> UnitOfWork<'a> {
     /// it is still usable. If `conn` is inside a transaction here and no longer is later (a savepoint begin
     /// on it failed or was dropped, see [`UnitOfWork`]), appends and `finish` fail.
     ///
-    /// `conn` may also be outside a transaction. Each [`WrappedUnitOfWork::append_many`], and each
-    /// [`WrappedUnitOfWork::append`] with [`append::Append::snapshot_after`], then runs in a transaction of
+    /// `conn` may also be outside a transaction. Each [`WrappedUnitOfWork::append_many`], each
+    /// [`WrappedUnitOfWork::delete_stream`], and each [`WrappedUnitOfWork::append`] with
+    /// [`append::Append::snapshot_after`], then runs in a transaction of
     /// its own, so each is all or nothing. They do not commit together, and the caller's own statements
     /// commit as they run. `finish` reports a failed append as it does inside a transaction.
     pub fn wrap(store: &'a store::Store, conn: &'a mut PgConnection) -> WrappedUnitOfWork<'a> {
@@ -116,6 +117,45 @@ impl<'a> UnitOfWork<'a> {
         self.work.load(stream_id, load::snapshotted::<A>).await
     }
 
+    /// Deletes a stream inside the transaction. See [`store::Store::delete_stream`].
+    ///
+    /// The `$stream-deleted` commit, the deleted state, and the removal of the stream's other commits, its
+    /// snapshot and its key all commit or roll back with the transaction. Until then other transactions see
+    /// the stream as it was, and wait for the transaction to append to it or delete it. Later appends in the
+    /// transaction fail with [`append::AppendError::StreamDeleted`], and loads with
+    /// [`load::LoadError::Read`] of [`read::ReadError::StreamDeleted`]. Commits the transaction itself
+    /// appended to the stream are deleted with the rest.
+    ///
+    /// The transaction must be at READ COMMITTED. At a stricter level the deletion could miss a snapshot
+    /// saved while it waited for the stream's row lock.
+    ///
+    /// The `$stream-deleted` type is registered as an append registers its types (see [`UnitOfWork`]).
+    /// [`store::Store::register`] registers it too.
+    ///
+    /// # Errors
+    ///
+    /// - Those of [`store::Store::delete_stream`]. `NotFound`, `Conflict`, `CategoryMismatch`,
+    ///   `StreamDeleted`, `StreamArchived` and `UnknownCategory` delete nothing and leave the unit of work
+    ///   usable. An existing stream's row stays locked until the transaction ends.
+    /// - [`delete::DeleteStreamError::IsolationLevel`]: the transaction is not at READ COMMITTED. Nothing was
+    ///   deleted, and the unit of work stays usable.
+    /// - A database error, or a [`delete::DeleteStreamError::Write`] that aborts the transaction, fails the
+    ///   unit of work, as does a deletion dropped before it completes. [`UnitOfWork::commit`] then rolls back
+    ///   and returns [`TransactionError::Aborted`].
+    /// - [`delete::DeleteStreamError::Write`] of [`append::AppendError::NoSpareConnection`]: registering the
+    ///   `$stream-deleted` type needs a second connection, and the pool has one.
+    /// - [`delete::DeleteStreamError::TransactionEnded`]: a savepoint begin ended the transaction. Nothing was
+    ///   deleted.
+    pub async fn delete_stream<E: event::Event>(
+        &mut self,
+        stream_id: stream::StreamId,
+        expected: impl Into<delete::DeleteExpected>,
+    ) -> Result<append::AppendResult, delete::DeleteStreamError> {
+        self.work
+            .delete_stream::<E>(stream_id, expected.into())
+            .await
+    }
+
     /// Commits the transaction.
     ///
     /// # Errors
@@ -129,10 +169,12 @@ impl<'a> UnitOfWork<'a> {
     /// - an [`UnitOfWork::append`] was dropped before it completed, since its statement may still fail or may
     ///   have written its commit;
     /// - a load failed with a database error or was dropped before it completed;
+    /// - a [`UnitOfWork::delete_stream`] failed in a way that aborts the transaction, or was dropped before it
+    ///   completed;
     /// - a statement of the caller's through [`UnitOfWork::conn`] failed;
     /// - a savepoint begin on [`UnitOfWork::conn`] failed or was dropped, which ended the transaction. Later
-    ///   appends then fail with [`append::AppendError::TransactionEnded`], and the caller's own statements
-    ///   run in autocommit.
+    ///   appends and deletions then fail with `TransactionEnded`, and the caller's own statements run in
+    ///   autocommit.
     ///
     /// The error is `Aborted` even if the rollback fails too. PostgreSQL itself would turn such a COMMIT into
     /// a ROLLBACK and report success.
@@ -249,6 +291,21 @@ impl<'a> WrappedUnitOfWork<'a> {
         self.work.load(stream_id, load::snapshotted::<A>).await
     }
 
+    /// Deletes a stream inside the transaction. See [`UnitOfWork::delete_stream`].
+    ///
+    /// The caller's transaction must be at READ COMMITTED, or the deletion fails with
+    /// [`delete::DeleteStreamError::IsolationLevel`]. On a connection outside a transaction the deletion runs
+    /// in a READ COMMITTED transaction of its own, as [`store::Store::delete_stream`] does.
+    pub async fn delete_stream<E: event::Event>(
+        &mut self,
+        stream_id: stream::StreamId,
+        expected: impl Into<delete::DeleteExpected>,
+    ) -> Result<append::AppendResult, delete::DeleteStreamError> {
+        self.work
+            .delete_stream::<E>(stream_id, expected.into())
+            .await
+    }
+
     /// Checks that the transaction is still usable, and gives the connection back to the caller, who commits
     /// or rolls back. Ends nothing itself.
     ///
@@ -283,8 +340,8 @@ impl std::fmt::Debug for WrappedUnitOfWork<'_> {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TransactionError {
-    /// A failed append, load or statement of the caller's aborted or partly wrote the transaction, an append
-    /// or load was dropped before it completed, or a failed or dropped savepoint begin ended it; it was
+    /// A failed append, deletion, load or statement of the caller's aborted or partly wrote the transaction,
+    /// one of them was dropped before it completed, or a failed or dropped savepoint begin ended it; it was
     /// rolled back.
     #[error("the unit of work was aborted by a failed statement and rolled back")]
     Aborted,
@@ -407,6 +464,18 @@ impl<C: std::ops::DerefMut<Target = PgConnection>> Work<'_, C> {
         }
 
         loaded
+    }
+
+    async fn delete_stream<E: event::Event>(
+        &mut self,
+        stream_id: stream::StreamId,
+        expected: delete::DeleteExpected,
+    ) -> Result<append::AppendResult, delete::DeleteStreamError> {
+        let lease = self.lease;
+        self.check_ended();
+        let (store, conn, state) = self.parts();
+
+        delete::delete_in_unit_of_work::<E>(store, conn, state, lease, stream_id, expected).await
     }
 
     /// Where a read runs: on the transaction's connection, with the unit of work failed until the read

@@ -199,6 +199,24 @@ async fn ddl_statements_run() -> Result<()> {
         .await?;
     assert_eq!(mode, "force_custom_plan");
     sqlx::query("ROLLBACK").execute(&mut conn).await?;
+    sqlx::query("SET default_transaction_isolation = 'repeatable read'")
+        .execute(&mut conn)
+        .await?;
+    run(
+        &mut conn,
+        &mut ran,
+        &statement::BEGIN_DELETE,
+        &template::Values::new(),
+    )
+    .await?;
+    let isolation: String = sqlx::query_scalar("SELECT current_setting('transaction_isolation')")
+        .fetch_one(&mut conn)
+        .await?;
+    assert_eq!(isolation, "read committed");
+    sqlx::query("ROLLBACK").execute(&mut conn).await?;
+    sqlx::query("RESET default_transaction_isolation")
+        .execute(&mut conn)
+        .await?;
     let mut tx = conn.begin().await?;
     for statement in [&statement::PROBE_JOINS, &statement::PLAN_JOINS] {
         run(&mut tx, &mut ran, statement, &template::Values::new()).await?;

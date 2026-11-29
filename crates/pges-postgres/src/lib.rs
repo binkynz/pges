@@ -6,8 +6,8 @@
 //!   on the client, so a retry of an append that already committed returns its original result.
 //! - [`store::Store::handle`] handles a command ([`command`]): it loads an aggregate, decides on its state
 //!   and appends the result, and loads and decides again after a version conflict.
-//! - [`unit_of_work::UnitOfWork`] puts appends to several streams and the caller's own writes in one
-//!   transaction.
+//! - [`unit_of_work::UnitOfWork`] puts appends to several streams, deletions and the caller's own writes in
+//!   one transaction.
 //! - [`migrate`] holds the embedded, checksummed migrations and the runner that applies them and creates
 //!   stores.
 //! - [`admin::Admin`] registers categories, keeps their partitions ahead of time, applies each category's

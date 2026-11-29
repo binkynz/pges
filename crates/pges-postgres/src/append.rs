@@ -592,7 +592,7 @@ impl<'a> AppendMany<'a> {
 
 impl AppendError {
     /// Whether the error left the surrounding transaction aborted.
-    fn aborts_transaction(&self) -> bool {
+    pub(crate) fn aborts_transaction(&self) -> bool {
         matches!(
             self,
             Self::CommitIdSkew(_)

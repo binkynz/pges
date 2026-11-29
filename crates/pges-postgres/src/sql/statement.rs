@@ -348,6 +348,27 @@ crate::typed_query! {
     }
 }
 
+/// Begins `delete_stream`'s own transaction at READ COMMITTED.
+pub const BEGIN_DELETE: template::Statement = template::Statement {
+    name: "delete/begin",
+    files: &[sql_file!("delete/begin.sql")],
+    kind: template::Kind::Ddl,
+    params: &[],
+    columns: &[],
+};
+
+crate::typed_query! {
+    /// The isolation level of the current transaction.
+    pub TRANSACTION_ISOLATION, mod transaction_isolation {
+        name: "delete/isolation",
+        files: [sql_file!("delete/isolation.sql")],
+        params {},
+        row {
+            isolation: String,
+        },
+    }
+}
+
 crate::typed_query! {
     /// Marks a stream deleted.
     pub MARK_DELETED, mod mark_deleted {
@@ -1562,6 +1583,8 @@ pub const ALL: &[&template::Statement] = &[
     &CATEGORY_TYPES,
     &ALL_TYPES,
     &CATEGORIES,
+    &BEGIN_DELETE,
+    &TRANSACTION_ISOLATION,
     &MARK_DELETED,
     &DELETE_COMMITS,
     &DELETE_SNAPSHOT,
@@ -1675,6 +1698,7 @@ pub const TYPED: &[typed::Shape] = &[
     typed::Shape::of::<category_types::Query>(),
     typed::Shape::of::<all_types::Query>(),
     typed::Shape::of::<categories::Query>(),
+    typed::Shape::of::<transaction_isolation::Query>(),
     typed::Shape::of::<mark_deleted::Query>(),
     typed::Shape::of::<delete_commits::Query>(),
     typed::Shape::of::<delete_snapshot::Query>(),

@@ -2,20 +2,23 @@
 
 use std::{any::TypeId, marker::PhantomData};
 
-use sqlx::Connection;
+use sqlx::{Connection, PgConnection};
 
 use pges_core::{category, event, frame, metadata, stream, version};
 
-use crate::{ambient, append, catalog, error, error::DbResult as _, sql::statement, store};
+use crate::{
+    ambient, append, append::prepare::EventBatch as _, catalog, error, error::DbResult as _,
+    sql::statement, store, unit_of_work,
+};
 
 impl store::Store {
     /// Deletes a stream of `E`'s category, if its version is still `expected`: a [`version::Version`], or
     /// [`DeleteExpected::Any`].
     ///
-    /// In one transaction it appends a `$stream-deleted` system event to the stream, marks the stream
-    /// deleted, and deletes the stream's other commits, its snapshot and its string key. Subscribers see the
-    /// system event as `SystemEvent::StreamDeleted` once it is sequenced, so projections can purge what they
-    /// hold for the stream; the deleted commits are never delivered. Afterwards appends fail with
+    /// In one READ COMMITTED transaction it appends a `$stream-deleted` system event to the stream, marks the
+    /// stream deleted, and deletes the stream's other commits, its snapshot and its string key. Subscribers
+    /// see the system event as `SystemEvent::StreamDeleted` once it is sequenced, so projections can purge
+    /// what they hold for the stream; the deleted commits are never delivered. Afterwards appends fail with
     /// [`append::AppendError::StreamDeleted`], and reads and loads with
     /// [`crate::read::ReadError::StreamDeleted`]. The stream's id stays taken.
     ///
@@ -34,34 +37,61 @@ impl store::Store {
         expected: impl Into<DeleteExpected>,
     ) -> Result<append::AppendResult, DeleteStreamError> {
         let expected = expected.into();
-        let tombstone = Tombstone::<E>(PhantomData);
-        let metadata = ambient::resolve(metadata::Metadata::default());
-        let mut prepared = append::prepare::prepare(
-            self,
-            append::PoolLease::Unknown,
-            &tombstone,
-            stream_id.into(),
-            expected.to_expected_version(),
-            &metadata,
-            None,
-        )
-        .await
-        .map_err(|error| DeleteStreamError::from_append(error, expected))?;
+        let mut prepared =
+            prepare::<E>(self, append::PoolLease::Unknown, stream_id, expected).await?;
 
         let mut conn = self.inner.pool.acquire().await.db()?;
-        let mut tx = conn.begin().await.db()?;
-        let result = delete_in(self, &mut tx, stream_id, expected, &mut prepared).await;
-        match result {
-            Ok(result) => {
-                tx.commit().await.db()?;
-                Ok(result)
-            }
-            Err(error) => {
-                let _rolled_back = tx.rollback().await;
-                Err(error)
-            }
-        }
+        delete_in_own_transaction(self, &mut conn, stream_id, expected, &mut prepared).await
     }
+}
+
+/// Deletes a stream on a unit of work's connection: in its transaction, or in one of its own on a
+/// connection outside a transaction. The unit of work counts as failed until the deletion ends without
+/// aborting the transaction, as for an append.
+pub(crate) async fn delete_in_unit_of_work<E: event::Event>(
+    store: &store::Store,
+    conn: &mut PgConnection,
+    state: &mut unit_of_work::State,
+    lease: append::PoolLease,
+    stream_id: stream::StreamId,
+    expected: DeleteExpected,
+) -> Result<append::AppendResult, DeleteStreamError> {
+    if *state == unit_of_work::State::Ended {
+        return Err(DeleteStreamError::TransactionEnded);
+    }
+    let mut prepared = prepare::<E>(store, lease, stream_id, expected).await?;
+
+    // A deletion dropped while a statement runs leaves that statement's error, if it raises one, unread on
+    // the connection, and one dropped between statements leaves the stream partly deleted.
+    let state = unit_of_work::FailedUntilRestored::mark(Some(state));
+    let result = if conn.is_in_transaction() {
+        match read_committed(store, conn).await {
+            Ok(()) => delete_in(store, conn, stream_id, expected, &mut prepared).await,
+            Err(error) => Err(error),
+        }
+    } else {
+        delete_in_own_transaction(store, conn, stream_id, expected, &mut prepared).await
+    };
+    if !result
+        .as_ref()
+        .is_err_and(DeleteStreamError::aborts_transaction)
+    {
+        state.restore();
+    }
+
+    result
+}
+
+/// Registers the `$stream-deleted` type in `E`'s category, as a deletion would.
+pub(crate) async fn register_tombstone<E: event::Event>(
+    store: &store::Store,
+) -> Result<(), store::RegisterError> {
+    let tombstone = Tombstone::<E>(PhantomData);
+    store
+        .ensure_registered(tombstone.type_key(), E::CATEGORY, tombstone.types())
+        .await?;
+
+    Ok(())
 }
 
 /// The version [`store::Store::delete_stream`] expects the stream at. A stream that does not exist cannot be
@@ -126,6 +156,15 @@ pub enum DeleteStreamError {
     /// The events' category is not registered in the store.
     #[error("category {0} is not registered in the store")]
     UnknownCategory(category::CategoryName),
+    /// A unit of work's transaction ended before the deletion: a savepoint begin on its connection failed or
+    /// was dropped (see [`unit_of_work::UnitOfWork`]).
+    #[error("the unit of work's transaction has ended")]
+    TransactionEnded,
+    /// The unit of work's transaction is not at READ COMMITTED. At REPEATABLE READ or SERIALIZABLE the
+    /// deletion could miss a snapshot saved while it waited for the stream, so it refuses. Nothing was
+    /// written.
+    #[error("delete_stream in a unit of work needs a READ COMMITTED transaction")]
+    IsolationLevel,
     /// The `$stream-deleted` commit could not be written for another reason, such as a commit id outside
     /// the clock skew tolerance.
     #[error("the $stream-deleted commit could not be written")]
@@ -158,10 +197,23 @@ impl DeleteStreamError {
             append::AppendError::StreamArchived(stream_id) => Self::StreamArchived(stream_id),
             append::AppendError::UnknownCategory(name) => Self::UnknownCategory(name),
             append::AppendError::Database(error) => Self::Database(error),
+            append::AppendError::TransactionEnded => Self::TransactionEnded,
             other => Self::Write(other),
         }
     }
+
+    /// Whether the error left the surrounding transaction aborted or the stream partly deleted.
+    fn aborts_transaction(&self) -> bool {
+        match self {
+            Self::Database(_) => true,
+            Self::Write(error) => error.aborts_transaction(),
+            _ => false,
+        }
+    }
 }
+
+/// `transaction_isolation` at READ COMMITTED.
+const READ_COMMITTED: &str = "read committed";
 
 /// The `$stream-deleted` event's data.
 const TOMBSTONE_DATA: &[u8] = b"{}";
@@ -215,10 +267,78 @@ impl<E: event::Event> append::prepare::EventBatch for Tombstone<E> {
     }
 }
 
+/// Resolves the ambient metadata and prepares the `$stream-deleted` commit, registering its type if needed.
+async fn prepare<E: event::Event>(
+    store: &store::Store,
+    lease: append::PoolLease,
+    stream_id: stream::StreamId,
+    expected: DeleteExpected,
+) -> Result<append::prepare::Prepared, DeleteStreamError> {
+    let metadata = ambient::resolve(metadata::Metadata::default());
+
+    append::prepare::prepare(
+        store,
+        lease,
+        &Tombstone::<E>(PhantomData),
+        stream_id.into(),
+        expected.to_expected_version(),
+        &metadata,
+        None,
+    )
+    .await
+    .map_err(|error| DeleteStreamError::from_append(error, expected))
+}
+
+/// Fails with [`DeleteStreamError::IsolationLevel`] unless the transaction on `conn` is at READ COMMITTED
+/// (`delete/begin.sql` says why).
+async fn read_committed(
+    store: &store::Store,
+    conn: &mut PgConnection,
+) -> Result<(), DeleteStreamError> {
+    let isolation = store
+        .inner
+        .sql
+        .delete
+        .isolation
+        .bind(statement::transaction_isolation::Params {})
+        .fetch_one(&mut *conn)
+        .await
+        .db()?
+        .isolation;
+    if isolation != READ_COMMITTED {
+        return Err(DeleteStreamError::IsolationLevel);
+    }
+
+    Ok(())
+}
+
+/// Deletes in a transaction of its own on `conn`, which is outside a transaction.
+async fn delete_in_own_transaction(
+    store: &store::Store,
+    conn: &mut PgConnection,
+    stream_id: stream::StreamId,
+    expected: DeleteExpected,
+    prepared: &mut append::prepare::Prepared,
+) -> Result<append::AppendResult, DeleteStreamError> {
+    let mut tx = conn.begin_with(statement::BEGIN_DELETE.sql()).await.db()?;
+    let result = delete_in(store, &mut tx, stream_id, expected, prepared).await;
+
+    match result {
+        Ok(result) => {
+            tx.commit().await.db()?;
+            Ok(result)
+        }
+        Err(error) => {
+            let _rolled_back = tx.rollback().await;
+            Err(error)
+        }
+    }
+}
+
 /// Locks the stream, appends the tombstone, marks the stream deleted and deletes its data.
 async fn delete_in(
     store: &store::Store,
-    conn: &mut sqlx::PgConnection,
+    conn: &mut PgConnection,
     stream_id: stream::StreamId,
     expected: DeleteExpected,
     prepared: &mut append::prepare::Prepared,

@@ -9,6 +9,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 ### Added
 
 - `Store::handle`, `UnitOfWork::handle` and `WrappedUnitOfWork::handle` (module `command`) load an aggregate, decide, append, and retry on a version conflict; `.commit_id(id)` makes a rerun after an unknown outcome return `Deduplicated`.
+- `UnitOfWork::delete_stream` and `WrappedUnitOfWork::delete_stream` delete a stream in the unit of work's transaction, so the deletion commits or rolls back with its other writes; they need a READ COMMITTED transaction (`DeleteStreamError::IsolationLevel`), and `Store::register` also registers the category's `$stream-deleted` type.
 - `UnitOfWork::load` and `load_snapshotted`, also on `WrappedUnitOfWork`, load an aggregate in the unit of work's transaction and see its own appends.
 - `LoadError::NoSpareConnection`: a load in a unit of work holding a one-connection pool cannot register its event types.
 - `Snapshotted::upcast_snapshot` reads a snapshot of a lower state version, so raising `SNAPSHOT_VERSION` does not strand truncated streams.
@@ -67,6 +68,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 
 ### Fixed
 
+- `Store::delete_stream` runs at READ COMMITTED whatever `default_transaction_isolation` says, so it also deletes a snapshot saved while it waited for the stream.
 - The logical source sequences a commit only once it is visible on the primary, so subscriptions under synchronous replication see every event.
 - Subscriptions and backfills wait for a log row's missing commit instead of skipping it, and fail with `Corrupt` after the timeout.
 - Listed subscriptions check `deleted_commits` like store-wide ones.

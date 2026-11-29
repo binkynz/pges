@@ -9,7 +9,7 @@ use futures_util::TryStreamExt;
 use uuid::Uuid;
 
 use pges_core::{stream, version};
-use pges_postgres::{append, delete, load, read, store};
+use pges_postgres::{append, delete, load, read, store, unit_of_work};
 
 use common::{Fixture, Job, JobEvent, OrderEvent, Placed, v};
 
@@ -314,6 +314,20 @@ async fn a_snapshot_saved_during_the_deletion_is_not_stored() -> Result<()> {
 /// transaction holds the stored snapshot's row, which the save must update.
 #[tokio::test]
 async fn a_deletion_waits_for_a_save_in_progress_then_deletes_its_snapshot() -> Result<()> {
+    for deleter in [Deleter::Store, Deleter::UnitOfWork] {
+        deletion_waits_for_a_save(deleter).await?;
+    }
+    Ok(())
+}
+
+/// Where a deletion runs: on its own, or in a READ COMMITTED unit of work that read the stream first.
+#[derive(Clone, Copy)]
+enum Deleter {
+    Store,
+    UnitOfWork,
+}
+
+async fn deletion_waits_for_a_save(deleter: Deleter) -> Result<()> {
     let f = Fixture::new().await?;
     let (id, _) = job_with_snapshot(&f, "job-1").await?;
     f.store
@@ -334,9 +348,19 @@ async fn a_deletion_waits_for_a_save_in_progress_then_deletes_its_snapshot() -> 
     let deletion = tokio::spawn({
         let store = f.store.clone();
         async move {
-            store
+            if let Deleter::Store = deleter {
+                return store
+                    .delete_stream::<JobEvent>(id, delete::DeleteExpected::Any)
+                    .await
+                    .map_err(anyhow::Error::from);
+            }
+            let mut work = store.begin().await?;
+            work.load::<Job>(id).await?;
+            let deleted = work
                 .delete_stream::<JobEvent>(id, delete::DeleteExpected::Any)
-                .await
+                .await?;
+            work.commit().await?;
+            anyhow::Ok(deleted)
         }
     });
     let deleter = lock_waiter(&f, "FROM es.streams WHERE stream_id = $1 FOR UPDATE").await?;
@@ -461,6 +485,295 @@ async fn a_deletion_waits_for_an_append_with_a_snapshot_then_deletes_it() -> Res
 
     drop(conn);
     f.finish().await
+}
+
+/// A deletion in a unit of work commits and rolls back with the caller's own statements: here a
+/// reservation row that names the stream. Owned and wrapped units of work alike.
+#[tokio::test]
+async fn a_deletion_in_a_unit_of_work_commits_or_rolls_back_with_it() -> Result<()> {
+    let f = Fixture::new().await?;
+    sqlx::query("CREATE TABLE reservations (stream_id uuid PRIMARY KEY)")
+        .execute(&f.pool)
+        .await?;
+
+    for end in [End::Rollback, End::Commit] {
+        let id = reserved_job(&f).await?;
+        let mut work = f.store.begin().await?;
+        release(work.conn(), id).await?;
+        let deleted = work
+            .delete_stream::<JobEvent>(id, delete::DeleteExpected::Any)
+            .await?;
+        assert_eq!(deleted.versions, v(2)..=v(2));
+        match end {
+            End::Rollback => work.rollback().await?,
+            End::Commit => work.commit().await?,
+        }
+        assert_reserved_and_deleted(&f, id, end).await?;
+
+        let id = reserved_job(&f).await?;
+        let mut tx = f.pool.begin().await?;
+        let mut work = unit_of_work::UnitOfWork::wrap(&f.store, &mut tx);
+        release(work.conn(), id).await?;
+        work.delete_stream::<JobEvent>(id, v(1)).await?;
+        work.finish().await?;
+        match end {
+            End::Rollback => tx.rollback().await?,
+            End::Commit => tx.commit().await?,
+        }
+        assert_reserved_and_deleted(&f, id, end).await?;
+    }
+
+    f.finish().await
+}
+
+/// A unit of work that appends to a stream and then deletes it leaves only the tombstone; the appended
+/// commit is recorded as deleted, like any other.
+#[tokio::test]
+async fn a_unit_of_work_deletes_what_it_appended() -> Result<()> {
+    let f = Fixture::new().await?;
+    let id = stream::StreamId::new_v7();
+
+    let mut work = f.store.begin().await?;
+    let created = work
+        .append(
+            id,
+            version::ExpectedVersion::NoStream,
+            &[JobEvent::created("a")],
+        )
+        .await?;
+    work.delete_stream::<JobEvent>(id, created.last_version())
+        .await?;
+    let error = work
+        .append(id, version::ExpectedVersion::Any, &[JobEvent::assigned()])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, append::AppendError::StreamDeleted(s) if s == id),
+        "{error:?}"
+    );
+    let error = work.load::<Job>(id).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            load::LoadError::Read(read::ReadError::StreamDeleted(_))
+        ),
+        "{error:?}"
+    );
+    work.commit().await?;
+
+    assert_eq!(rows(&f, id).await?, (1, 0, None, 2));
+    let recorded: Vec<Uuid> = sqlx::query_scalar("SELECT commit_id FROM es.deleted_commits")
+        .fetch_all(&f.pool)
+        .await?;
+    assert_eq!(recorded, [created.commit_id.as_uuid()]);
+
+    f.finish().await
+}
+
+/// A deletion refused for a reason that writes nothing leaves the unit of work usable. On a wrapped
+/// connection outside a transaction, the deletion commits on its own.
+#[tokio::test]
+async fn a_refused_deletion_leaves_the_unit_of_work_usable() -> Result<()> {
+    let f = Fixture::new().await?;
+    let (missing, job, deleted) = (
+        stream::StreamId::new_v7(),
+        created_job(&f).await?,
+        created_job(&f).await?,
+    );
+    f.store
+        .delete_stream::<JobEvent>(deleted, delete::DeleteExpected::Any)
+        .await?;
+
+    let mut work = f.store.begin().await?;
+    let refusals = [
+        work.delete_stream::<JobEvent>(missing, delete::DeleteExpected::Any)
+            .await
+            .unwrap_err(),
+        work.delete_stream::<JobEvent>(job, v(5)).await.unwrap_err(),
+        work.delete_stream::<OrderEvent>(job, delete::DeleteExpected::Any)
+            .await
+            .unwrap_err(),
+        work.delete_stream::<JobEvent>(deleted, delete::DeleteExpected::Any)
+            .await
+            .unwrap_err(),
+    ];
+    assert!(
+        matches!(
+            refusals,
+            [
+                delete::DeleteStreamError::NotFound(_),
+                delete::DeleteStreamError::Conflict { .. },
+                delete::DeleteStreamError::CategoryMismatch { .. },
+                delete::DeleteStreamError::StreamDeleted(_),
+            ]
+        ),
+        "{refusals:?}"
+    );
+    work.append(
+        job,
+        version::ExpectedVersion::Exact(v(1)),
+        &[JobEvent::assigned()],
+    )
+    .await?;
+    work.commit().await?;
+    assert_eq!(f.store.load::<Job>(job).await?.version(), Some(v(2)));
+
+    let mut conn = f.pool.acquire().await?;
+    let mut work = unit_of_work::UnitOfWork::wrap(&f.store, &mut conn);
+    work.delete_stream::<JobEvent>(job, v(2)).await?;
+    work.finish().await?;
+    assert_eq!(rows(&f, job).await?.3, 2, "deleted without a transaction");
+
+    drop(conn);
+    f.finish().await
+}
+
+/// A unit of work above READ COMMITTED, owned or wrapped, refuses to delete, writing nothing: a snapshot saved while the
+/// deletion waited for the stream would stay invisible to it. `Store::delete_stream` begins its own
+/// transaction at READ COMMITTED whatever the session's default.
+#[tokio::test]
+async fn a_deletion_needs_read_committed() -> Result<()> {
+    let f = Fixture::new().await?;
+    let id = created_job(&f).await?;
+
+    let mut work = f.store.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(work.conn())
+        .await?;
+    let error = work
+        .delete_stream::<JobEvent>(id, delete::DeleteExpected::Any)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, delete::DeleteStreamError::IsolationLevel),
+        "{error:?}"
+    );
+    work.append(
+        id,
+        version::ExpectedVersion::Exact(v(1)),
+        &[JobEvent::assigned()],
+    )
+    .await?;
+    work.commit().await?;
+    assert_eq!(rows(&f, id).await?.3, 0, "not deleted");
+
+    let mut tx = f.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await?;
+    let mut work = unit_of_work::UnitOfWork::wrap(&f.store, &mut tx);
+    let error = work
+        .delete_stream::<JobEvent>(id, delete::DeleteExpected::Any)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, delete::DeleteStreamError::IsolationLevel),
+        "{error:?}"
+    );
+    work.finish().await?;
+    tx.commit().await?;
+    assert_eq!(rows(&f, id).await?.3, 0, "not deleted");
+
+    let options: sqlx::postgres::PgConnectOptions = f.db.url().parse()?;
+    let strict = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options.options([("default_transaction_isolation", "repeatable read")]))
+        .await?;
+    let store =
+        store::Store::open(strict.clone(), store::StoreConfig::new(common::STORE_NAME)).await?;
+    store
+        .delete_stream::<JobEvent>(id, delete::DeleteExpected::Any)
+        .await?;
+    assert_eq!(rows(&f, id).await?.3, 2, "deleted");
+
+    strict.close().await;
+    f.finish().await
+}
+
+/// A savepoint begin that failed ended the transaction: a later deletion refuses to run in autocommit.
+#[tokio::test]
+async fn a_deletion_after_the_transaction_ended_deletes_nothing() -> Result<()> {
+    let f = Fixture::new().await?;
+    let id = created_job(&f).await?;
+
+    let mut work = f.store.begin().await?;
+    sqlx::query("SELECT 1 / 0")
+        .execute(work.conn())
+        .await
+        .unwrap_err();
+    sqlx::Connection::begin(work.conn()).await.unwrap_err();
+    let error = work
+        .delete_stream::<JobEvent>(id, delete::DeleteExpected::Any)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, delete::DeleteStreamError::TransactionEnded),
+        "{error:?}"
+    );
+    let error = work.commit().await.unwrap_err();
+    assert!(
+        matches!(error, unit_of_work::TransactionError::Aborted),
+        "{error:?}"
+    );
+    assert_eq!(rows(&f, id).await?.3, 0, "not deleted");
+
+    f.finish().await
+}
+
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Rollback,
+    Commit,
+}
+
+/// A job stream at version 1 and a reservation row naming it.
+async fn reserved_job(f: &Fixture) -> Result<stream::StreamId> {
+    let id = created_job(f).await?;
+    sqlx::query("INSERT INTO reservations (stream_id) VALUES ($1)")
+        .bind(id.as_uuid())
+        .execute(&f.pool)
+        .await?;
+
+    Ok(id)
+}
+
+async fn created_job(f: &Fixture) -> Result<stream::StreamId> {
+    let id = stream::StreamId::new_v7();
+    f.store
+        .append(
+            id,
+            version::ExpectedVersion::NoStream,
+            &[JobEvent::created("a")],
+        )
+        .await?;
+
+    Ok(id)
+}
+
+async fn release(conn: &mut sqlx::PgConnection, id: stream::StreamId) -> Result<()> {
+    let released = sqlx::query("DELETE FROM reservations WHERE stream_id = $1")
+        .bind(id.as_uuid())
+        .execute(conn)
+        .await?;
+    assert_eq!(released.rows_affected(), 1);
+
+    Ok(())
+}
+
+/// Committed, the reservation and the stream are both gone; rolled back, both remain.
+async fn assert_reserved_and_deleted(f: &Fixture, id: stream::StreamId, end: End) -> Result<()> {
+    let reserved: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM reservations WHERE stream_id = $1)")
+            .bind(id.as_uuid())
+            .fetch_one(&f.pool)
+            .await?;
+    let (commits, _, _, state) = rows(f, id).await?;
+    match end {
+        End::Rollback => assert_eq!((reserved, state, commits), (true, 0, 1), "{id}"),
+        End::Commit => assert_eq!((reserved, state, commits), (false, 2, 1), "{id}"),
+    }
+
+    Ok(())
 }
 
 /// Begins a transaction that locks the stream's stored snapshot.

@@ -59,8 +59,9 @@ pub(crate) struct CatalogSql {
     pub(crate) categories: typed::Rendered<statement::categories::Query>,
 }
 
-/// The statements of `delete_stream`, after it locked the stream.
+/// The statements of `delete_stream`.
 pub(crate) struct DeleteSql {
+    pub(crate) isolation: typed::Rendered<statement::transaction_isolation::Query>,
     pub(crate) mark_deleted: typed::Rendered<statement::mark_deleted::Query>,
     pub(crate) commits: typed::Rendered<statement::delete_commits::Query>,
     pub(crate) snapshot: typed::Rendered<statement::delete_snapshot::Query>,
@@ -134,6 +135,7 @@ impl StoreSql {
                 categories: statement::categories::Query::render(&values),
             },
             delete: DeleteSql {
+                isolation: statement::transaction_isolation::Query::fixed(),
                 mark_deleted: statement::mark_deleted::Query::render(&values),
                 commits: statement::delete_commits::Query::render(&values),
                 snapshot: statement::delete_snapshot::Query::render(&values),

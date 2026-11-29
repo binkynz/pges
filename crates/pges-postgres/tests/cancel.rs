@@ -384,19 +384,13 @@ async fn a_dropped_append_many_leaves_no_transaction_open() -> Result<()> {
 async fn a_dropped_delete_stream_leaves_no_transaction_open() -> Result<()> {
     let f = Fixture::new().await?;
     let store = &f.store;
-    let [warm, id] = [stream::StreamId::new_v7(), stream::StreamId::new_v7()];
-    for id in [warm, id] {
-        store
-            .append(
-                id,
-                version::ExpectedVersion::NoStream,
-                &[JobEvent::created("a")],
-            )
-            .await?;
-    }
-    // The first deletion registers the tombstone's event type; the runs below then all take the same path.
+    let id = stream::StreamId::new_v7();
     store
-        .delete_stream::<JobEvent>(warm, delete::DeleteExpected::Any)
+        .append(
+            id,
+            version::ExpectedVersion::NoStream,
+            &[JobEvent::created("a")],
+        )
         .await?;
 
     let (_, result) = cancel::drop_at_every_await(&f.pool, move || {
@@ -406,6 +400,91 @@ async fn a_dropped_delete_stream_leaves_no_transaction_open() -> Result<()> {
 
     // A run dropped after its COMMIT reached the server deleted the stream already.
     match result {
+        Ok(_) | Err(delete::DeleteStreamError::StreamDeleted(_)) => {}
+        Err(error) => panic!("{error:?}"),
+    }
+    f.finish().await
+}
+
+/// A deletion in a unit of work counts as failed until it completes: one dropped between its statements
+/// leaves the stream partly deleted, and one dropped while a statement runs may leave that statement's error
+/// unread. Its commit then rolls back and fails with `Aborted`, and the stream is as it was.
+#[tokio::test]
+async fn a_dropped_delete_stream_in_a_unit_of_work_fails_it() -> Result<()> {
+    let f = Fixture::new().await?;
+
+    for polls in 1.. {
+        let id = stream::StreamId::new_v7();
+        f.store
+            .append(
+                id,
+                version::ExpectedVersion::NoStream,
+                &[JobEvent::created("a")],
+            )
+            .await?;
+        let mut work = f.store.begin().await?;
+        let done = cancel::poll_then_drop(
+            work.delete_stream::<JobEvent>(id, delete::DeleteExpected::Any),
+            polls,
+        )
+        .await?;
+        let committed = work.commit().await;
+
+        let (state, commits): (i16, i64) = sqlx::query_as(
+            "SELECT s.state, (SELECT count(*) FROM es.commits c WHERE c.stream_id = s.stream_id)
+             FROM es.streams s WHERE s.stream_id = $1",
+        )
+        .bind(id.as_uuid())
+        .fetch_one(&f.pool)
+        .await?;
+        match done {
+            Some(deleted) => {
+                deleted?;
+                committed?;
+                assert_eq!((state, commits), (2, 1), "deleted, keeping the tombstone");
+                break;
+            }
+            None => {
+                assert!(
+                    matches!(committed, Err(unit_of_work::TransactionError::Aborted)),
+                    "after {polls} polls: {committed:?}"
+                );
+                assert_eq!((state, commits), (0, 1), "after {polls} polls");
+            }
+        }
+    }
+    f.finish().await
+}
+
+/// A deletion through a wrapped connection outside a transaction runs in a transaction of its own; dropped
+/// at any point, it leaves none open.
+#[tokio::test]
+async fn a_dropped_wrapped_delete_stream_outside_a_transaction_leaves_no_transaction_open()
+-> Result<()> {
+    let f = Fixture::new().await?;
+    let store = &f.store;
+    let id = stream::StreamId::new_v7();
+    store
+        .append(
+            id,
+            version::ExpectedVersion::NoStream,
+            &[JobEvent::created("a")],
+        )
+        .await?;
+
+    let (_, result) = cancel::drop_at_every_await(&f.pool, move || async move {
+        let mut conn = store.pool().acquire().await?;
+        let mut work = unit_of_work::UnitOfWork::wrap(store, &mut conn);
+        let deleted = work
+            .delete_stream::<JobEvent>(id, delete::DeleteExpected::Any)
+            .await;
+        work.finish().await?;
+        anyhow::Ok(deleted)
+    })
+    .await?;
+
+    // A run dropped after its COMMIT reached the server deleted the stream already.
+    match result? {
         Ok(_) | Err(delete::DeleteStreamError::StreamDeleted(_)) => {}
         Err(error) => panic!("{error:?}"),
     }
