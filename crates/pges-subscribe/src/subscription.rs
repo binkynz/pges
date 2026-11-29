@@ -334,6 +334,7 @@ pub struct Builder<S = NoScope> {
     acquire_interval: interval::Interval,
     retry_interval: interval::Interval,
     max_idle: interval::Interval,
+    missing_commit_timeout: interval::Interval,
     replica: Option<replica::Replica>,
     chosen: PhantomData<fn() -> S>,
 }
@@ -357,6 +358,7 @@ impl Builder<NoScope> {
             acquire_interval: DEFAULT_ACQUIRE_INTERVAL,
             retry_interval: DEFAULT_RETRY_INTERVAL,
             max_idle: DEFAULT_MAX_IDLE,
+            missing_commit_timeout: DEFAULT_MISSING_COMMIT_TIMEOUT,
             replica: None,
             chosen: PhantomData,
         }
@@ -545,6 +547,17 @@ impl<S> Builder<S> {
         self
     }
 
+    /// How long the commit of a log row may stay missing for no known reason before the subscription fails
+    /// with [`SubscribeError::Corrupt`]. Default 10 s.
+    ///
+    /// A source can sequence a commit before it is visible, while its writer still waits for a synchronous
+    /// standby, so a missing commit is read again until it appears. Raise it when standbys can hold commits
+    /// back for longer; lower it to report a commit that is gone for good sooner.
+    pub fn missing_commit_timeout(mut self, timeout: interval::Interval) -> Self {
+        self.missing_commit_timeout = timeout;
+        self
+    }
+
     /// Reads the log and the commits from a streaming replica of the store's database instead of the
     /// store's pool: a [`replica::Replica`], or its pool alone (no fallback). Checkpoints, leases and the
     /// handler's transaction stay on the store's pool.
@@ -579,6 +592,7 @@ impl<S> Builder<S> {
             acquire_interval: self.acquire_interval,
             retry_interval: self.retry_interval,
             max_idle: self.max_idle,
+            missing_commit_timeout: self.missing_commit_timeout,
             replica: self.replica,
             chosen: PhantomData,
         }
@@ -638,6 +652,7 @@ impl<S: Scope> Builder<S> {
                 acquire_interval: self.acquire_interval.get(),
                 retry_interval: self.retry_interval.get(),
                 max_idle: self.max_idle.get(),
+                missing_commit_timeout: self.missing_commit_timeout.get(),
                 pool_needs,
                 replica: self.replica,
             },
@@ -1085,6 +1100,9 @@ const DEFAULT_ACQUIRE_INTERVAL: interval::Interval = pges_core::interval!(1 s);
 const DEFAULT_RETRY_INTERVAL: interval::Interval = pges_core::interval!(1 s);
 /// [`Builder::max_idle`]'s default: one read of the log per 30 s bounds how late a silent waker delivers.
 const DEFAULT_MAX_IDLE: interval::Interval = pges_core::interval!(30 s);
+/// [`Builder::missing_commit_timeout`]'s default, and a backfill's: far longer than a commit normally stays
+/// invisible.
+pub(crate) const DEFAULT_MISSING_COMMIT_TIMEOUT: interval::Interval = pges_core::interval!(10 s);
 /// [`Builder::batch_size`]'s default: fewer reads per event while catching up, small batches once caught up.
 const DEFAULT_BATCH_SIZE: NonZeroU32 = match NonZeroU32::new(1024) {
     Some(size) => size,

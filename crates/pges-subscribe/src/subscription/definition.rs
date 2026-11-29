@@ -156,6 +156,7 @@ pub(super) async fn prepare(
         limit: setup.batch_size,
         on_unknown: setup.on_unknown,
         shards: ctx.shards,
+        missing_commit_timeout: setup.missing_commit_timeout,
     };
     let store = pges_postgres::sql::store_name(&setup.store);
     let watched = match setup.scope {

@@ -833,7 +833,8 @@ standby. The built-in sources never do, so this is defence in depth. The page de
 (`crates/pges-subscribe/src/read/plan.rs`): the page delivers the rows before that row and ends just below
 the commit's first position, so the next page starts with it. When no row comes before it, the page is empty
 and the subscription reads it again after 1 ms, doubling up to 50 ms, renewing its lease meanwhile. A commit
-still missing after 10 s fails the read with `Corrupt` ("a log row whose commit did not become visible").
+still missing after the subscription's or backfill's `missing_commit_timeout` (default 10 s) fails the read
+with `Corrupt` ("a log row whose commit did not become visible").
 
 **Sharded reads** (`.sharded(n)`). The shard of a stream (`crates/pges-subscribe/sql/read/commits_sharded.sql`)
 is the first 8 bytes of the SHA-256 of the id's 16 bytes, as a big-endian integer without its sign bit, modulo

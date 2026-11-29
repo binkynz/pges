@@ -21,6 +21,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 - `RunError::SchemaBehind` and `SubscribeError::SchemaBehind`: a sequencer or subscription stops, and takes
   or keeps no lease, while a scope's schema is older than the crate needs. `migrate::schema_behind` names
   the scope.
+- `subscription::Builder::missing_commit_timeout` and `backfill::Builder::missing_commit_timeout`: how long
+  a log row's commit may stay missing before the read fails with `Corrupt`. The default stays 10 s.
 
 ### Changed
 
