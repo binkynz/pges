@@ -20,6 +20,7 @@ use pges_postgres::{
 };
 use pges_replication::{connection, error, name};
 
+use super::{progress, slot};
 use crate::{lease, log, logical, sequencer, source, sql::statement};
 
 /// Log rows written per statement.
@@ -138,7 +139,7 @@ impl logical::LogicalSource {
                 ))
                 .into());
             }
-            if state.activity == logical::SlotActivity::Active {
+            if state.activity == slot::SlotActivity::Active {
                 return Err(logical::ResequenceError::SlotInUse {
                     slot: slot.to_string(),
                 });
@@ -200,7 +201,7 @@ impl logical::LogicalSource {
     /// Drops the slot created by a resequence that then failed, so a sequencer cannot stream from it.
     async fn drop_new_slot(&self, slot: &name::SlotName) {
         let dropped = async {
-            let mut replication = logical::connect(&self.replication).await?;
+            let mut replication = slot::connect(&self.replication).await?;
             let dropped = replication
                 .drop_slot(slot, connection::DropWait::NoWait)
                 .await
@@ -278,13 +279,13 @@ async fn scan(
     let mut stores: BTreeMap<store::StoreId, store::StoreName> = BTreeMap::new();
     for (schema, route) in routes {
         if let logical::Route::Store(store) = route {
-            stores.insert(*store, logical::store_name(schema)?);
+            stores.insert(*store, slot::store_name(schema)?);
         }
     }
 
     let mut conn = pool.acquire().await?;
     let mut tx = conn.begin().await?;
-    logical::import_snapshot(&mut tx, snapshot).await?;
+    slot::import_snapshot(&mut tx, snapshot).await?;
 
     let mut found = Vec::with_capacity(stores.len());
     for (store, schema) in stores {
@@ -430,7 +431,7 @@ async fn write(
     tx.execute(statement::SYNCHRONOUS_COMMIT.sql())
         .await
         .map_err(|e| rolled_back(e.into()))?;
-    let token = logical::encode_token(found.consistent_point);
+    let token = progress::encode_token(found.consistent_point);
     let done = statement::resequence_finish::Query::fixed()
         .bind(statement::resequence_finish::Params {
             fence: fence.sql(),

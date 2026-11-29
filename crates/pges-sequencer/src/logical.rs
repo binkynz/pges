@@ -6,20 +6,19 @@ use std::{
     time::Duration,
 };
 
-use sqlx::{Connection, Executor, PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool};
 use tokio::time::Instant;
-use uuid::Uuid;
 
-use pges_core::{category, commit, interval, lsn, position, store};
-use pges_postgres::{
-    limit,
-    sql::{template, typed::Query as _},
-};
+use pges_core::{interval, lsn, position, store};
+use pges_postgres::{limit, sql::typed::Query as _};
 use pges_replication::{config, connection, error, name, pgoutput, stream};
 
-use crate::{lease, log, sequencer, source, source_kind, sql::statement};
+use crate::{lease, sequencer, source, source_kind, sql::statement};
 
+mod decoder;
+mod progress;
 mod resequence;
+mod slot;
 
 /// Sequences every store without the outbox option, in WAL commit order, from the publication `pges` through
 /// a logical replication slot (pgoutput, `streaming 'off'`).
@@ -196,7 +195,7 @@ impl LogicalSource {
 
             return altered;
         }
-        if stored_token(&self.pool).await?.is_some() {
+        if slot::stored_token(&self.pool).await?.is_some() {
             return Err(halt(SlotLost::Missing {
                 slot: prepared.slot.to_string(),
             }));
@@ -263,7 +262,7 @@ impl source::Source for LogicalSource {
 
     async fn open(&mut self, token: Option<&[u8]>) -> Result<(), source::SourceError> {
         self.reset();
-        let token = token.map(decode_token).transpose()?.flatten();
+        let token = token.map(progress::decode_token).transpose()?.flatten();
         self.resume = token.unwrap_or(lsn::Lsn::ZERO);
         self.delivered = self.resume;
         self.acked = self.resume;
@@ -369,12 +368,12 @@ impl source::Source for LogicalSource {
 
         Ok(source::SourceBatch::new(
             commits,
-            encode_token(self.delivered),
+            progress::encode_token(self.delivered),
         ))
     }
 
     async fn ack(&mut self, token: &[u8]) -> Result<(), source::SourceError> {
-        let Some(acked) = decode_token(token)? else {
+        let Some(acked) = progress::decode_token(token)? else {
             return Ok(());
         };
         self.acked = self.acked.max(acked);
@@ -634,7 +633,6 @@ pub enum SlotLost {
 const KIND: source::SourceKind = source_kind!("logical");
 const PUBLICATION: name::PublicationName = pges_replication::publication_name!("pges");
 const COMMITS: &str = "commits";
-const TOKEN_LEN: usize = 8;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// The first and the longest pause between checks that a decoded transaction is visible.
 const VISIBILITY_POLL_MIN: Duration = Duration::from_millis(1);
@@ -674,98 +672,23 @@ enum Handled {
     },
 }
 
-struct Database {
-    oid: i64,
-    name: String,
-}
-
-/// What every open and bootstrap reads first.
-struct Prepared {
-    database: Database,
-    slot: name::SlotName,
-    existing: Option<SlotState>,
-}
-
-struct SlotState {
-    database: Option<String>,
-    plugin: Option<String>,
-    invalidation_reason: Option<String>,
-    failover: connection::Failover,
-    activity: SlotActivity,
-    confirmed_flush: Option<lsn::Lsn>,
-}
-
-/// Whether a process streams from a slot (`pg_replication_slots.active`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SlotActivity {
-    Active,
-    Inactive,
-}
-
-impl SlotState {
-    fn invalidated(&self, slot: &name::SlotName) -> Option<SlotLost> {
-        self.invalidation_reason
-            .as_ref()
-            .map(|reason| SlotLost::Invalidated {
-                slot: slot.to_string(),
-                reason: reason.clone(),
-            })
-    }
-
-    /// [`SlotLost::Ahead`] if the slot was confirmed past `token`, the stored token.
-    fn ahead_of(&self, slot: &name::SlotName, token: lsn::Lsn) -> Option<SlotLost> {
-        let confirmed = self.confirmed_flush?;
-
-        (confirmed > token).then(|| SlotLost::Ahead {
-            slot: slot.to_string(),
-            token,
-            confirmed,
-        })
-    }
-
-    fn check(&self, slot: &name::SlotName, database: &str) -> Result<(), source::SourceError> {
-        if let Some(lost) = self.invalidated(slot) {
-            return Err(halt(lost));
-        }
-        if self.database.as_deref() != Some(database) || self.plugin.as_deref() != Some("pgoutput")
-        {
-            return Err(source::SourceError::Invalid(format!(
-                "replication slot {slot} belongs to database {:?} with plugin {:?}, not {database:?} with pgoutput",
-                self.database, self.plugin
-            )));
-        }
-
-        Ok(())
-    }
-}
-
-impl SlotFailover {
-    /// The setting a new slot is created with.
-    fn for_new_slot(self) -> connection::Failover {
-        match self {
-            Self::Keep => connection::Failover::Disabled,
-            Self::Set(failover) => failover,
-        }
-    }
-}
-
 impl LogicalSource {
     /// Names the slot, reads the stores, repairs the publication and reads the slot's state.
-    async fn prepare(&mut self) -> Result<Prepared, source::SourceError> {
-        let database = database(&self.pool).await?;
+    async fn prepare(&mut self) -> Result<slot::Prepared, source::SourceError> {
+        let database = slot::database(&self.pool).await?;
         let slot = match &self.slot {
             Some(slot) => slot.clone(),
             None => {
-                let slot = slot_name(database.oid)?;
+                let slot = slot::slot_name(database.oid)?;
                 self.slot = Some(slot.clone());
                 slot
             }
         };
         self.refresh_routes().await?;
-        ensure_publication(&self.pool, &self.routes).await?;
-        let existing = slot_state(&self.pool, &slot).await?;
+        slot::ensure_publication(&self.pool, &self.routes).await?;
+        let existing = slot::slot_state(&self.pool, &slot).await?;
 
-        Ok(Prepared {
+        Ok(slot::Prepared {
             database,
             slot,
             existing,
@@ -775,9 +698,9 @@ impl LogicalSource {
     /// A replication connection, checked to reach the pool's database.
     async fn connect_checked(
         &self,
-        database: &Database,
+        database: &slot::Database,
     ) -> Result<connection::ReplicationConnection, source::SourceError> {
-        let mut replication = connect(&self.replication).await?;
+        let mut replication = slot::connect(&self.replication).await?;
         let identity = replication.identify_system().await.map_err(transient)?;
         if identity.database.as_deref() != Some(database.name.as_str()) {
             return Err(source::SourceError::Invalid(format!(
@@ -798,10 +721,10 @@ impl LogicalSource {
         slot: &name::SlotName,
         failover: connection::Failover,
     ) -> Result<Bootstrap, source::SourceError> {
-        let activity = slot_state(&self.pool, slot)
+        let activity = slot::slot_state(&self.pool, slot)
             .await?
             .map(|state| state.activity);
-        if activity == Some(SlotActivity::Active) {
+        if activity == Some(slot::SlotActivity::Active) {
             return Err(transient_message(&format!(
                 "replication slot {slot} is in use; stop the sequencers to change its failover setting"
             )));
@@ -842,11 +765,11 @@ impl LogicalSource {
         };
 
         let checked = match &created.snapshot {
-            Some(snapshot) => commits_before_slot(&self.pool, snapshot, &self.routes).await,
+            Some(snapshot) => slot::commits_before_slot(&self.pool, snapshot, &self.routes).await,
             None => Err(transient_message("the new slot exported no snapshot")),
         };
         let checked = match checked {
-            Ok(None) => store_initial_token(&self.pool, created.consistent_point)
+            Ok(None) => slot::store_initial_token(&self.pool, created.consistent_point)
                 .await
                 .map(|()| None),
             other => other,
@@ -889,22 +812,22 @@ impl LogicalSource {
     /// stored before the slot is confirmed to it, so a token read later is never behind the slot.
     async fn check_confirmed(
         &self,
-        state: &SlotState,
+        state: &slot::SlotState,
         slot: &name::SlotName,
         token: Option<lsn::Lsn>,
     ) -> Result<(), source::SourceError> {
         let token = match token {
             Some(token) => Some(token),
-            None => stored_token(&self.pool)
+            None => slot::stored_token(&self.pool)
                 .await?
-                .map(|token| decode_token(&token))
+                .map(|token| progress::decode_token(&token))
                 .transpose()?
                 .flatten(),
         };
         let Some(lost) = state.ahead_of(slot, token.unwrap_or(lsn::Lsn::ZERO)) else {
             return Ok(());
         };
-        if token.is_none() && !stores_hold_commits(&self.pool, &self.routes).await? {
+        if token.is_none() && !slot::stores_hold_commits(&self.pool, &self.routes).await? {
             return Ok(());
         }
 
@@ -970,7 +893,7 @@ impl LogicalSource {
         let mut pause = Duration::from_millis(10);
 
         loop {
-            terminate_holder(&self.pool, slot).await?;
+            slot::terminate_holder(&self.pool, slot).await?;
 
             let error = match replication.start(&options).await {
                 Ok(stream) => return Ok(stream),
@@ -986,7 +909,7 @@ impl LogicalSource {
 
             tokio::time::sleep(pause).await;
             pause = (pause * 2).min(Duration::from_secs(1));
-            replication = connect(&self.replication).await?;
+            replication = slot::connect(&self.replication).await?;
         }
     }
 
@@ -997,7 +920,7 @@ impl LogicalSource {
         token: Option<lsn::Lsn>,
         error: error::CommandError,
     ) -> source::SourceError {
-        match slot_state(&self.pool, slot).await {
+        match slot::slot_state(&self.pool, slot).await {
             Ok(Some(state)) => state
                 .invalidated(slot)
                 .map_or_else(|| transient(error), halt),
@@ -1090,7 +1013,7 @@ impl LogicalSource {
                         return Ok(Handled::NeedsRoutes { message, schema });
                     }
                 };
-                let commit = commit_ref(store, relation, &insert.new)?;
+                let commit = decoder::commit_ref(store, relation, &insert.new)?;
                 let Some(open) = &mut self.open else {
                     return Err(transient_message("an insert arrived outside a transaction"));
                 };
@@ -1206,340 +1129,6 @@ impl LogicalSource {
     }
 }
 
-fn slot_name(oid: i64) -> Result<name::SlotName, source::SourceError> {
-    name::SlotName::new(format!("pges_{oid}"))
-        .map_err(|error| source::SourceError::Invalid(error.to_string()))
-}
-
-fn encode_token(lsn: lsn::Lsn) -> Vec<u8> {
-    if lsn == lsn::Lsn::ZERO {
-        return Vec::new();
-    }
-
-    lsn.get().to_be_bytes().to_vec()
-}
-
-/// An empty token means none: nothing was delivered before it was stored.
-fn decode_token(token: &[u8]) -> Result<Option<lsn::Lsn>, source::SourceError> {
-    if token.is_empty() {
-        return Ok(None);
-    }
-
-    let bytes: [u8; TOKEN_LEN] = token.try_into().map_err(|_| {
-        source::SourceError::Invalid(format!(
-            "a logical token has {TOKEN_LEN} bytes, not {}",
-            token.len()
-        ))
-    })?;
-    Ok(Some(lsn::Lsn::new(u64::from_be_bytes(bytes))))
-}
-
-/// The commit an insert into a store's `commits` describes. Columns are looked up by name: the publication's
-/// column list decides their order.
-fn commit_ref(
-    store: store::StoreId,
-    relation: &pgoutput::Relation,
-    row: &pgoutput::Tuple,
-) -> Result<source::CommitRef, source::SourceError> {
-    let column = |name: &str| {
-        relation
-            .columns
-            .iter()
-            .position(|column| column.name == name)
-            .and_then(|index| row.text(index))
-            .ok_or_else(|| {
-                source::SourceError::Invalid(format!(
-                    "{}.{} has no text column {name}",
-                    relation.namespace, relation.name
-                ))
-            })
-    };
-    let invalid = |name: &str, text: &str| {
-        source::SourceError::Invalid(format!(
-            "{}.{}: invalid {name} {text:?}",
-            relation.namespace, relation.name
-        ))
-    };
-
-    let text = column("commit_id")?;
-    let commit_id = Uuid::parse_str(text)
-        .ok()
-        .and_then(commit::CommitId::from_uuid)
-        .ok_or_else(|| invalid("commit_id", text))?;
-    let text = column("category_id")?;
-    let category = text
-        .parse::<i32>()
-        .map_err(|_| invalid("category_id", text))?;
-    let text = column("event_count")?;
-    let event_count = text
-        .parse::<i16>()
-        .ok()
-        .and_then(log::event_count_from_sql)
-        .ok_or_else(|| invalid("event_count", text))?;
-
-    Ok(source::CommitRef::new(
-        store,
-        commit_id,
-        category::CategoryId::new(category),
-        event_count,
-    ))
-}
-
-async fn database(pool: &PgPool) -> Result<Database, source::SourceError> {
-    let row = statement::logical_database::Query::fixed()
-        .bind(statement::logical_database::Params {})
-        .fetch_one(pool)
-        .await?;
-
-    Ok(Database {
-        oid: row.oid,
-        name: row.name,
-    })
-}
-
-async fn slot_state(
-    pool: &PgPool,
-    slot: &name::SlotName,
-) -> Result<Option<SlotState>, source::SourceError> {
-    let row = statement::slot::Query::fixed()
-        .bind(statement::slot::Params {
-            slot: slot.as_str(),
-        })
-        .fetch_optional(pool)
-        .await?;
-
-    row.map(|row| {
-        Ok(SlotState {
-            database: row.database,
-            plugin: row.plugin,
-            invalidation_reason: row.invalidation_reason,
-            failover: if not_null(row.failover, "failover")? {
-                connection::Failover::Enabled
-            } else {
-                connection::Failover::Disabled
-            },
-            activity: if not_null(row.active, "active")? {
-                SlotActivity::Active
-            } else {
-                SlotActivity::Inactive
-            },
-            confirmed_flush: row
-                .confirmed_flush
-                .and_then(|confirmed| u64::try_from(confirmed).ok())
-                .map(lsn::Lsn::new),
-        })
-    })
-    .transpose()
-}
-
-/// A column of `pg_replication_slots` that PostgreSQL describes as nullable, though the view never returns
-/// NULL in it. NULL fails with the error sqlx gives a NULL read as a non-`Option` type.
-fn not_null<T>(value: Option<T>, column: &str) -> Result<T, source::SourceError> {
-    value.ok_or_else(|| {
-        sqlx::Error::ColumnDecode {
-            index: format!("{column:?}"),
-            source: Box::new(sqlx::error::UnexpectedNullError),
-        }
-        .into()
-    })
-}
-
-/// Creates the publication if it is missing, and adds the `commits` table of every store this source
-/// sequences that it does not publish yet, as the migrations do.
-async fn ensure_publication(
-    pool: &PgPool,
-    routes: &HashMap<String, Route>,
-) -> Result<(), source::SourceError> {
-    let exists = statement::publication_exists::Query::fixed()
-        .bind(statement::publication_exists::Params {
-            publication: PUBLICATION.as_str(),
-        })
-        .fetch_optional(pool)
-        .await?
-        .is_some();
-    if !exists {
-        tracing::warn!("the publication pges is missing; creating it");
-        pool.execute(statement::CREATE_PUBLICATION.sql()).await?;
-    }
-
-    let published: Vec<String> = statement::published::Query::fixed()
-        .bind(statement::published::Params {
-            publication: PUBLICATION.as_str(),
-            table: COMMITS,
-        })
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .map(|row| row.schemaname)
-        .collect();
-    for (schema, route) in routes {
-        if *route == Route::Skipped || published.contains(schema) {
-            continue;
-        }
-
-        tracing::warn!(store = %schema, "the publication pges misses the store's commits; adding them");
-        let values = template::Values::new().store(&store_name(schema)?);
-        pool.execute(statement::PUBLISH_STORE.render_text(&values))
-            .await?;
-    }
-
-    Ok(())
-}
-
-/// The first store that holds a commit in `snapshot`, the snapshot exported at a new slot's consistent
-/// point: the slot never delivers the commits visible in it.
-///
-/// Fails with a transient error when the snapshot holds a store without the outbox that `routes` lacks: it
-/// was created after the routes were read, so neither its commits nor its place in the publication were
-/// checked (created while the publication was missing, it is not in it). The caller drops the slot, and the
-/// next attempt reads the stores again and publishes it.
-async fn commits_before_slot(
-    pool: &PgPool,
-    snapshot: &name::SnapshotName,
-    routes: &HashMap<String, Route>,
-) -> Result<Option<String>, source::SourceError> {
-    let mut conn = pool.acquire().await?;
-    let mut tx = conn.begin().await?;
-    import_snapshot(&mut tx, snapshot).await?;
-
-    let stores = statement::logical_stores::Query::fixed()
-        .bind(statement::logical_stores::Params {})
-        .fetch_all(&mut *tx)
-        .await?;
-    if let Some(store) = stores
-        .iter()
-        .find(|store| !store.outbox && !routes.contains_key(&store.schema_name))
-    {
-        return Err(transient_message(&format!(
-            "store {} was created while the slot was created; creating the slot again",
-            store.schema_name
-        )));
-    }
-
-    for (schema, route) in routes {
-        if *route == Route::Skipped {
-            continue;
-        }
-
-        let values = template::Values::new().store(&store_name(schema)?);
-        let found = statement::store_has_commits::Query::render(&values)
-            .bind(statement::store_has_commits::Params {})
-            .fetch_optional(&mut *tx)
-            .await?;
-        if found.is_some() {
-            return Ok(Some(schema.clone()));
-        }
-    }
-    tx.rollback().await?;
-
-    Ok(None)
-}
-
-/// Whether any store this source sequences holds a commit.
-async fn stores_hold_commits(
-    pool: &PgPool,
-    routes: &HashMap<String, Route>,
-) -> Result<bool, source::SourceError> {
-    for (schema, route) in routes {
-        if *route == Route::Skipped {
-            continue;
-        }
-
-        let values = template::Values::new().store(&store_name(schema)?);
-        let found = statement::store_has_commits::Query::render(&values)
-            .bind(statement::store_has_commits::Params {})
-            .fetch_optional(pool)
-            .await?;
-        if found.is_some() {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
-}
-
-/// Stores a new slot's consistent point as the token, unless a token is stored.
-async fn store_initial_token(
-    pool: &PgPool,
-    consistent_point: lsn::Lsn,
-) -> Result<(), source::SourceError> {
-    statement::store_initial_token::Query::fixed()
-        .bind(statement::store_initial_token::Params {
-            source: KIND.as_str(),
-            token: &encode_token(consistent_point),
-        })
-        .execute(pool)
-        .await?;
-
-    Ok(())
-}
-
-/// The logical token stored in `pges.sequencer`, if any.
-async fn stored_token(pool: &PgPool) -> Result<Option<Vec<u8>>, source::SourceError> {
-    let row = statement::logical_stored_token::Query::fixed()
-        .bind(statement::logical_stored_token::Params {})
-        .fetch_optional(pool)
-        .await?;
-    let Some(statement::logical_stored_token::Row {
-        source,
-        source_token: token,
-    }) = row
-    else {
-        return Ok(None);
-    };
-
-    Ok(token.filter(|token| source.as_deref() == Some(KIND.as_str()) && !token.is_empty()))
-}
-
-/// Ends the walsender still holding the slot, which would otherwise keep it until `wal_sender_timeout`.
-async fn terminate_holder(pool: &PgPool, slot: &name::SlotName) -> Result<(), source::SourceError> {
-    statement::terminate_holder::Query::fixed()
-        .bind(statement::terminate_holder::Params {
-            slot: slot.as_str(),
-        })
-        .execute(pool)
-        .await?;
-
-    Ok(())
-}
-
-/// Makes the transaction `tx` just began see the snapshot a new slot exported. Nothing may run in `tx`
-/// before.
-pub(super) async fn import_snapshot(
-    tx: &mut PgConnection,
-    snapshot: &name::SnapshotName,
-) -> Result<(), source::SourceError> {
-    let snapshot = template::SnapshotName::new(snapshot.as_str()).ok_or_else(|| {
-        source::SourceError::Invalid(format!("{snapshot:?} is not a snapshot name"))
-    })?;
-
-    tx.execute(statement::REPEATABLE_READ.sql()).await?;
-    tx.execute(statement::SET_SNAPSHOT.render_text(&template::Values::new().snapshot(&snapshot)))
-        .await?;
-
-    Ok(())
-}
-
-/// The store name of a schema in the routes. Every schema routed to a store was checked against the
-/// store-name rule when the routes were read.
-pub(super) fn store_name(schema: &str) -> Result<store::StoreName, source::SourceError> {
-    store::StoreName::parse(schema)
-        .map_err(|_| source::SourceError::Invalid(format!("{schema:?} is not a store name")))
-}
-
-async fn connect(
-    replication: &config::Config,
-) -> Result<connection::ReplicationConnection, source::SourceError> {
-    connection::ReplicationConnection::connect(replication)
-        .await
-        .map_err(|error| match error {
-            error::ConnectError::InvalidConfig(error) => {
-                source::SourceError::Fatal(Box::new(error))
-            }
-            error => transient(error),
-        })
-}
-
 fn halt(lost: SlotLost) -> source::SourceError {
     source::SourceError::Halt(Box::new(lost))
 }
@@ -1550,103 +1139,4 @@ fn transient(error: impl std::error::Error + Send + Sync + 'static) -> source::S
 
 fn transient_message(message: &str) -> source::SourceError {
     source::SourceError::Transient(message.into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tokens_round_trip_and_empty_means_none() {
-        let lsn = lsn::Lsn::new(0x16_B374_D848);
-        assert_eq!(decode_token(&encode_token(lsn)).unwrap(), Some(lsn));
-        assert_eq!(encode_token(lsn).len(), TOKEN_LEN);
-        assert_eq!(encode_token(lsn::Lsn::ZERO), Vec::<u8>::new());
-        assert_eq!(decode_token(&[]).unwrap(), None);
-        assert!(matches!(
-            decode_token(&[1, 2, 3]),
-            Err(source::SourceError::Invalid(_))
-        ));
-    }
-
-    #[test]
-    fn an_invalidated_slot_halts_and_a_foreign_slot_is_invalid() {
-        let slot = slot_name(7).unwrap();
-        let state = |database: &str, plugin: &str, reason: Option<&str>| SlotState {
-            database: Some(database.to_owned()),
-            plugin: Some(plugin.to_owned()),
-            failover: connection::Failover::Disabled,
-            activity: SlotActivity::Inactive,
-            invalidation_reason: reason.map(str::to_owned),
-            confirmed_flush: None,
-        };
-
-        assert!(state("app", "pgoutput", None).check(&slot, "app").is_ok());
-        let Err(source::SourceError::Halt(error)) =
-            state("app", "pgoutput", Some("wal_removed")).check(&slot, "app")
-        else {
-            panic!("an invalidated slot must halt");
-        };
-        assert_eq!(
-            error.downcast_ref::<SlotLost>(),
-            Some(&SlotLost::Invalidated {
-                slot: "pges_7".to_owned(),
-                reason: "wal_removed".to_owned(),
-            })
-        );
-        assert!(matches!(
-            state("other", "pgoutput", None).check(&slot, "app"),
-            Err(source::SourceError::Invalid(_))
-        ));
-        assert!(matches!(
-            state("app", "test_decoding", None).check(&slot, "app"),
-            Err(source::SourceError::Invalid(_))
-        ));
-    }
-
-    #[test]
-    fn a_slot_confirmed_past_the_token_is_ahead() {
-        let slot = slot_name(7).unwrap();
-        let state = |confirmed: Option<u64>| SlotState {
-            database: Some("app".to_owned()),
-            plugin: Some("pgoutput".to_owned()),
-            failover: connection::Failover::Enabled,
-            activity: SlotActivity::Inactive,
-            invalidation_reason: None,
-            confirmed_flush: confirmed.map(lsn::Lsn::new),
-        };
-        let token = lsn::Lsn::new(0x200);
-
-        assert_eq!(state(Some(0x200)).ahead_of(&slot, token), None);
-        assert_eq!(state(Some(0x100)).ahead_of(&slot, token), None);
-        assert_eq!(state(None).ahead_of(&slot, token), None);
-        assert_eq!(
-            state(Some(0x201)).ahead_of(&slot, token),
-            Some(SlotLost::Ahead {
-                slot: "pges_7".to_owned(),
-                token,
-                confirmed: lsn::Lsn::new(0x201),
-            })
-        );
-    }
-
-    #[test]
-    fn a_new_slot_gets_failover_only_when_asked() {
-        assert_eq!(LogicalConfig::default().failover, SlotFailover::Keep);
-        assert_eq!(
-            SlotFailover::Keep.for_new_slot(),
-            connection::Failover::Disabled
-        );
-        for failover in [
-            connection::Failover::Enabled,
-            connection::Failover::Disabled,
-        ] {
-            assert_eq!(SlotFailover::Set(failover).for_new_slot(), failover);
-        }
-    }
-
-    #[test]
-    fn slot_names_follow_the_database_oid() {
-        assert_eq!(slot_name(16_384).unwrap().as_str(), "pges_16384");
-    }
 }
