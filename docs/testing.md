@@ -492,6 +492,49 @@ listener before the binary binds it, so another process can take the port in bet
 CI runs doctests with `--all-features` only; with fewer features (for example
 `cargo test -p pges --no-default-features --doc`) they are not checked.
 
+## Faults
+
+**Fail points.** `pges-postgres`, `pges-sequencer` and `pges-subscribe` have a `failpoints` feature (the `fail`
+crate, off by default; without it the points compile to nothing). Each crate's `tests/failpoint.rs` turns a
+point on with `fail::cfg("<name>", "1*panic->off")`: the task that reaches it panics once, as a process dying
+there would, and the test closes that task's pool and checks the invariants after a restart or takeover. Fail
+points are global to the process, so a file's tests hold one lock while they configure them. The points:
+
+| Point | Where |
+|---|---|
+| `sequencer-batch-read` | the source gave a batch; nothing is written |
+| `sequencer-batch-written` | the log rows are written; the batch has not committed |
+| `sequencer-batch-committed` | the batch committed; the token may not be stored or acked |
+| `sequencer-release` | a leader shutting down, before it releases its lease |
+| `subscribe-handled` | the handler applied a batch (`run_pg` and `run`); the checkpoint has not moved |
+| `subscribe-renew` | before a lease renewal on the side |
+| `append-before-commit` | an append in its own transaction (with a snapshot, `append_many`, the locked retry), before `COMMIT` |
+
+```sh
+cargo test -p pges-sequencer --features failpoints --test failpoint
+```
+
+**Network faults.** `pges_testing::proxy::Proxy` (in process) drops connections and holds bytes one way.
+`pges_testing::toxiproxy::ToxicProxy` puts [Toxiproxy](https://github.com/Shopify/toxiproxy) in between for
+what the in-process proxy cannot do: latency with jitter, a reset, a connection cut after N bytes, bandwidth.
+It starts one container, `pges-test-toxiproxy` (`ghcr.io/shopify/toxiproxy`, host network, API on port
+18474), reused across runs; it needs Docker on Linux whatever the test server's backend.
+`PGES_TEST_CPUSET=19-23` pins it to those CPUs. Each crate's `tests/toxic.rs` uses it: a replication
+connection cut inside a transaction, latency on a subscriber's connection, an append whose commit answer is
+cut (retried with the same commit id, deduplicated).
+
+**Mutation testing.** `cargo-mutants` runs by hand, never in CI (`.cargo/mutants.toml`). Run it on the plain
+code whose tests need no database, with the tests that cover it:
+
+```sh
+cargo mutants -p pges-core --all-features -- --lib --test event --test fuzz
+cargo mutants -f crates/pges-sequencer/src/logical/progress.rs -f crates/pges-sequencer/src/logical/pending.rs -- --lib
+cargo mutants -f crates/pges-subscribe/src/read/plan.rs -- --lib
+cargo mutants -f crates/pges-postgres/src/append/classify.rs -- --lib
+```
+
+`--shard k/n` splits a long run.
+
 ## CI
 
 `.github/workflows/ci.yml` runs formatting, clippy, the test suite (testcontainers on the runner's Docker),
@@ -528,7 +571,10 @@ that exist without a feature (for example metadata resolution without a span).
 ## Stress
 
 `.github/workflows/stress.yml` runs every night (03:17 UTC) and on demand (`workflow_dispatch`, with a budget
-in minutes and a filter). It is not a required check, and `ci.yml` is unchanged. It runs the tests in
+in minutes and a filter). Its second job, `invariants`, runs `invariants.rs` with 16 random seeds of 10 s each and
+the synchronous standby case with a random seed; the job summary lists the seeds first, and a failure names the
+seed to replay with `PGES_INVARIANTS_SEEDS=<seed>,`. A manual run takes a seed count or list and the case
+length. It is not a required check, and `ci.yml` is unchanged. It runs the tests in
 `.github/stress/tests.txt` over and over, one test per process, against a server held to few CPUs, several at
 once, to find races that a single run rarely hits: the `append_many` deadlock that the retry lock's
 `lock_timeout` fixed passed more than 1000 local runs of `batches_creating_the_same_streams_never_deadlock`
