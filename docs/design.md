@@ -996,7 +996,8 @@ the halt, 43 recovered, 335 after.
     transaction status. Owned units of work pay that round trip only after `conn()` was used; wrapped ones
     always do.
   - A unit of work from `Store::begin` on a pool of size 1 that must register an event type fails with
-    `AppendError::NoSpareConnection` instead of waiting for the acquire timeout.
+    `AppendError::NoSpareConnection` (or `LoadError::NoSpareConnection` for a load) instead of waiting for
+    the acquire timeout.
 - Crate-generated commit ids under contention: on falling behind the stream's last commit id, the crate
   locks the stream row (`SELECT … FOR UPDATE`; an autocommit append opens a transaction for this) and picks
   the new id under the lock, so it cannot fall behind again. At most 5 new ids, and one rerun after a creation
@@ -2290,9 +2291,19 @@ the halt, 43 recovered, 335 after.
     instead of being retried. Replacing the id within a run would break the next run's lookup of the id the
     caller kept. Without `.commit_id`, each append generates its id and replaces it as usual, so conflicts
     always retry.
-  - Inside a unit of work the aggregate is loaded on the pool, outside the transaction: loads read through
-    the store's pool, and a second load path on a borrowed connection is not worth it yet. A command on a
-    stream the same transaction appended to conflicts on every attempt.
+  - Inside a unit of work the aggregate is loaded on the transaction's connection (`read::On::Connection`;
+    the store's own loads use `read::On::Pool`, a pooled connection per statement as before). So a command
+    sees the transaction's own appends, and a unit of work holding the pool's only connection runs one
+    without a second (2026-11-29; it conflicted on every attempt on a stream the transaction had appended
+    to, and waited for the acquire timeout on a pool of 1). The same path is public as `UnitOfWork::load`
+    and `load_snapshotted`. A load there counts as a statement of the unit of work: dropped, or failed with
+    a database error, it fails the unit of work, as an append does.
+  - A load in a unit of work saves no snapshot. Saving one there would be correct (it commits or rolls back
+    with the events it covers, so a committed snapshot's commit always exists), but the save's
+    `FOR KEY SHARE` on the stream's row and the upserted snapshot row would be held until the transaction
+    ends, making `delete_stream` and other loads' saves wait on the caller, and a failed save would abort
+    the caller's transaction. A command's append writes the snapshot in the transaction (`snapshot_after`)
+    for `EveryN`.
   - `.snapshots()` loads with `load_snapshotted` and, for `EveryN`, writes the snapshot of the state after
     the command in the append's transaction. A `Manual` aggregate gets no snapshot from a command: the
     application did not ask for one.

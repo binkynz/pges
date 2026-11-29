@@ -448,7 +448,8 @@ let handled = store
     .snapshots()                                         // optional, Job: Snapshotted; load_snapshotted
     .retry(command::RetryPolicy::new(attempts))          // optional; 5 attempts by default
     .await?;                                             // command::Handled::{Committed, Unchanged}
-uow.handle(id, decide).await?;                           // the same, appending in a unit of work
+uow.handle(id, decide).await?;                           // the same, in a unit of work: loads in its
+                                                         // transaction, so it sees the transaction's appends
 store.delete_stream::<JobEvent>(id, version).await?;    // AppendResult of the $stream-deleted commit;
                                                          // impl Into<delete::DeleteExpected>
 
@@ -459,6 +460,8 @@ let events = store.read_stream_with::<JobEvent>(id, Version::FIRST, OnUnknown::S
 let mut uow = store.begin().await?;                     // UnitOfWork<'_>: one transaction, several streams,
 uow.append(job_id, ExpectedVersion::Exact(v1), &job_events).await?;   // plus your own tables
 uow.append(order_id, ExpectedVersion::Any, &order_events).await?;
+let job = uow.load::<Job>(job_id).await?;               // in the transaction: sees its own appends;
+                                                         // uow.load_snapshotted saves no snapshot
 sqlx::query("UPDATE my_table …").execute(uow.conn()).await?;
 uow.commit().await?;
 
@@ -578,16 +581,19 @@ set `append_routing` to `AppendRouting::Streams`.
   PostgreSQL would silently turn the COMMIT into a ROLLBACK. Conflicts from a single append write nothing
   and leave the unit of work usable. A single append dropped before it completes also makes `commit()`
   return `Aborted`: its statement may still raise, and sqlx would return that error at the next statement
-  (or the statement may have written the commit). A failed statement of the caller's through `uow.conn()` also makes
+  (or the statement may have written the commit). A load (`load`, `load_snapshotted`, the load of `handle`)
+  that fails with a database error or is dropped before it completes does the same: its statement's error may
+  be left unread on the connection. A failed statement of the caller's through `uow.conn()` also makes
   `commit()` roll back and return `Aborted`: once `conn()` was called (and always in a wrapped unit of
   work's `finish()`), it first runs `SELECT 1` and treats SQLSTATE 25P02 as aborted. sqlx does not expose
   the transaction status the server reports, so that costs one round trip; a unit of work that only appends
   pays nothing.
 - `UnitOfWork::wrap(&store, &mut tx)` takes `&mut PgConnection` and returns a `WrappedUnitOfWork`, which has
-  `conn`, `append`, `append_many` and `finish`, and no `commit` or `rollback`. `finish()` fails with `Aborted`
-  if the transaction was aborted (a failed append or a failed statement); the caller ends its own
-  transaction. On a connection outside a transaction, each `append` with `snapshot_after` and each
-  `append_many` runs in a transaction of its own, so each is all or nothing; they do not commit together.
+  `conn`, `append`, `append_many`, `load`, `load_snapshotted`, `handle` and `finish`, and no `commit` or
+  `rollback`. `finish()` fails with `Aborted` if the transaction was aborted (a failed append, load or
+  statement, or a dropped append or load); the caller ends its own transaction. On a connection outside a transaction, each `append`
+  with `snapshot_after` and each `append_many` runs in a transaction of its own, so each is all or nothing;
+  they do not commit together.
 - Savepoints on `conn()` are allowed, but in sqlx 0.9.1 a savepoint begin that fails or is dropped ends the
   whole transaction. A unit of work that sees its connection leave the transaction it was in at `begin` /
   `wrap` refuses appends (`AppendError::TransactionEnded`) and fails `commit` / `finish` with `Aborted`; the
@@ -601,12 +607,23 @@ set `append_routing` to `AppendRouting::Streams`.
   behind the stream's last one is replaced while the stream's row is locked (schema.md, Append). A
   caller-supplied id fails at once with `CommitIdOutOfOrder`.
 - Event type registration runs on a separate pooled connection, never on the caller's. A unit of work that
-  appends a type not yet registered therefore needs a second connection. With a pool of size 1, a unit of
-  work from `store.begin()` that appends a type not yet registered fails at once with
-  `AppendError::NoSpareConnection(category)`; a type whose ids were already in the database when the store
-  was opened needs no second connection. With a larger pool that is exhausted (or `append_in` on a
-  connection of the same pool), the append waits for the pool's acquire timeout. Call
-  `store.register::<E>()` up front.
+  appends or loads a type not yet registered therefore needs a second connection. With a pool of size 1, a
+  unit of work from `store.begin()` that appends or loads a type not yet registered fails at once with
+  `AppendError::NoSpareConnection(category)` or `LoadError::NoSpareConnection(category)`; a type whose ids
+  were already in the database when the store was opened needs no second connection. With a larger pool that
+  is exhausted (or `append_in` on a connection of the same pool), the append or load waits for the pool's
+  acquire timeout. Call `store.register::<E>()` up front. Apart from that, loads in a unit of work (`load`,
+  `load_snapshotted`, `handle`) read on its connection and take none from the pool.
+- `uow.load_snapshotted` (and `uow.handle(..).snapshots()`'s load) saves no snapshot, whatever the policy:
+  a save in the transaction would hold the stream's row lock and the snapshot's row until it ends, and a
+  failed save would abort it. Write the snapshot with the append (`snapshot_after`; `handle` does for
+  `EveryN`), in the same transaction as the events it covers. Loads in a unit of work see the transaction's
+  snapshot of the data: at READ COMMITTED (the default, and `store.begin()`'s) each statement sees what has
+  committed by then, so retention running during the load is handled as outside one; at REPEATABLE READ or
+  SERIALIZABLE every statement of a load sees the transaction's one snapshot, so a load that retention
+  truncates under it (a leaf dropped while it reads) does not start again: reading the head again in the
+  same snapshot shows the old floor, and it fails with `ReadError::Corrupt` ("versions below the stream's
+  version are missing") rather than `Truncated`. A load never returns a state with versions missing.
 
 Migrations and administration:
 
@@ -869,7 +886,7 @@ outcomes are classified after the statement wrote no row.
 | `store::OpenError` | `StoreNotFound`, `SchemaBehind { scope, database, required }`, `CrateTooOld`, `ChecksumMismatch`, `ClockSkewAboveStore { configured, store }`, `Migrate`, `Database` |
 | `store::RegisterError` | `UnknownCategory`, `Database` |
 | `read::ReadError` | `UnknownCategory`, `CategoryMismatch`, `StreamDeleted`, `Truncated`, `UnknownEventType`, `UnknownEvent`, `Frame`, `Decode`, `Corrupt`, `Database` |
-| `load::LoadError` | `Read(ReadError)`, `SnapshotDecode`, `SnapshotSave(SnapshotError)`, `SnapshotStateVersion` |
+| `load::LoadError` | `Read(ReadError)`, `SnapshotDecode`, `SnapshotSave(SnapshotError)`, `NoSpareConnection`, `SnapshotStateVersion` |
 | `load::SnapshotError` | `Encode`, `UnknownCategory`, `Database` |
 | `unit_of_work::TransactionError` | `Aborted`, `Database` |
 | `command::HandleError<R>` | `Rejected(R)`, `Conflict { stream_id, attempts, source }`, `Load(LoadError)`, `Append(AppendError)` |

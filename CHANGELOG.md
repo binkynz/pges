@@ -13,7 +13,14 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   with its state, and appends the events it returns at the loaded version; after a version conflict it loads
   and decides again, up to `RetryPolicy::max_attempts` times. `.commit_id(id)` makes it safe to run again
   after an unknown outcome: a run that finds its commit id in the stream returns that commit as
-  `Deduplicated` without deciding. Errors are `HandleError::{Rejected, Conflict, Load, Append}`.
+  `Deduplicated` without deciding. Errors are `HandleError::{Rejected, Conflict, Load, Append}`. In a unit
+  of work it loads in the transaction, so it sees the transaction's own appends and needs no second pooled
+  connection.
+- `UnitOfWork::load`, `UnitOfWork::load_snapshotted` and the same on `WrappedUnitOfWork`: load an aggregate
+  in the unit of work's transaction, seeing its own appends. `load_snapshotted` there saves no snapshot;
+  write one with the append's `snapshot_after`. A load dropped before it completes, or failed with a database
+  error, fails the unit of work, as an append does. On a pool of one connection held by the unit of work, a
+  load that must register its event types fails with the new `LoadError::NoSpareConnection`.
 - `RunError::is_retried`: whether the sequencer retries after an error, as `SubscribeError::is_retried` does
   for a subscription.
 - `pges-testing`: `replica::Pair::start_synchronous`, a production-like primary with a synchronous standby.

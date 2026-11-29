@@ -19,9 +19,9 @@ use futures_util::TryStreamExt;
 use sqlx::PgPool;
 
 use pges_core::{commit, stream, version};
-use pges_postgres::{append, command, store, unit_of_work};
+use pges_postgres::{append, command, load, read, store, unit_of_work};
 
-use common::{BusyJob, Fixture, Job, JobEvent, v};
+use common::{BusyJob, Fixture, Job, JobEvent, OrderEvent, Placed, v};
 
 /// The job takes no more commands.
 #[derive(Debug, PartialEq)]
@@ -358,6 +358,212 @@ async fn a_conflict_in_a_unit_of_work_is_retried_and_leaves_it_usable() -> Resul
     f.finish().await
 }
 
+/// A command in a unit of work loads in its transaction, so it decides on the transaction's own appends. It
+/// conflicted on every attempt when the load ran on the pool.
+#[tokio::test]
+async fn a_command_in_a_unit_of_work_sees_its_own_appends() -> Result<()> {
+    let f = Fixture::new().await?;
+    f.store.register::<JobEvent>().await?;
+    let id = stream::StreamId::new_v7();
+    let created = [JobEvent::created("new")];
+
+    let mut uow = f.store.begin().await?;
+    uow.append(id, version::ExpectedVersion::NoStream, &created)
+        .await?;
+    let handled = uow.handle(id, create_or_assign).await?;
+    ensure!(handled.version() == Some(v(2)), "{handled:?}");
+    let job = uow.load::<Job>(id).await?;
+    ensure!(job.version() == Some(v(2)) && job.state().assignments == 1);
+    uow.rollback().await?;
+    ensure!(f.store.load::<Job>(id).await?.version().is_none());
+
+    let mut uow = f.store.begin().await?;
+    uow.append(id, version::ExpectedVersion::NoStream, &created)
+        .await?;
+    uow.handle(id, create_or_assign).await?;
+    uow.commit().await?;
+    let job = f.store.load::<Job>(id).await?;
+    ensure!(job.version() == Some(v(2)) && job.state().assignments == 1);
+
+    let mut conn = f.pool.acquire().await?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    let mut wrapped = unit_of_work::UnitOfWork::wrap(&f.store, &mut tx);
+    wrapped
+        .append(
+            id,
+            version::ExpectedVersion::Exact(v(2)),
+            &[JobEvent::assigned()],
+        )
+        .await?;
+    let handled = wrapped.handle(id, create_or_assign).await?;
+    ensure!(handled.version() == Some(v(4)), "{handled:?}");
+    ensure!(wrapped.load::<Job>(id).await?.state().assignments == 3);
+    wrapped.finish().await?;
+    tx.commit().await?;
+    drop(conn);
+    ensure!(f.store.load::<Job>(id).await?.state().assignments == 3);
+
+    f.finish().await
+}
+
+/// A command run again with its commit id in the unit of work that appended it reads that commit back from
+/// the transaction.
+#[tokio::test]
+async fn a_command_in_a_unit_of_work_finds_its_own_commit_id() -> Result<()> {
+    let f = Fixture::new().await?;
+    f.store.register::<JobEvent>().await?;
+    let id = stream::StreamId::new_v7();
+    let commit_id = commit::CommitId::generate();
+
+    let mut uow = f.store.begin().await?;
+    let first = uow
+        .handle(id, create_or_assign)
+        .commit_id(commit_id)
+        .await?;
+    let again = uow
+        .handle(id, |_: &Job| -> Result<Vec<JobEvent>, Closed> {
+            panic!("decide ran for a stored commit")
+        })
+        .commit_id(commit_id)
+        .await?;
+    let command::Handled::Committed { result, events } = again else {
+        panic!("nothing was read back: {again:?}");
+    };
+    ensure!(result.outcome == append::Outcome::Deduplicated);
+    ensure!(Some(result.last_version()) == first.version());
+    ensure!(matches!(events.as_slice(), [JobEvent::Created(_)]));
+    uow.commit().await?;
+
+    f.finish().await
+}
+
+/// A unit of work holding the only connection of its pool runs a command without a second one. The load
+/// waited for the pool's acquire timeout when it ran on the pool.
+#[tokio::test]
+async fn a_command_in_a_unit_of_work_needs_no_second_connection() -> Result<()> {
+    let f = Fixture::new().await?;
+    let single = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect(f.db.url())
+        .await?;
+    let s = store::Store::open(single.clone(), store::StoreConfig::new(common::STORE_NAME)).await?;
+    let id = stream::StreamId::new_v7();
+
+    // Not registered: the load would need a second connection to register, so it fails at once.
+    let mut uow = s.begin().await?;
+    let attempt = uow.handle(id, create_or_assign).into_future();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(1), attempt)
+        .await?
+        .unwrap_err();
+    ensure!(
+        matches!(
+            error,
+            command::HandleError::Load(load::LoadError::NoSpareConnection(c)) if c == common::JOBS
+        ),
+        "{error:?}"
+    );
+    uow.rollback().await?;
+
+    s.register::<JobEvent>().await?;
+    let mut uow = s.begin().await?;
+    uow.append(
+        id,
+        version::ExpectedVersion::NoStream,
+        &[JobEvent::created("new")],
+    )
+    .await?;
+    let handled = uow.handle(id, create_or_assign).snapshots().await?;
+    ensure!(handled.version() == Some(v(2)), "{handled:?}");
+    ensure!(uow.load_snapshotted::<BusyJob>(id).await?.state().events == 2);
+    uow.commit().await?;
+    ensure!(s.load::<Job>(id).await?.version() == Some(v(2)));
+
+    single.close().await;
+    f.finish().await
+}
+
+/// A load in a unit of work that fails before it reads in the transaction (registering its type on the
+/// pool timed out), or fails without a database error, leaves the unit of work usable: its commit keeps the
+/// appends before it.
+#[tokio::test]
+async fn a_load_that_fails_outside_the_transaction_leaves_the_unit_of_work_usable() -> Result<()> {
+    let f = Fixture::new().await?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(std::time::Duration::from_secs(1))
+        .connect(f.db.url())
+        .await?;
+    let s = store::Store::open(pool.clone(), store::StoreConfig::new(common::STORE_NAME)).await?;
+    s.register::<OrderEvent>().await?;
+    let placed = [OrderEvent::Placed(Placed { total: 1 })];
+    let (order, other) = (stream::StreamId::new_v7(), stream::StreamId::new_v7());
+
+    let mut uow = s.begin().await?;
+    uow.append(order, version::ExpectedVersion::NoStream, &placed)
+        .await?;
+    let held = pool.acquire().await?;
+    let loaded = uow.load::<Job>(stream::StreamId::new_v7()).await;
+    ensure!(
+        matches!(
+            loaded,
+            Err(load::LoadError::Read(read::ReadError::Database(_)))
+        ),
+        "{loaded:?}"
+    );
+    drop(held);
+    let handled = uow.handle(order, create_or_assign).await;
+    ensure!(
+        matches!(
+            handled,
+            Err(command::HandleError::Load(load::LoadError::Read(
+                read::ReadError::CategoryMismatch { .. }
+            )))
+        ),
+        "{handled:?}"
+    );
+    uow.append(other, version::ExpectedVersion::NoStream, &placed)
+        .await?;
+    uow.commit().await?;
+
+    let written: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM es.streams WHERE stream_id = ANY($1)")
+            .bind(&[order.as_uuid(), other.as_uuid()][..])
+            .fetch_one(&pool)
+            .await?;
+    ensure!(written == 2, "{written}");
+
+    pool.close().await;
+    f.finish().await
+}
+
+/// A load in a unit of work saves no snapshot, whatever the policy; the command's append writes it, in the
+/// transaction.
+#[tokio::test]
+async fn a_load_in_a_unit_of_work_saves_no_snapshot() -> Result<()> {
+    let f = Fixture::new().await?;
+    f.store.register::<JobEvent>().await?;
+    let id = stream::StreamId::new_v7();
+    let assigned = [JobEvent::assigned()];
+
+    let mut uow = f.store.begin().await?;
+    for _ in 0..4 {
+        uow.append(id, version::ExpectedVersion::Any, &assigned)
+            .await?;
+    }
+    let job = uow.load_snapshotted::<BusyJob>(id).await?;
+    ensure!(job.state().events == 4);
+    ensure!(snapshot_version_in(uow.conn(), id).await?.is_none());
+    uow.handle(id, |_: &BusyJob| Ok::<_, Closed>(assigned.to_vec()))
+        .snapshots()
+        .await?;
+    ensure!(snapshot_version_in(uow.conn(), id).await? == Some(5));
+    uow.rollback().await?;
+    ensure!(snapshot_version(&f.pool, id).await?.is_none());
+
+    f.finish().await
+}
+
 #[tokio::test]
 async fn a_command_with_snapshots_loads_from_and_writes_them() -> Result<()> {
     let f = Fixture::new().await?;
@@ -391,6 +597,18 @@ fn interfere(store: &store::Store, id: stream::StreamId) {
 /// Runs a future to completion from synchronous code on a multi-threaded runtime.
 fn run_blocking<T>(future: impl Future<Output = T>) -> T {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(future))
+}
+
+async fn snapshot_version_in(
+    conn: &mut sqlx::PgConnection,
+    id: stream::StreamId,
+) -> Result<Option<i64>> {
+    Ok(
+        sqlx::query_scalar("SELECT version FROM es.snapshots WHERE stream_id = $1")
+            .bind(id.as_uuid())
+            .fetch_optional(conn)
+            .await?,
+    )
 }
 
 async fn snapshot_version(pool: &PgPool, id: stream::StreamId) -> Result<Option<i64>> {

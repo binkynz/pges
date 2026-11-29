@@ -63,6 +63,8 @@ async fn operations_run_on_spawned_tasks() -> Result<()> {
         uow.handle(stream::StreamId::new_v7(), assign)
             .await
             .unwrap();
+        let _ = uow.load::<Job>(id).await.unwrap();
+        let _ = uow.load_snapshotted::<Job>(id).await.unwrap();
         uow.commit().await.unwrap();
         s.handle(stream::StreamId::new_v7(), assign)
             .commit_id(commit::CommitId::generate())
@@ -80,6 +82,8 @@ async fn operations_run_on_spawned_tasks() -> Result<()> {
             .handle(stream::StreamId::new_v7(), assign)
             .await
             .unwrap();
+        let _ = wrapped.load::<Job>(id).await.unwrap();
+        let _ = wrapped.load_snapshotted::<Job>(id).await.unwrap();
         wrapped.finish().await.unwrap();
         s.append_in(&mut conn, id, version::ExpectedVersion::Any, &jobs)
             .await

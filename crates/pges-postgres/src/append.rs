@@ -14,6 +14,7 @@ pub(crate) mod single;
 mod stream_row;
 
 use std::{
+    any::TypeId,
     fmt,
     future::{Future, IntoFuture},
     ops::RangeInclusive,
@@ -394,6 +395,23 @@ pub(crate) enum PoolLease {
     Unknown,
 }
 
+impl PoolLease {
+    /// Whether registering `types` would wait for a connection the pool cannot give: a unit of work holds
+    /// the pool's only connection, and the types are not registered yet. Registering would wait for the
+    /// pool's acquire timeout and then fail.
+    pub(crate) fn lacks_spare_connection(
+        self,
+        store: &store::Store,
+        key: TypeId,
+        name: category::CategoryName,
+        types: &'static [&'static str],
+    ) -> bool {
+        self == Self::Held
+            && store.pool().options().get_max_connections() <= 1
+            && !store.is_registered_locally(key, name, types)
+    }
+}
+
 impl Target<'_> {
     fn store(&self) -> &store::Store {
         match self {
@@ -477,7 +495,7 @@ impl<'a, E: event::Event> Append<'a, E> {
                 // An append dropped while its statement runs leaves the statement's error, if it raises one,
                 // unread on the connection, and sqlx returns it at the next statement. So the unit of work
                 // counts as failed until the append ends without aborting the transaction.
-                let state = FailedUntilRestored::mark(state);
+                let state = unit_of_work::FailedUntilRestored::mark(state);
                 // Outside a transaction each statement would commit on its own: the events could commit
                 // without their snapshot.
                 let result = match snapshot.as_ref() {
@@ -552,7 +570,7 @@ impl<'a> AppendMany<'a> {
             } => {
                 // A batch that fails, or is dropped before it finishes, may have written some of its streams;
                 // only a rollback undoes that. So the unit of work counts as failed until the batch succeeds.
-                let state = FailedUntilRestored::mark(state);
+                let state = unit_of_work::FailedUntilRestored::mark(state);
                 // Outside a transaction each statement would commit on its own: part of the batch could
                 // commit before another part fails.
                 let result = if conn.is_in_transaction() {
@@ -582,31 +600,6 @@ impl AppendError {
                 | Self::NoPartition { .. }
                 | Self::Database(_)
         )
-    }
-}
-
-/// A unit of work's state while an append runs in its transaction: [`unit_of_work::State::Failed`] until
-/// [`FailedUntilRestored::restore`] puts back the state it had. An append that is dropped, or fails in a way
-/// that leaves the transaction unusable, leaves it failed.
-struct FailedUntilRestored<'s> {
-    state: Option<&'s mut unit_of_work::State>,
-    before: Option<unit_of_work::State>,
-}
-
-impl<'s> FailedUntilRestored<'s> {
-    fn mark(mut state: Option<&'s mut unit_of_work::State>) -> Self {
-        let before = state.as_deref().copied();
-        if let Some(state) = state.as_deref_mut() {
-            *state = unit_of_work::State::Failed;
-        }
-
-        Self { state, before }
-    }
-
-    fn restore(self) {
-        if let (Some(state), Some(before)) = (self.state, self.before) {
-            *state = before;
-        }
     }
 }
 
@@ -643,24 +636,6 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-
-    #[test]
-    fn a_unit_of_work_is_failed_until_its_append_restores_it() {
-        for before in [unit_of_work::State::Open, unit_of_work::State::Failed] {
-            let mut state = before;
-            let marked = FailedUntilRestored::mark(Some(&mut state));
-            marked.restore();
-            assert_eq!(state, before);
-
-            let mut state = before;
-            {
-                let _not_restored = FailedUntilRestored::mark(Some(&mut state));
-            }
-            assert_eq!(state, unit_of_work::State::Failed);
-        }
-
-        FailedUntilRestored::mark(None).restore();
-    }
 
     /// `streams.state` accepts exactly the codes `StreamState` knows.
     #[tokio::test]
