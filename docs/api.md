@@ -1641,7 +1641,8 @@ pub enum SourceError {
 `Source` and `Waker` use `impl Future` returns, so they are not dyn-compatible. Each has an object-safe twin,
 `DynSource` (with `keep_alive` and `close` too) and `DynWaker`, whose methods return `BoxFuture<'_, …>`,
 with a blanket impl for every `T: Source` or `T: Waker`. `Box<dyn DynSource>` implements `Source` (and
-`Box<dyn DynWaker>` implements `Waker`), so configuration can pick a source or waker at run time.
+`Box<dyn DynWaker>` implements `Waker`), so configuration can pick a source or waker at run time. Both twins
+are sealed: implement `Source` or `Waker`, never the twin, so a method can be added to both.
 
 Contract for any source, built in or custom:
 
