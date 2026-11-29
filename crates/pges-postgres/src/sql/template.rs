@@ -45,7 +45,8 @@ pub struct Statement {
 
 impl Statement {
     /// The statement's SQL with `values` filled in. A placeholder without a value, or with an unknown name,
-    /// is left as it is, so the statement fails when it runs; the registry test catches both.
+    /// is left as it is, so the statement fails when it runs; the registry test catches both, and in a debug
+    /// build [`render_text`](Self::render_text) and the typed renderers panic on one.
     pub fn render(&self, values: &Values) -> String {
         let mut sql = String::new();
         for (i, file) in self.files.iter().enumerate() {
@@ -58,9 +59,13 @@ impl Statement {
         sql
     }
 
-    /// [`render`](Self::render) as [`text`], to run through an `Executor`.
+    /// [`render`](Self::render) as [`text`], to run through an `Executor`. In a debug build it panics when a
+    /// placeholder is left unfilled: the call site forgot a value.
     pub fn render_text(&self, values: &Values) -> SqlStr {
-        text(self.render(values))
+        let sql = self.render(values);
+        debug_assert_filled(self.name, &sql);
+
+        text(sql)
     }
 
     /// The SQL of a statement with one file and no placeholders, without allocating.
@@ -392,6 +397,17 @@ pub fn leftover_placeholders(sql: &str) -> Vec<&str> {
     found
 }
 
+/// Panics in a debug build if `sql`, rendered for the statement `name`, still holds a placeholder: the call
+/// site did not set a value the statement needs. Without the check it would fail only when it runs, with a
+/// syntax error, on whichever path the tests do not cover.
+pub(crate) fn debug_assert_filled(name: &str, sql: &str) {
+    debug_assert!(
+        leftover_placeholders(sql).is_empty(),
+        "{name}: placeholders without a value: {:?}",
+        leftover_placeholders(sql)
+    );
+}
+
 /// The placeholder names a file's SQL uses, known or not, in order of appearance.
 pub fn placeholders(file: &File) -> Vec<&'static str> {
     leftover_placeholders(body(file.text))
@@ -480,6 +496,13 @@ mod tests {
         let sql = STATEMENT.render(&Values::new().category(jobs()));
 
         assert_eq!(leftover_placeholders(&sql), ["store", "nope"]);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "test/one: placeholders without a value")]
+    fn rendering_text_with_a_value_missing_panics_in_debug_builds() {
+        let _ = STATEMENT.render_text(&Values::new().category(jobs()));
     }
 
     #[test]
