@@ -13,6 +13,8 @@ applications that test against a real server.
 - `create_store` (with `definition`, a small store definition), `register_category` and
   `create_log_partition` set up fixtures; `position` and `version` build ids from test numbers.
 - `proxy::Proxy` sits between a test and the server, and can drop connections or hold traffic one way.
+- `toxiproxy::ToxicProxy` puts Toxiproxy (in Docker) between a test and the server, for latency, resets and
+  connections cut after some bytes.
 - `statement` checks a crate's SQL statement registry against PostgreSQL 18: parameter and column types,
   DDL, the `sql/` files, and that no SQL bypasses the registry.
 - `replica::Pair` starts a private primary with a streaming hot standby (two Docker containers, or two

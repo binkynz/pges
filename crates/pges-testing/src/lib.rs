@@ -11,6 +11,8 @@
 //!   tests can have data in leaves retention would drop.
 //! - [`proxy::Proxy`] sits between a test and the server and can drop every connection, hold traffic one
 //!   way, or refuse new connections, to test what happens when a connection or a response is lost.
+//! - [`toxiproxy::ToxicProxy`] puts Toxiproxy (in Docker) between a test and the server, for latency, resets
+//!   and connections cut after some bytes.
 //! - [`replica::Pair`] starts a private primary with a streaming hot standby, for replica reads.
 //! - [`cancel`] drops a future at each of its await points and checks that it left no connection inside a
 //!   transaction or holding a lock.
@@ -31,6 +33,7 @@ pub mod sql;
 pub mod statement;
 #[cfg(feature = "tls")]
 pub mod tls;
+pub mod toxiproxy;
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]

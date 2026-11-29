@@ -16,6 +16,7 @@ anyhow = "1.0.105"
 pges-core = { path = "../pges-core", version = "=0.1.0" }
 pges-postgres = { path = "../pges-postgres", version = "=0.1.0" }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"], optional = true }
+serde_json = "1.0.154"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "migrate"] }
 # `Executor::describe`, which `statement::check_typed` asks PostgreSQL with, needs the driver's `offline` feature
 # since 0.9; sqlx turns it on only with its `macros` feature, which would build the proc macros too.
