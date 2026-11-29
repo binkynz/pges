@@ -1,11 +1,11 @@
 # pges
 
 Guide for contributors and coding agents working on pges, an event store on PostgreSQL 18+ published on
-crates.io. The docs are in `docs/`: `concepts.md` (the model and a glossary), `operations.md` (deployment,
-settings, runbooks, upgrading), `schema.md` (tables, migrations, partitions; it indexes the SQL files),
-`testing.md`, and `decisions/` (ADRs). The API reference is the rustdoc on docs.rs. Read the relevant one before
-changing behaviour, and update it in the same change. Record each design decision as a new ADR in
-`docs/decisions/` (see its README).
+crates.io. The docs are in `docs/`. `concepts.md` explains the model and has a glossary. `operations.md`
+covers deployment, settings, runbooks and upgrading. `schema.md` covers tables, migrations and partitions, and
+indexes the SQL files. `testing.md` covers the tests, and `decisions/` holds the ADRs. The API reference is the
+rustdoc on docs.rs. Read the relevant doc before changing behaviour, and update it in the same change. Record
+each design decision as a new ADR in `docs/decisions/` (its README says how).
 
 ## Contributing
 

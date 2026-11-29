@@ -313,8 +313,8 @@ pges is pre-1.0. A minor version may break the API; a patch version does not. Pu
 structs are `#[non_exhaustive]`, so a new variant or field is not a breaking change.
 
 The crates are released together, with one version, and depend on each other by exact version. These
-dependencies appear in the API, so their major upgrades are breaking pges releases: sqlx 0.9, uuid 1,
-serde 1, serde_json 1, tokio 1, bytes 1, prost 0.14, tonic 0.14, and opentelemetry 0.33 with `otel`.
+dependencies appear in the API, so their major upgrades are breaking pges releases. They are sqlx 0.9,
+uuid 1, serde 1, serde_json 1, tokio 1, bytes 1, prost 0.14, tonic 0.14, and opentelemetry 0.33 with `otel`.
 
 The schema, stored payloads and the watch protocol are versioned on their own.
 [Upgrading](docs/operations.md#upgrading) has the rules. 0.1.x databases have no upgrade path to 0.2.
