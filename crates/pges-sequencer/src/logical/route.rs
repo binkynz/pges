@@ -35,7 +35,7 @@ impl Routes {
         self.0.entry(schema).or_insert(Route::Skipped);
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, Route)> {
+    fn iter(&self) -> impl Iterator<Item = (&str, Route)> {
         self.0
             .iter()
             .map(|(schema, route)| (schema.as_str(), *route))
