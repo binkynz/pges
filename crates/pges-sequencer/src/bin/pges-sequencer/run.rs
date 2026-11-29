@@ -1,7 +1,5 @@
 //! The run: the sequencer, until a signal.
 
-#[cfg(feature = "watch-grpc-tls")]
-use std::path::PathBuf;
 use std::{num::NonZeroUsize, process::ExitCode};
 
 use clap::{ValueEnum, error::ErrorKind};
@@ -30,34 +28,8 @@ pub(crate) struct Args {
     #[arg(long, env = "PGES_SOURCE", value_enum, default_value_t = SourceKind::default())]
     pub(crate) source: SourceKind,
 
-    /// The address announced in pges.sequencer.leader while leading.
-    #[arg(long, env = "PGES_LEADER")]
-    pub(crate) leader: Option<String>,
-
-    /// Most commits per batch transaction.
-    #[arg(long, env = "PGES_BATCH_SIZE", default_value = "1000")]
-    pub(crate) batch_size: NonZeroUsize,
-
-    /// How long a lease lasts without renewal.
-    #[arg(long, env = "PGES_LEASE_TTL", default_value = "10s", value_parser = arg::interval_arg)]
-    pub(crate) lease_ttl: interval::Interval,
-
-    /// How often the leader renews its lease; shorter than the lease. Default: half the lease.
-    #[arg(long, env = "PGES_RENEW_INTERVAL", value_parser = arg::interval_arg)]
-    pub(crate) renew_interval: Option<interval::Interval>,
-
-    /// How often a standby tries to take the lease.
-    #[arg(long, env = "PGES_ACQUIRE_INTERVAL", default_value = "1s", value_parser = arg::interval_arg)]
-    pub(crate) acquire_interval: interval::Interval,
-
-    /// How often the resume token and the coarse high-water marks are stored; 0s stores them with every
-    /// batch.
-    #[arg(long, env = "PGES_TOKEN_INTERVAL", default_value = "1s", value_parser = arg::token_interval)]
-    pub(crate) token_interval: sequencer::TokenInterval,
-
-    /// Pause before retrying after an error.
-    #[arg(long, env = "PGES_RETRY_INTERVAL", default_value = "1s", value_parser = arg::interval_arg)]
-    pub(crate) retry_interval: interval::Interval,
+    #[command(flatten)]
+    pub(crate) sequencing: Sequencing,
 
     /// Outbox source only: how long it waits without a notification before it checks the queues itself, a
     /// fallback for lost notifications. Default: 1s.
@@ -69,36 +41,9 @@ pub(crate) struct Args {
     #[arg(long, env = "PGES_NOTIFY", value_enum, default_value_t = cli::Switch::On)]
     pub(crate) notify: cli::Switch,
 
-    /// Serve the gRPC watch (pges.watch.v1.Watch) on this address, for example `0.0.0.0:50051`, or on every
-    /// address a host name resolves to, for example `localhost:50051`.
     #[cfg(feature = "watch-grpc")]
-    #[arg(long, env = "PGES_GRPC_LISTEN", value_parser = serve::listen_address)]
-    pub(crate) grpc_listen: Option<serve::ListenAddress>,
-
-    /// Most gRPC watch streams open at once; more are refused with RESOURCE_EXHAUSTED. Default: 10000.
-    #[cfg(feature = "watch-grpc")]
-    #[arg(long, env = "PGES_GRPC_MAX_STREAMS")]
-    pub(crate) grpc_max_streams: Option<NonZeroUsize>,
-
-    /// The gRPC watch's certificate chain, a PEM file. With --grpc-tls-key, the watch is served over TLS.
-    #[cfg(feature = "watch-grpc-tls")]
-    #[arg(long, env = "PGES_GRPC_TLS_CERT", requires = "grpc_tls_key")]
-    pub(crate) grpc_tls_cert: Option<PathBuf>,
-
-    /// The private key of --grpc-tls-cert, a PEM file.
-    #[cfg(feature = "watch-grpc-tls")]
-    #[arg(
-        long,
-        env = "PGES_GRPC_TLS_KEY",
-        requires = "grpc_tls_cert",
-        hide_env_values = true
-    )]
-    pub(crate) grpc_tls_key: Option<PathBuf>,
-
-    /// Require every gRPC client to present a certificate signed by this CA, a PEM file (mutual TLS).
-    #[cfg(feature = "watch-grpc-tls")]
-    #[arg(long, env = "PGES_GRPC_TLS_CLIENT_CA", requires = "grpc_tls_cert")]
-    pub(crate) grpc_tls_client_ca: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) grpc: serve::Grpc,
 
     /// Connections in the sequencer's pool; at least 2.
     #[arg(
@@ -108,6 +53,80 @@ pub(crate) struct Args {
         value_parser = clap::value_parser!(u32).range(2..)
     )]
     pub(crate) max_connections: u32,
+}
+
+/// The sequencer's own options: what it announces, how it batches, its lease, and how it paces itself.
+#[derive(Debug, clap::Args)]
+pub(crate) struct Sequencing {
+    /// The address announced in pges.sequencer.leader while leading.
+    #[arg(long, env = "PGES_LEADER")]
+    leader: Option<String>,
+
+    /// Most commits per batch transaction.
+    #[arg(long, env = "PGES_BATCH_SIZE", default_value = "1000")]
+    batch_size: NonZeroUsize,
+
+    #[command(flatten)]
+    leasing: Leasing,
+
+    /// How often the resume token and the coarse high-water marks are stored; 0s stores them with every
+    /// batch.
+    #[arg(long, env = "PGES_TOKEN_INTERVAL", default_value = "1s", value_parser = arg::token_interval)]
+    token_interval: sequencer::TokenInterval,
+
+    /// Pause before retrying after an error.
+    #[arg(long, env = "PGES_RETRY_INTERVAL", default_value = "1s", value_parser = arg::interval_arg)]
+    retry_interval: interval::Interval,
+}
+
+impl Sequencing {
+    /// The sequencer's configuration, with `lease` from [`Leasing::lease`].
+    fn config(self, lease: sequencer::Lease) -> sequencer::SequencerConfig {
+        let mut sequencer = sequencer::SequencerConfig::default();
+        sequencer.batch_size = self.batch_size;
+        sequencer.lease = lease;
+        sequencer.acquire_interval = self.leasing.acquire_interval;
+        sequencer.token_interval = self.token_interval;
+        sequencer.retry_interval = self.retry_interval;
+        sequencer.leader = self.leader;
+
+        sequencer
+    }
+}
+
+/// How long the lease lasts, how often the leader renews it, and how often a standby tries to take it.
+#[derive(Debug, clap::Args)]
+pub(crate) struct Leasing {
+    /// How long a lease lasts without renewal.
+    #[arg(long, env = "PGES_LEASE_TTL", default_value = "10s", value_parser = arg::interval_arg)]
+    lease_ttl: interval::Interval,
+
+    /// How often the leader renews its lease; shorter than the lease. Default: half the lease.
+    #[arg(long, env = "PGES_RENEW_INTERVAL", value_parser = arg::interval_arg)]
+    renew_interval: Option<interval::Interval>,
+
+    /// How often a standby tries to take the lease.
+    #[arg(long, env = "PGES_ACQUIRE_INTERVAL", default_value = "1s", value_parser = arg::interval_arg)]
+    acquire_interval: interval::Interval,
+}
+
+impl Leasing {
+    /// The lease, or a usage error when the renewal is not shorter than the lease.
+    fn lease(&self) -> Result<sequencer::Lease, clap::Error> {
+        match self.renew_interval {
+            None => Ok(sequencer::Lease::new(self.lease_ttl)),
+            Some(renew) => sequencer::Lease::with_renew(self.lease_ttl, renew).ok_or_else(|| {
+                cli::usage_error(
+                    ErrorKind::ArgumentConflict,
+                    format!(
+                        "--renew-interval {:?} must be shorter than --lease-ttl {:?}",
+                        renew.get(),
+                        self.lease_ttl.get()
+                    ),
+                )
+            }),
+        }
+    }
 }
 
 /// A run as the options describe it, checked before anything connects.
@@ -135,21 +154,7 @@ impl Plan {
         #[cfg(not(feature = "source-logical"))]
         let _ = failover_env;
 
-        let lease = match args.renew_interval {
-            None => sequencer::Lease::new(args.lease_ttl),
-            Some(renew) => {
-                sequencer::Lease::with_renew(args.lease_ttl, renew).ok_or_else(|| {
-                    cli::usage_error(
-                        ErrorKind::ArgumentConflict,
-                        format!(
-                            "--renew-interval {:?} must be shorter than --lease-ttl {:?}",
-                            renew.get(),
-                            args.lease_ttl.get()
-                        ),
-                    )
-                })?
-            }
-        };
+        let lease = args.sequencing.leasing.lease()?;
 
         let source = match args.source {
             #[cfg(feature = "source-logical")]
@@ -181,15 +186,10 @@ impl Plan {
         };
 
         #[cfg(feature = "watch-grpc")]
-        let grpc = serve::GrpcPlan::new(&args)?;
+        let grpc = serve::GrpcPlan::new(&args.grpc)?;
 
-        let mut sequencer = sequencer::SequencerConfig::default();
-        sequencer.batch_size = args.batch_size;
-        sequencer.lease = lease;
-        sequencer.acquire_interval = args.acquire_interval;
-        sequencer.token_interval = args.token_interval;
-        sequencer.retry_interval = args.retry_interval;
-        sequencer.leader = args.leader;
+        #[cfg_attr(not(feature = "watch-notify"), allow(unused_mut))]
+        let mut sequencer = args.sequencing.config(lease);
         #[cfg(feature = "watch-notify")]
         {
             sequencer.notify = match args.notify {

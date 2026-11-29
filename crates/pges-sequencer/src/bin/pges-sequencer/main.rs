@@ -384,7 +384,7 @@ mod tests {
 
         #[cfg(feature = "watch-grpc")]
         {
-            assert_eq!(run.grpc_listen, None);
+            assert_eq!(run.grpc.grpc_listen, None);
             let cli = parse(&[
                 "--database-url",
                 "postgres://a/b",
@@ -396,7 +396,7 @@ mod tests {
                 panic!("not the run: {cli:?}");
             };
             assert_eq!(
-                run.grpc_listen,
+                run.grpc.grpc_listen,
                 Some(ListenAddress("0.0.0.0:50051".to_owned()))
             );
             assert!(
