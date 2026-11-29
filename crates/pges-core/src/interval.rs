@@ -94,10 +94,10 @@ pub enum IntervalError {
     TooLong,
 }
 
-/// An [`Interval`](crate::interval::Interval) from a literal, checked at compile time.
+/// An [`Interval`] from a literal, checked at compile time.
 ///
 /// Write the number followed by a unit: `ms`, `s`, `min`, `h` or `d`. A single expression is read as a
-/// [`Duration`](std::time::Duration) that must be a constant. The macro expands to a block with a `const` item
+/// [`Duration`] that must be a constant. The macro expands to a block with a `const` item
 /// that checks the value, so a value out of range is a compile error (`cargo check` reports it too, also
 /// inside a generic function) and never a run-time panic. `use pges_core::interval;` imports both this macro
 /// and the module.

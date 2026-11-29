@@ -566,7 +566,7 @@ impl fmt::Display for Lanes {
     }
 }
 
-/// [`Lanes`](crate::backfill::Lanes) from a literal, checked at compile time.
+/// [`Lanes`] from a literal, checked at compile time.
 ///
 /// ```compile_fail
 /// let none = pges_subscribe::lanes!(0);

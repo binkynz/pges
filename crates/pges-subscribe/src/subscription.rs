@@ -152,7 +152,7 @@ pub enum SubscriptionNameError {
     InvalidCharacter,
 }
 
-/// A [`SubscriptionName`](crate::subscription::SubscriptionName) from a literal, checked at compile time.
+/// A [`SubscriptionName`] from a literal, checked at compile time.
 ///
 /// The macro expands to a block with a `const` item that checks the name, so an invalid name is a compile
 /// error (`cargo check` reports it too) and never a run-time panic.
@@ -232,7 +232,7 @@ impl fmt::Display for Shards {
     }
 }
 
-/// [`Shards`](crate::subscription::Shards) from a literal, checked at compile time.
+/// [`Shards`] from a literal, checked at compile time.
 ///
 /// ```compile_fail
 /// let none = pges_subscribe::shards!(0);

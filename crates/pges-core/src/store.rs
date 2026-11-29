@@ -119,7 +119,7 @@ pub enum StoreNameError {
     Keyword,
 }
 
-/// A [`StoreName`](crate::store::StoreName) from a literal, checked at compile time.
+/// A [`StoreName`] from a literal, checked at compile time.
 ///
 /// The macro expands to a block with a `const` item that checks the name, so an invalid name is a compile
 /// error (`cargo check` reports it too, also inside a generic function) and never a run-time panic.
