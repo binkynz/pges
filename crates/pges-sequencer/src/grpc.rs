@@ -228,10 +228,11 @@ impl ServerTls {
     }
 }
 
-/// The gRPC server stopped accepting connections, for example because the listener failed.
+/// The gRPC server stopped accepting connections, for example because the listener failed. The cause is
+/// the [`source`](std::error::Error::source).
 #[derive(Debug, thiserror::Error)]
-#[error("the gRPC watch server failed: {0}")]
-pub struct ServeError(Box<dyn std::error::Error + Send + Sync + 'static>);
+#[error("the gRPC watch server failed")]
+pub struct ServeError(#[source] Box<dyn std::error::Error + Send + Sync + 'static>);
 
 #[tonic::async_trait]
 impl v1::watch_server::Watch for WatchService {
@@ -571,6 +572,24 @@ fn chain(error: &(dyn std::error::Error + 'static)) -> String {
     }
 
     text
+}
+
+#[cfg(test)]
+mod serve_tests {
+    use std::error::Error as _;
+
+    use super::*;
+
+    #[test]
+    fn a_serve_error_carries_its_cause_as_its_source() {
+        let error = ServeError(Box::new(std::io::Error::other("address in use")));
+
+        assert_eq!(error.to_string(), "the gRPC watch server failed");
+        assert_eq!(
+            error.source().map(ToString::to_string).as_deref(),
+            Some("address in use")
+        );
+    }
 }
 
 #[cfg(all(test, feature = "watch-grpc-tls"))]
