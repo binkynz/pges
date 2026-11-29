@@ -16,11 +16,12 @@ CREATE SCHEMA IF NOT EXISTS pges;
 -- Applied migrations for every scope: 'pges' itself, each store schema, and a store's option scripts
 -- (`<store>.outbox`).
 CREATE TABLE pges.migrations (
-  applied_at timestamptz NOT NULL DEFAULT now(),
-  version    int4        NOT NULL,
-  scope      text        NOT NULL,
-  name       text        NOT NULL,
-  checksum   bytea       NOT NULL,              -- sha256 of the migration text
+  applied_at    timestamptz NOT NULL DEFAULT now(),
+  version       int4        NOT NULL,
+  scope         text        NOT NULL,
+  name          text        NOT NULL,
+  checksum      bytea       NOT NULL,           -- sha256 of the migration text
+  crate_version text        NOT NULL,           -- version of the pges-postgres crate that applied it
   PRIMARY KEY (scope, version)
 );
 

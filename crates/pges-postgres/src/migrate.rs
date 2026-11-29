@@ -645,6 +645,10 @@ const OUTBOX_MISMATCH: &str = "PGE02";
 
 const OUTBOX_SCOPE_SUFFIX: &str = "outbox";
 
+/// Recorded with each migration the runner applies (`pges.migrations.crate_version`), to tell which release
+/// migrated a database.
+const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Whether every migration is applied, failing on an edited one.
 fn is_current(
     scope: &str,
@@ -1224,6 +1228,7 @@ async fn apply(
             scope,
             name: migration.name,
             checksum: &migration.checksum(),
+            crate_version: CRATE_VERSION,
         })
         .execute(&mut *conn)
         .await
@@ -1367,6 +1372,11 @@ mod tests {
         .fetch_all(&mut conn)
         .await?;
         assert_eq!(tables, ["second_outbox", "second_store"]);
+        let crate_versions: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT crate_version FROM pges.migrations")
+                .fetch_all(&mut conn)
+                .await?;
+        assert_eq!(crate_versions, [CRATE_VERSION]);
 
         conn.close().await?;
         db.cleanup().await

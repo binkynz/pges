@@ -689,6 +689,7 @@ crate::typed_query! {
             scope: &'q str,
             name: &'q str,
             checksum: &'q [u8],
+            crate_version: &'q str,
         },
         row {},
     }
