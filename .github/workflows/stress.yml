@@ -1,7 +1,8 @@
 name: stress
 
 # Runs the concurrency tests in .github/stress/tests.txt over and over against a server with few CPUs, to find
-# races that one run in ci.yml rarely hits. Not a required check. docs/testing.md (Stress) describes it.
+# races that one run in ci.yml rarely hits, and the invariants test with random seeds and longer cases. Not a
+# required check. docs/testing.md (Stress) describes it.
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -13,6 +14,12 @@ on:
       filter:
         description: Extended regex over package/target/test; empty runs every listed test
         default: ""
+      invariants-seeds:
+        description: Invariants job, outbox and logical cases; a count of random seeds, or a list ("7,8,")
+        default: "16"
+      invariants-millis:
+        description: Invariants job, workload length per case in milliseconds
+        default: "10000"
 
 permissions:
   contents: read
@@ -81,5 +88,76 @@ jobs:
             target/stress/postgres.log
             target/stress/server-state.json
             target/stress/server-lost
+          if-no-files-found: ignore
+          retention-days: 14
+
+  invariants:
+    # Scheduled runs only on the main repository, not on forks.
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'binkynz/pges'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    name: invariants (random seeds)
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@v2
+      - run: docker pull postgres:18
+      - name: Pick the seeds
+        id: seeds
+        env:
+          SEEDS: ${{ inputs.invariants-seeds || '16' }}
+          MILLIS: ${{ inputs.invariants-millis || '10000' }}
+        # A seed fixes every task's schedule of operations; odd seeds run the outbox, even ones the logical
+        # source. The list is printed first, so a run that dies without a test failure can still be replayed.
+        run: |
+          if [[ ! $MILLIS =~ ^[1-9][0-9]{0,5}$ ]]; then
+            echo "::error::invariants-millis must be 1 to 999999, not $MILLIS"
+            exit 1
+          fi
+          if [[ $SEEDS =~ ^[1-9][0-9]?$ ]]; then
+            base=$(( (RANDOM * 32768 + RANDOM) * 1000 ))
+            list=$(seq -s, "$base" "$((base + SEEDS - 1))"),
+          elif [[ $SEEDS =~ ^[0-9]+(,[0-9]*)*$ ]]; then
+            list=$SEEDS,
+          else
+            echo "::error::invariants-seeds must be a count (1 to 99) or a comma-separated list, not $SEEDS"
+            exit 1
+          fi
+          sync=$(( RANDOM * 2 ))
+          echo "list=$list" >>"$GITHUB_OUTPUT"
+          echo "sync=$sync" >>"$GITHUB_OUTPUT"
+          {
+            echo "Seeds: \`$list\` (synchronous standby: \`$sync\`). Replay one with"
+            echo "\`PGES_INVARIANTS_SEEDS=<seed>, PGES_INVARIANTS_MILLIS=$MILLIS"
+            echo "cargo test -p pges-subscribe --all-features --test invariants\`."
+          } >>"$GITHUB_STEP_SUMMARY"
+      - name: Run the invariants test
+        env:
+          PGES_INVARIANTS_SEEDS: ${{ steps.seeds.outputs.list }}
+          PGES_INVARIANTS_SYNC_SEED: ${{ steps.seeds.outputs.sync }}
+          PGES_INVARIANTS_MILLIS: ${{ inputs.invariants-millis || '10000' }}
+        # The test prints each seed as it starts and panics with the seed that broke an invariant.
+        run: |
+          set -o pipefail
+          mkdir -p target/invariants
+          cargo test -p pges-subscribe --all-features --test invariants -- --test-threads 1 --nocapture \
+            2>&1 | tee target/invariants/output.log
+      - name: Report the failing seed
+        if: failure()
+        run: |
+          {
+            echo "### Failed"
+            echo '```'
+            grep -E 'broke an invariant|^invariants: seed' target/invariants/output.log | tail -n 5 || true
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+      - name: Upload the log
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: invariants
+          path: target/invariants/
           if-no-files-found: ignore
           retention-days: 14
