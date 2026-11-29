@@ -846,7 +846,8 @@ pub enum AppendError {
 pub struct DbError { /* opaque */ }
 impl DbError {
     pub fn is_retryable(&self) -> bool;    // serialization failure or deadlock (rolled back), or outcome_unknown
-    pub fn outcome_unknown(&self) -> bool; // the connection ended: lost, or a FATAL 57P01-57P03 or class 08
+    pub fn outcome_unknown(&self) -> bool; // the connection ended: lost, or a FATAL 57P01-03, 57P05,
+                                           // 25P03, 25P04 or class 08
     pub fn code(&self) -> Option<String>;  // SQLSTATE
 }
 impl std::error::Error for DbError {}    // source() exposes the driver error without naming its type
