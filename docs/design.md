@@ -980,7 +980,8 @@ the halt, 43 recovered, 335 after.
 - `SnapshotPolicy::Manual`: `snapshot_after` writes a snapshot on every call, because the caller asked for it.
 - No `dcb` cargo feature until DCB appends exist; `Store::open` refuses DCB stores.
 - The outbox script is version 1 of its own versioned scope, `<store>.outbox` (migrate::OUTBOX), recorded and
-  checksummed from 0.1.0 on, so it is frozen like 0001 and a later outbox migration has a version to follow.
+  checksummed, so it is frozen like 0001 (from 0.2.0 on) and a later outbox migration has a version to
+  follow.
   DCB gets `<store>.dcb` when it ships; until then `opt_dcb.sql` is unrecorded and not frozen
   (2026-11-27).
 - `append_many` locks streams in a deterministic order without relying on the planner: a locking step

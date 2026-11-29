@@ -29,9 +29,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 - `subscription::Builder::missing_commit_timeout` and `backfill::Builder::missing_commit_timeout`: how long
   a log row's commit may stay missing before the read fails with `Corrupt`. The default stays 10 s.
 - `pges-sequencer` options that take a duration also accept hours (`2h`).
-- `MigrateError::SharedSchemaBehind`: `migrate::run_store` refuses to create or migrate a store, and
-  changes nothing, while the shared schema is older than the crate needs. It also refuses a shared scope
-  that retired the crate (`CrateTooOld`) or holds an edited migration (`ChecksumMismatch`).
+- `MigrateError::SharedSchemaBehind`: the shared schema is older than the crate needs (`migrate::run_store`).
 - `StreamId`, `CommitId`, `CorrelationId` and `CausationId` implement `Serialize`/`Deserialize` (as their
   UUID), `FromStr`, and conversions to and from `Uuid`: `From` both ways, except `TryFrom<Uuid>` for
   `CommitId`, which accepts only a UUIDv7 (as do its `FromStr` and `Deserialize`; the new
@@ -63,6 +61,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   created by 0.1.x fails with `MigrateError::ChecksumMismatch` (`Store::open`: `OpenError::ChecksumMismatch`)
   for scope `pges`. Recreate it with 0.2.0. From 0.2.0 on, the 0001 migrations are frozen again.
 - `pges.migrations` has a `crate_version` column: the pges-postgres release that applied each migration.
+- `migrate::run_store` checks the shared schema before it changes anything: it fails with
+  `SharedSchemaMissing`, `SharedSchemaBehind`, `CrateTooOld` or `ChecksumMismatch` (scope `pges`) where it
+  went on before. Run `migrate::run_shared` (or `run_all`) as the schema's owner first, as before.
 - The sequencer role's documented grants (docs/schema.md, Roles) are column-level: `UPDATE (last_position)`
   on `pges.stores` and each store's `categories`, and `UPDATE (fence, lease_until, leader, halted, source,
   source_token)` on `pges.sequencer` (`resequence` also `UPDATE (resequenced_from, resequenced_through)` on
