@@ -36,6 +36,9 @@ matter. WAL counters are server-wide, so run on a server nothing else writes to.
 | `partitions` | Category and store-wide reads as a category's daily leaves grow (`--leaves`): catch-up rate, planning and execution time, plan-cache memory, relation locks, and lock-manager waits under `--readers`. |
 | `wake` | Commit-to-handler lag for many live subscriptions, woken by the in-process watch or the gRPC watch, while writers append at `--rate`. Also the connections in use and any `Recovering` states. |
 | `scale` | Appends, loads, catch-up, the sequencer and retention in a large, lasting database ([Scale](#scale)). |
+| `command` | `Store::handle` against a plain append at each `--concurrency`: distinct streams, one hot stream (attempts per command, conflicts), and snapshots every 100 events. Throughput and p50/p99/p99.9 latency. |
+| `run-pg` | A `run_pg` projection upserting a row per event: events/s draining `--events` at each of `--batch-sizes` (sharded too with `--shards`), then append-to-commit lag at `--rate`. |
+| `retention-load` | `Admin::apply_retention` dropping old leaves while writers, `load`s and a subscription run: each run's time, and append, load and lag p50/p99/max against a phase without retention. |
 | `server` | Not a measurement: starts or stops [a durable server](#a-durable-server) to benchmark. |
 
 Notes on method:

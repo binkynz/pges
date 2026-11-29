@@ -337,6 +337,26 @@ async fn measure_subscriptions(
     }
     reached?;
 
+    let (lag, delivered, early) = merge_lag(&handlers, &returned)?;
+
+    Ok(Measured {
+        load,
+        delivered,
+        delivering,
+        lag,
+        early,
+        in_use_max,
+        in_use_mean,
+        recovering: recovering.load(Ordering::Relaxed),
+    })
+}
+
+/// Merges what the handlers saw: the delivery lag of every measured event, how many were delivered, and how
+/// many of those before their append returned, which count as zero lag.
+pub(crate) fn merge_lag(
+    handlers: &[Arc<Mutex<Delivered>>],
+    returned: &Returned,
+) -> Result<(measure::Latency, u64, u64)> {
     let mut lag = measure::Latency::new()?;
     let mut delivered = 0;
     let mut early = 0;
@@ -354,23 +374,14 @@ async fn measure_subscriptions(
         }
     }
 
-    Ok(Measured {
-        load,
-        delivered,
-        delivering,
-        lag,
-        early,
-        in_use_max,
-        in_use_mean,
-        recovering: recovering.load(Ordering::Relaxed),
-    })
+    Ok((lag, delivered, early))
 }
 
 /// When each measured append returned, by commit id.
-type Returned = Arc<RwLock<HashMap<Uuid, Instant>>>;
+pub(crate) type Returned = Arc<RwLock<HashMap<Uuid, Instant>>>;
 
 /// What one subscription's handler saw of the measured events.
-struct Delivered {
+pub(crate) struct Delivered {
     lag: measure::Latency,
     count: u64,
     /// Events received before any append had returned with their commit id: measured ones count as zero
@@ -379,7 +390,7 @@ struct Delivered {
 }
 
 impl Delivered {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         Ok(Self {
             lag: measure::Latency::new()?,
             count: 0,
@@ -389,10 +400,10 @@ impl Delivered {
 }
 
 /// Records each event's delivery lag.
-struct LagHandler {
-    returned: Returned,
-    measuring: Arc<AtomicBool>,
-    delivered: Arc<Mutex<Delivered>>,
+pub(crate) struct LagHandler {
+    pub(crate) returned: Returned,
+    pub(crate) measuring: Arc<AtomicBool>,
+    pub(crate) delivered: Arc<Mutex<Delivered>>,
 }
 
 impl handler::Handler for LagHandler {
@@ -426,12 +437,12 @@ impl handler::Handler for LagHandler {
 
 /// A single-event append that, while measuring, records when it returned.
 #[derive(Clone)]
-struct TimedAppend {
-    store: store::Store,
-    streams: Arc<[stream::StreamId]>,
-    events: Arc<[event::BenchEvent]>,
-    returned: Returned,
-    measuring: Arc<AtomicBool>,
+pub(crate) struct TimedAppend {
+    pub(crate) store: store::Store,
+    pub(crate) streams: Arc<[stream::StreamId]>,
+    pub(crate) events: Arc<[event::BenchEvent]>,
+    pub(crate) returned: Returned,
+    pub(crate) measuring: Arc<AtomicBool>,
 }
 
 impl measure::Operation for TimedAppend {
@@ -458,7 +469,11 @@ impl measure::Operation for TimedAppend {
 }
 
 /// The store's newest position once every measured commit is in the log.
-async fn head_after(pool: &sqlx::PgPool, returned: &Returned, limit: Duration) -> Result<u64> {
+pub(crate) async fn head_after(
+    pool: &sqlx::PgPool,
+    returned: &Returned,
+    limit: Duration,
+) -> Result<u64> {
     let ids: Vec<Uuid> = returned
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -491,7 +506,7 @@ async fn head_after(pool: &sqlx::PgPool, returned: &Returned, limit: Duration) -
 }
 
 /// Waits until every subscription's position reaches `head`.
-async fn every_subscription_reaches(
+pub(crate) async fn every_subscription_reaches(
     handles: &[subscription::SubscriptionHandle],
     head: u64,
     limit: Duration,
@@ -523,7 +538,7 @@ async fn every_subscription_reaches(
 }
 
 /// Counts `Recovering` states of one subscription in the background.
-fn count_recovering(
+pub(crate) fn count_recovering(
     mut status: tokio::sync::watch::Receiver<subscription::Status>,
     count: Arc<AtomicU64>,
 ) {

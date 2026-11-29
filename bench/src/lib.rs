@@ -20,6 +20,7 @@ use std::time::Duration;
 use clap::Parser;
 
 pub mod append;
+pub mod command;
 pub mod database;
 pub mod event;
 pub mod measure;
@@ -27,6 +28,8 @@ pub mod outbox_notify;
 pub mod partitions;
 pub mod read;
 pub mod report;
+pub mod retention_load;
+pub mod run_pg;
 pub mod scale;
 pub mod sequencer;
 pub mod server;
@@ -72,6 +75,14 @@ pub enum Command {
     Scale(scale::Args),
     /// Starts or stops a private PostgreSQL 18 container with production-like durability to benchmark.
     Server(server::Args),
+    /// The cost of `Store::handle` over a plain append: distinct streams, one hot stream with conflicts and
+    /// retries, and snapshots.
+    Command(command::Args),
+    /// Exactly-once projection with `run_pg`: backlog drain rate by batch size, and append-to-commit lag.
+    RunPg(run_pg::Args),
+    /// `Admin::apply_retention` dropping old leaves under appends, loads and a subscription: run time, and
+    /// latency and lag against a baseline.
+    RetentionLoad(retention_load::Args),
 }
 
 /// Runs `cli`'s benchmark: prints the environment, then each result as a JSON line as it completes, then
@@ -89,6 +100,9 @@ pub async fn run(cli: Cli) -> anyhow::Result<report::Report> {
         Command::Partitions(args) => Benchmark::Partitions(args),
         Command::Wake(args) => Benchmark::Wake(args),
         Command::Scale(args) => Benchmark::Scale(args),
+        Command::Command(args) => Benchmark::Command(args),
+        Command::RunPg(args) => Benchmark::RunPg(args),
+        Command::RetentionLoad(args) => Benchmark::RetentionLoad(args),
     };
     let server = database::Server::new(cli.database_url);
 
@@ -103,6 +117,9 @@ pub async fn run(cli: Cli) -> anyhow::Result<report::Report> {
         Benchmark::Partitions(args) => partitions::run(&server, &args).await?,
         Benchmark::Wake(args) => wake::run(&server, &args).await?,
         Benchmark::Scale(args) => scale::run(&server, &args).await?,
+        Benchmark::Command(args) => command::run(&server, &args).await?,
+        Benchmark::RunPg(args) => run_pg::run(&server, &args).await?,
+        Benchmark::RetentionLoad(args) => retention_load::run(&server, &args).await?,
     };
 
     report::print_environment(&environment);
@@ -138,6 +155,9 @@ enum Benchmark {
     Partitions(partitions::Args),
     Wake(wake::Args),
     Scale(scale::Args),
+    Command(command::Args),
+    RunPg(run_pg::Args),
+    RetentionLoad(retention_load::Args),
 }
 
 #[cfg(doctest)]

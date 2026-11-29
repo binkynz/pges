@@ -608,6 +608,53 @@ pges::postgres::typed_query! {
     }
 }
 
+/// Creates the run-pg benchmark's read model.
+pub const CREATE_PROJECTION: template::Statement = template::Statement {
+    name: "run_pg/create_projection",
+    files: &[sql_file!("run_pg/create_projection.sql")],
+    kind: template::Kind::Ddl,
+    params: &[],
+    columns: &[],
+};
+
+/// Empties the run-pg benchmark's read model.
+pub const TRUNCATE_PROJECTION: template::Statement = template::Statement {
+    name: "run_pg/truncate_projection",
+    files: &[sql_file!("run_pg/truncate_projection.sql")],
+    kind: template::Kind::Ddl,
+    params: &[],
+    columns: &[],
+};
+
+pges::postgres::typed_query! {
+    /// Applies one event to its stream's read-model row.
+    pub UPSERT_PROJECTION, mod upsert_projection {
+        name: "run_pg/upsert_projection",
+        files: [sql_file!("run_pg/upsert_projection.sql")],
+        params { stream_id: Uuid, last_position: i64 },
+        row {},
+    }
+}
+
+pges::postgres::typed_query! {
+    /// The events the read model has applied.
+    pub PROJECTED, mod projected {
+        name: "run_pg/projected",
+        files: [sql_file!("run_pg/projected.sql")],
+        params {},
+        row { events: i64 },
+    }
+}
+
+/// Caps the scratch database's transactions, as retention requires of the writer roles.
+pub const TRANSACTION_TIMEOUT: template::Statement = template::Statement {
+    name: "retention_load/transaction_timeout",
+    files: &[sql_file!("retention_load/transaction_timeout.sql")],
+    kind: template::Kind::Ddl,
+    params: &[],
+    columns: &[],
+};
+
 /// Every statement of this crate.
 pub const ALL: &[&template::Statement] = &[
     &ANALYZE,
@@ -665,6 +712,11 @@ pub const ALL: &[&template::Statement] = &[
     &SET_POSITIONS,
     &SAMPLE_STREAMS,
     &NEWEST_POSITION,
+    &CREATE_PROJECTION,
+    &TRUNCATE_PROJECTION,
+    &UPSERT_PROJECTION,
+    &PROJECTED,
+    &TRANSACTION_TIMEOUT,
 ];
 
 /// Every query of this crate with its Rust types, for the registry test.
@@ -704,4 +756,6 @@ pub const TYPED: &[typed::Shape] = &[
     typed::Shape::of::<set_positions::Query>(),
     typed::Shape::of::<sample_streams::Query>(),
     typed::Shape::of::<newest_position::Query>(),
+    typed::Shape::of::<upsert_projection::Query>(),
+    typed::Shape::of::<projected::Query>(),
 ];
