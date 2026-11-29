@@ -4,8 +4,9 @@ use std::{error, fmt};
 
 use sqlx::postgres::PgDatabaseError;
 
-/// A database or connection error. The driver error is available through [`error::Error::source`], without
-/// naming its type.
+/// A database or connection error. Its message says only that, with the SQLSTATE when the server sent one;
+/// the driver error, with the server's message, is its [`error::Error::source`], so a reporter that walks the
+/// chain prints it once. The source is reachable without naming its type.
 #[derive(Debug)]
 pub struct DbError {
     source: sqlx::Error,
@@ -94,7 +95,10 @@ pub(crate) const DEADLOCK_DETECTED: &str = "40P01";
 
 impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "database error: {}", self.source)
+        match sqlstate(&self.source) {
+            Some(code) => write!(f, "database error (SQLSTATE {code})"),
+            None => f.write_str("database error"),
+        }
     }
 }
 
@@ -164,7 +168,9 @@ mod tests {
 
     #[test]
     fn fatal_session_ends_are_connection_losses() {
-        for code in ["57P01", "57P02", "57P03", "57P05", "25P03", "25P04", "08006", "08P01"] {
+        for code in [
+            "57P01", "57P02", "57P03", "57P05", "25P03", "25P04", "08006", "08P01",
+        ] {
             assert!(ends_the_session(code), "{code}");
         }
         for code in ["57P04", "57014", "25P02", "40001", "23505", "55P03"] {

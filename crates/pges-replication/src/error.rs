@@ -12,7 +12,7 @@ use crate::{config, pgoutput};
 #[non_exhaustive]
 pub enum ConnectError {
     /// The socket could not be opened, or broke during the handshake.
-    #[error("connecting to the server: {0}")]
+    #[error("connecting to the server failed")]
     Io(#[from] io::Error),
     /// The server rejected the connection, e.g. a wrong password (`28P01`) or a missing `REPLICATION`
     /// attribute (`42501`).
@@ -95,7 +95,7 @@ pub enum CertificateError {
 #[non_exhaustive]
 pub enum CommandError {
     /// The connection broke. The connection must be discarded.
-    #[error("connection lost: {0}")]
+    #[error("connection lost")]
     Io(#[from] io::Error),
     /// The server rejected the command, e.g. the slot already exists (`42710`), does not exist (`42704`) or is
     /// active for another process (`55006`). After an [`Severity::Error`], the connection stays usable for
@@ -116,7 +116,7 @@ pub enum CommandError {
 #[non_exhaustive]
 pub enum StreamError {
     /// The connection broke or the server closed it.
-    #[error("connection lost: {0}")]
+    #[error("connection lost")]
     Io(#[from] io::Error),
     /// The server ended replication with an error, e.g. the walsender was terminated (`57P01`).
     #[error(transparent)]

@@ -191,7 +191,7 @@ async fn a_handler_that_leaves_its_transaction_aborted_is_not_checkpointed() -> 
     .await?;
     assert!(
         matches!(&error, subscription::SubscribeError::HandlerFailed { source, .. }
-            if source.to_string().contains("aborted")),
+            if common::report(&**source).contains("aborted")),
         "{error:?}"
     );
     assert_eq!(f.cursor("aborted").await?, Some(0));
@@ -238,7 +238,7 @@ async fn a_handler_whose_savepoint_begin_fails_is_not_checkpointed() -> Result<(
     .await?;
     assert!(
         matches!(&error, subscription::SubscribeError::HandlerFailed { source, .. }
-            if source.to_string().contains("transaction ended")),
+            if common::report(&**source).contains("transaction ended")),
         "{error:?}"
     );
     // Fatal: the handler's statements after the rollback would have run in autocommit.
@@ -310,7 +310,7 @@ async fn a_handler_that_drops_a_savepoint_begin_is_not_checkpointed() -> Result<
     .await?;
     assert!(
         matches!(&error, subscription::SubscribeError::HandlerFailed { source, .. }
-            if source.to_string().contains("transaction ended")),
+            if common::report(&**source).contains("transaction ended")),
         "{error:?}"
     );
     assert_eq!(f.cursor("dropped").await?, Some(0));
@@ -408,7 +408,7 @@ async fn a_handler_that_ends_its_transaction_is_not_checkpointed() -> Result<()>
         .await?;
         assert!(
             matches!(&error, subscription::SubscribeError::HandlerFailed { source, .. }
-                if source.to_string().contains("ended the batch's transaction")),
+                if common::report(&**source).contains("ended the batch's transaction")),
             "{end}: {error:?}"
         );
         assert_eq!(recorder.calls(), 1, "{end}: misuse is not retried");
@@ -499,7 +499,7 @@ async fn a_handler_that_commits_then_fails_is_not_retried() -> Result<()> {
         .await?;
         assert!(
             matches!(&error, subscription::SubscribeError::HandlerFailed { source, .. }
-                if source.to_string().contains("ended the batch's transaction")),
+                if common::report(&**source).contains("ended the batch's transaction")),
             "{name}: {error:?}"
         );
         assert_eq!(recorder.calls(), 1, "{name}: retried");
@@ -555,7 +555,7 @@ async fn a_read_only_handler_transaction_fails_at_the_checkpoint() -> Result<()>
     .await?;
     assert!(
         matches!(&error, subscription::SubscribeError::HandlerFailed { source, .. }
-            if source.to_string().contains("read-only transaction")),
+            if common::report(&**source).contains("read-only transaction")),
         "{error:?}"
     );
     assert_eq!(*calls.lock().unwrap(), 2, "retried per the policy");
@@ -677,7 +677,7 @@ async fn a_refused_commit_is_a_handler_failure() -> Result<()> {
     .await?;
     assert!(
         matches!(&error, subscription::SubscribeError::HandlerFailed { source, .. }
-            if source.to_string().contains("duplicate key")),
+            if common::report(&**source).contains("duplicate key")),
         "{error:?}"
     );
     assert_eq!(f.cursor("deferred").await?, Some(0));
@@ -819,7 +819,7 @@ async fn a_handler_cannot_set_its_isolation_level_itself() -> Result<()> {
     .await?;
     assert!(
         matches!(&error, subscription::SubscribeError::HandlerFailed { source, .. }
-            if source.to_string().contains("before any query")),
+            if common::report(&**source).contains("before any query")),
         "{error:?}"
     );
     assert_eq!(f.cursor("set-isolation").await?, Some(0));
@@ -880,7 +880,7 @@ async fn a_serialization_failure_at_the_commit_follows_the_retry_policy() -> Res
     .await?;
     assert!(
         matches!(&error, subscription::SubscribeError::HandlerFailed { source, .. }
-            if source.to_string().contains("could not serialize")),
+            if common::report(&**source).contains("could not serialize")),
         "{error:?}"
     );
     assert_eq!(

@@ -650,7 +650,7 @@ pub enum BackfillError {
     Overtaken,
     /// The handler failed with a fatal error, or a transient one on every attempt. Nothing of that lane's
     /// batch was committed.
-    #[error("handler failed on the batch from position {first} to {last}: {source}")]
+    #[error("handler failed on the batch from position {first} to {last}")]
     HandlerFailed {
         /// The batch's first position.
         first: position::Position,
@@ -672,7 +672,7 @@ pub enum BackfillError {
         type_id: frame::EventTypeId,
     },
     /// A commit's payload frame could not be decoded.
-    #[error("commit at position {position}: {source}")]
+    #[error("commit at position {position} could not be decoded")]
     Frame {
         /// The commit's last position.
         position: position::Position,

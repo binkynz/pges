@@ -406,7 +406,7 @@ pub enum MigrateError {
     /// A migration's SQL failed. A statement that kept timing out waiting for a table lock fails with SQLSTATE
     /// `55P03`, after the migration was rolled back and tried again for about 13 seconds; nothing of it is
     /// applied, and running the migrations again retries.
-    #[error("migration {version} ({name}) of scope {scope} failed: {source}")]
+    #[error("migration {version} ({name}) of scope {scope} failed")]
     Failed {
         /// The scope.
         scope: String,

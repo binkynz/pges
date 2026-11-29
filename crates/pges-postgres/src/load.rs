@@ -204,7 +204,7 @@ pub enum LoadError {
     #[error(transparent)]
     Read(#[from] read::ReadError),
     /// A snapshot of the current state version, or one being upcast, could not be decoded.
-    #[error("could not decode the snapshot of stream {stream_id}: {source}")]
+    #[error("could not decode the snapshot of stream {stream_id}")]
     SnapshotDecode {
         /// The stream.
         stream_id: stream::StreamId,

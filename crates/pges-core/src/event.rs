@@ -156,7 +156,7 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 #[non_exhaustive]
 pub enum CodecError {
     /// The codec could not encode the event.
-    #[error("could not encode {type_name}: {source}")]
+    #[error("could not encode {type_name}")]
     Encode {
         /// The event's type name.
         type_name: &'static str,
@@ -164,7 +164,7 @@ pub enum CodecError {
         source: BoxError,
     },
     /// The codec or an upcaster could not decode stored data.
-    #[error("could not decode {type_name} version {schema_version}: {source}")]
+    #[error("could not decode {type_name} version {schema_version}")]
     Decode {
         /// The stored type name.
         type_name: String,

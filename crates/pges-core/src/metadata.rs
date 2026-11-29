@@ -348,7 +348,7 @@ impl TraceContext {
 #[non_exhaustive]
 pub enum MetadataError {
     /// The bytes are not a valid protobuf message.
-    #[error("metadata is not a valid protobuf message: {0}")]
+    #[error("metadata is not a valid protobuf message")]
     Protobuf(#[from] prost::DecodeError),
     /// An id field does not hold 16 bytes.
     #[error("metadata field {field} is not a 16-byte UUID")]

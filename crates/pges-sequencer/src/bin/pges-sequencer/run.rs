@@ -236,7 +236,11 @@ pub(crate) async fn run(args: Args, failover_env: Option<&str>) -> ExitCode {
     match sequence(plan).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            tracing::error!(target: crate::LOG_TARGET, %error, "the sequencer stopped");
+            tracing::error!(
+                target: crate::LOG_TARGET,
+                error = &*error as &dyn std::error::Error,
+                "the sequencer stopped"
+            );
             ExitCode::FAILURE
         }
     }
@@ -330,7 +334,11 @@ fn log_status(watch: watch::Watch) {
                     tracing::info!(target: crate::LOG_TARGET, %fence, "leading")
                 }
                 sequencer::Status::Recovering(error) => {
-                    tracing::warn!(target: crate::LOG_TARGET, %error, "recovering");
+                    tracing::warn!(
+                        target: crate::LOG_TARGET,
+                        error = &**error as &dyn std::error::Error,
+                        "recovering"
+                    );
                 }
                 // `run` logs the error `sequence` returned.
                 sequencer::Status::Halted(_) => {}

@@ -268,7 +268,7 @@ pub enum DecodeError {
         schema_version: event::SchemaVersion,
     },
     /// The codec or an upcaster failed.
-    #[error("event at position {position}: {source}")]
+    #[error("event at position {position} could not be decoded")]
     Codec {
         /// The event's position.
         position: position::Position,
