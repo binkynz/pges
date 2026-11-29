@@ -41,6 +41,9 @@ pub(crate) struct Reading {
     pub(crate) on_unknown: event::OnUnknown,
     /// The number of shards; 1 reads every stream.
     pub(crate) shards: i16,
+    /// How long the commit of a log row may stay missing for no known reason before a read fails with
+    /// `Corrupt`.
+    pub(crate) missing_commit_timeout: Duration,
 }
 
 impl Reading {
@@ -117,7 +120,7 @@ impl Reader {
             reading,
             shard: 0,
             skip_through: position::Position::BEGINNING,
-            invisible: invisible::Invisible::default(),
+            invisible: invisible::Invisible::new(reading.missing_commit_timeout),
         }
     }
 

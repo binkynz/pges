@@ -98,7 +98,7 @@ use std::{
 use futures_util::future;
 use sqlx::{Connection, PgPool};
 
-use pges_core::{category, event, frame, non_empty, position, stream};
+use pges_core::{category, event, frame, interval, non_empty, position, stream};
 use pges_postgres::store;
 
 use crate::{batch, handler, read, sql, sql::statement, sqlstate, subscription};
@@ -119,6 +119,7 @@ pub struct Builder<S = subscription::NoScope> {
     batch_size: NonZeroU32,
     on_unknown: event::OnUnknown,
     retry: subscription::RetryPolicy,
+    missing_commit_timeout: interval::Interval,
     chosen: PhantomData<fn() -> S>,
 }
 
@@ -144,6 +145,7 @@ impl Builder<subscription::NoScope> {
             batch_size: DEFAULT_BATCH_SIZE,
             on_unknown: event::OnUnknown::Fail,
             retry: subscription::RetryPolicy::default(),
+            missing_commit_timeout: subscription::DEFAULT_MISSING_COMMIT_TIMEOUT,
             chosen: PhantomData,
         }
     }
@@ -183,6 +185,7 @@ impl Builder<subscription::NoScope> {
             batch_size: self.batch_size,
             on_unknown: self.on_unknown,
             retry: self.retry,
+            missing_commit_timeout: self.missing_commit_timeout,
             chosen: PhantomData,
         }
     }
@@ -236,6 +239,14 @@ impl<S> Builder<S> {
         self.retry = retry;
         self
     }
+
+    /// How long the commit of a log row may stay missing for no known reason before the backfill fails with
+    /// [`BackfillError::Corrupt`]. Default 10 s. As for a subscription
+    /// ([`subscription::Builder::missing_commit_timeout`]), a commit can be sequenced before it is visible.
+    pub fn missing_commit_timeout(mut self, timeout: interval::Interval) -> Self {
+        self.missing_commit_timeout = timeout;
+        self
+    }
 }
 
 impl Builder<subscription::Listed> {
@@ -286,6 +297,7 @@ impl Builder<subscription::Listed> {
                 limit: self.batch_size.get(),
                 on_unknown: self.on_unknown,
                 shards: 1,
+                missing_commit_timeout: self.missing_commit_timeout.get(),
             },
         );
         // Skips every commit retention dropped: a backfill reads what is left.

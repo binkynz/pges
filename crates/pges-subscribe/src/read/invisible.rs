@@ -15,13 +15,12 @@ const PAUSE_MIN: Duration = Duration::from_millis(1);
 /// late is read within this of it.
 const PAUSE_MAX: Duration = Duration::from_millis(50);
 
-/// How long a log row's commit may stay missing for no known reason before the read fails with `Corrupt`:
-/// far longer than a commit normally stays invisible.
-const TIMEOUT: Duration = Duration::from_secs(10);
-
 /// The wait for the commit of one log row, if a read is waiting for one.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(super) struct Invisible {
+    /// How long a log row's commit may stay missing for no known reason before the read fails with
+    /// `Corrupt`.
+    timeout: Duration,
     waiting: Option<Waiting>,
 }
 
@@ -32,7 +31,7 @@ pub(super) enum Pause {
     Began(Duration),
     /// The wait for this row goes on: read again after this pause, twice the last one up to [`PAUSE_MAX`].
     Continued(Duration),
-    /// The row's commit has been missing for [`TIMEOUT`]: stop waiting.
+    /// The row's commit has been missing for the timeout: stop waiting.
     TimedOut,
 }
 
@@ -44,6 +43,13 @@ struct Waiting {
 }
 
 impl Invisible {
+    pub(super) fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            waiting: None,
+        }
+    }
+
     /// A read found every commit it needed: any wait is over.
     pub(super) fn visible(&mut self) {
         self.waiting = None;
@@ -63,7 +69,7 @@ impl Invisible {
                 return Pause::Began(PAUSE_MIN);
             }
         };
-        if now.saturating_duration_since(waiting.since) >= TIMEOUT {
+        if now.saturating_duration_since(waiting.since) >= self.timeout {
             self.waiting = None;
             return Pause::TimedOut;
         }
@@ -79,6 +85,8 @@ mod tests {
 
     use super::*;
 
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
     fn at(n: u64) -> position::Position {
         position::Position::new(n).unwrap()
     }
@@ -86,7 +94,7 @@ mod tests {
     #[test]
     fn pauses_double_up_to_the_longest() {
         let now = Instant::now();
-        let mut invisible = Invisible::default();
+        let mut invisible = Invisible::new(TIMEOUT);
 
         assert_eq!(invisible.missing(at(5), now), Pause::Began(PAUSE_MIN));
         let pauses: Vec<Pause> = (0..7).map(|_| invisible.missing(at(5), now)).collect();
@@ -102,7 +110,7 @@ mod tests {
     #[test]
     fn another_row_begins_a_new_wait() {
         let now = Instant::now();
-        let mut invisible = Invisible::default();
+        let mut invisible = Invisible::new(TIMEOUT);
         invisible.missing(at(5), now);
         invisible.missing(at(5), now);
 
@@ -115,7 +123,7 @@ mod tests {
     #[test]
     fn a_visible_page_ends_the_wait() {
         let now = Instant::now();
-        let mut invisible = Invisible::default();
+        let mut invisible = Invisible::new(TIMEOUT);
         invisible.missing(at(5), now);
 
         invisible.visible();
@@ -129,7 +137,7 @@ mod tests {
     #[test]
     fn a_commit_missing_for_the_timeout_stops_the_wait() {
         let now = Instant::now();
-        let mut invisible = Invisible::default();
+        let mut invisible = Invisible::new(TIMEOUT);
         invisible.missing(at(5), now);
 
         assert!(matches!(
@@ -149,7 +157,7 @@ mod tests {
         #[test]
         fn pauses_stay_in_bounds(steps in prop::collection::vec((0..3_u64, 0..4_000_u64), 1..60)) {
             let start = Instant::now();
-            let mut invisible = Invisible::default();
+            let mut invisible = Invisible::new(TIMEOUT);
             let mut began: Option<(u64, Instant)> = None;
             let mut now = start;
             for (row, advance) in steps {

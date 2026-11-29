@@ -22,6 +22,7 @@ pub(super) struct Setup {
     pub(super) acquire_interval: Duration,
     pub(super) retry_interval: Duration,
     pub(super) max_idle: Duration,
+    pub(super) missing_commit_timeout: Duration,
     /// The fewest connections the store's pool must allow.
     pub(super) pool_needs: u32,
     pub(super) replica: Option<replica::Replica>,

@@ -455,6 +455,48 @@ async fn a_log_row_whose_commit_vanished_without_a_deletion_is_corrupt() -> Resu
     f.finish().await
 }
 
+/// A shorter missing-commit timeout ends the wait for a commit that is gone for good sooner than the
+/// default 10 s.
+#[tokio::test]
+async fn the_missing_commit_timeout_bounds_the_wait() -> Result<()> {
+    let f = Fixture::new(pges_postgres::store::Outbox::Enabled).await?;
+    deleted_mid_log(&f).await?;
+    sqlx::query(
+        "DELETE FROM es.commits
+         WHERE commit_id = (SELECT commit_id FROM es.log WHERE last_position = 5)",
+    )
+    .execute(&f.pool)
+    .await?;
+
+    let started = tokio::time::Instant::now();
+    let error = common::Running::spawn(
+        f.store
+            .subscription(subscription_name!("bounded"))
+            .all_categories()
+            .lease(interval!(400 ms))
+            .acquire_interval(interval!(20 ms))
+            .retry_interval(interval!(20 ms))
+            .waker(recheck::Recheck::every(interval!(5 ms)))
+            .missing_commit_timeout(interval!(100 ms))
+            .run_pg(Recorder::new("bounded")),
+    )
+    .stopped()
+    .await?;
+    let waited = started.elapsed();
+
+    assert!(
+        matches!(
+            error,
+            subscription::SubscribeError::Corrupt { position, .. }
+                if position == pges_testing::position(5)
+        ),
+        "{error:?}"
+    );
+    assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+
+    f.finish().await
+}
+
 #[derive(Debug, Clone)]
 enum Op {
     /// An append of `events` events to stream `stream` of a category: jobs, orders, parts, or tasks, which

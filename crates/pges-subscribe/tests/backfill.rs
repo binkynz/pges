@@ -787,6 +787,42 @@ async fn scans_of_commits(f: &Fixture, category: &str) -> Result<i64> {
     }
 }
 
+/// A backfill waits for a log row's missing commit for its missing-commit timeout, then fails `Corrupt`.
+#[tokio::test]
+async fn the_missing_commit_timeout_bounds_a_backfills_wait() -> Result<()> {
+    let f = Fixture::new(pges_postgres::store::Outbox::Disabled).await?;
+    write(&f, 1, 1).await?;
+    let until = common::head(&f.pool).await?;
+    sqlx::query(
+        "DELETE FROM es.commits
+         WHERE commit_id = (SELECT commit_id FROM es.log WHERE last_position = 1)",
+    )
+    .execute(&f.pool)
+    .await?;
+
+    let started = tokio::time::Instant::now();
+    let error = f
+        .store
+        .backfill(subscription_name!("bounded"), pges_testing::position(until))
+        .categories(non_empty![category!("jobs"), category!("orders")])
+        .missing_commit_timeout(interval!(100 ms))
+        .run_pg(Recorder::new("bounded"))
+        .await
+        .unwrap_err();
+    let waited = started.elapsed();
+
+    assert!(
+        matches!(
+            error,
+            backfill::BackfillError::Corrupt { position, .. } if position == pges_testing::position(1)
+        ),
+        "{error:?}"
+    );
+    assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+
+    f.finish().await
+}
+
 /// Appends `streams` streams in each of jobs, orders and parts, `commits` single and double event commits
 /// each, interleaved, and sequences them. Returns the streams.
 async fn write(f: &Fixture, streams: usize, commits: u32) -> Result<Vec<(Cat, stream::StreamId)>> {

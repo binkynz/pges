@@ -946,6 +946,8 @@ let handle = store.subscription(subscription_name!("jobs-board.v3"))
     .retry_interval(interval!(1 s))                 // pause after a database or waker error; default 1 s
     .max_idle(interval!(30 s))                      // read the log at least this often while caught up,
                                                     // whatever the waker; default 30 s
+    .missing_commit_timeout(interval!(10 s))        // how long a log row's commit may stay missing
+                                                    // before Corrupt; default 10 s
     .replica(replica::Replica::new(replica_pool).fallback(interval!(5 s), limit.clone()))
                                                     // optional: read pages from a streaming replica;
                                                     // or .replica(pool): no fallback
@@ -1055,8 +1057,8 @@ pub enum SystemEvent {                     // type names starting with $; pges_c
 `Builder<S>` tracks the scope (`NoScope`, `Listed`, `AllCategories`): `run` and `run_pg` exist only once
 categories are chosen, and listed categories and `all_categories()` cannot be combined; neither compiles.
 The first `.categories(..)` takes a `NonEmpty<CategoryName>`, later ones any iterator. `sharded` takes
-`Shards`, `batch_size` a `NonZeroU32`, and `lease`, `acquire_interval`, `retry_interval` and `max_idle` an
-`Interval`.
+`Shards`, `batch_size` a `NonZeroU32`, and `lease`, `acquire_interval`, `retry_interval`, `max_idle` and
+`missing_commit_timeout` an `Interval`.
 
 - Reads follow schema.md (Read a category from a cursor): `H` first, then each category up to `H`, merged
   at the cut. Batches are in position order, and no event of the subscribed categories is skipped or
@@ -1123,8 +1125,8 @@ The first `.categories(..)` takes a `NonEmpty<CategoryName>`, later ones any ite
   builder with neither has no `run`. A cursor behind any category's horizon fails with
   `CursorBeforeHorizon`. A deleted stream's log rows are skipped; a log row whose commit is missing for
   any other reason, with no horizon past the cursor, is read again until the commit is visible, and fails
-  with `Corrupt` after 10 s (schema.md, Missing commits). Wakers get an empty
-  `known.categories()`, which means the whole store.
+  with `Corrupt` after `missing_commit_timeout` (default 10 s; schema.md, Missing commits). Wakers get an
+  empty `known.categories()`, which means the whole store.
 - `.sharded(n)`: `n` shards (1 to 1024) by the stream id's hash (schema.md, Sharded reads), each with its own
   cursor, lease and fence. Order holds within a stream only; a handler sees no order between streams of
   different shards. Instances share the shards by themselves: each takes at most `ceil(n / live instances)`,
@@ -1235,6 +1237,7 @@ let finished = store
     .batch_size(const { NonZeroU32::new(1000).unwrap() })   // commits per category per page; default 1000
     .on_unknown(OnUnknown::Fail)              // default Fail
     .on_error(subscription::RetryPolicy::default())
+    .missing_commit_timeout(interval!(10 s))  // a missing commit fails Corrupt after this; default 10 s
     .run_pg(AssigneeBackfill)                 // H: PgHandler + Clone; one clone per lane
     .await?;                                  // backfill::Finished { until, events }
 
