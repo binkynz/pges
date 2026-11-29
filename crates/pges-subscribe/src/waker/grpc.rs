@@ -245,7 +245,7 @@ impl Default for GrpcConfig {
             connect_timeout: pges_core::interval!(5 s),
             keepalive_interval: pges_core::interval!(10 s),
             keepalive_timeout: pges_core::interval!(20 s),
-            unreachable_after: Duration::from_secs(30),
+            unreachable_after: DEFAULT_UNREACHABLE_AFTER,
             #[cfg(feature = "wake-grpc-tls")]
             tls: ClientTls::system_roots(),
         }
@@ -413,6 +413,10 @@ pub enum Rejection {
     /// The server sent a position above [`position::Position::MAX`], which no sequencer sends.
     Protocol,
 }
+
+/// The default [`GrpcConfig::unreachable_after`]: three times the default `lease_ttl` of 10 s, so a sequencer
+/// handover after a crash does not count as unreachable.
+const DEFAULT_UNREACHABLE_AFTER: Duration = Duration::from_secs(30);
 
 /// Whether `https` endpoints are supported.
 const TLS: bool = cfg!(feature = "wake-grpc-tls");
