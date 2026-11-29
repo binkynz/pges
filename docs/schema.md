@@ -1026,8 +1026,11 @@ consistent point stored as the token (`crates/pges-sequencer/sql/logical/store_i
   `SlotLost::Ahead` (token `0/0`) if the stores hold any commit, and `resequence` recovers; with no commit it
   streams from the slot. Until 2026-11-27 it streamed in either case, and commits from that creation window
   were skipped.
-- Token: `source = 'logical'`; `source_token` is the end LSN of the last transaction of the batch, 8 bytes
-  big-endian; empty means none. `open` drops every transaction that ends at or below it.
+- Token: `source = 'logical'`; `source_token` is a format byte, then the end LSN of the last transaction of
+  the batch, 8 bytes big-endian (format 1, 9 bytes); empty means none. `open` drops every transaction that
+  ends at or below it. A format never changes: a new one gets a new first byte, and the release that writes
+  it first raises the shared scope's `min_compatible`, so an older release refuses to lead rather than read
+  it. A token of a format the release does not know fails `open` with `SourceError::Invalid`.
 - A transaction is handed out only once it is visible on the primary
   (`crates/pges-sequencer/sql/logical/running.sql`, on the sequencer's pool, outside the batch transaction).
   Decoding sends a commit once it is flushed, or with `synchronized_standby_slots` once those standbys
@@ -1134,7 +1137,7 @@ the same replication connection afterwards.
 (`crates/pges-sequencer/sql/resequence/record_ranges.sql`); then
 `crates/pges-sequencer/sql/transaction/synchronous_commit.sql` and
 `crates/pges-sequencer/sql/resequence/finish.sql`, which stores the token (`source = 'logical'`, the
-consistent point as 8 bytes big-endian), clears `halted` and releases the lease; then COMMIT.
+consistent point as a format-1 token), clears `halted` and releases the lease; then COMMIT.
 
 - The snapshot splits commits exactly: everything committed before the consistent point is visible to the
   search, and everything after it is streamed by the new slot. While `halted` is set and the lease is held,

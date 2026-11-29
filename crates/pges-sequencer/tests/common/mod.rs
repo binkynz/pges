@@ -340,6 +340,21 @@ pub fn logical_config() -> logical::LogicalConfig {
     config
 }
 
+/// The logical source's stored token for `lsn`: format 1, then the LSN, big-endian.
+pub fn logical_token(lsn: pges_core::lsn::Lsn) -> Vec<u8> {
+    let mut token = vec![1];
+    token.extend_from_slice(&lsn.get().to_be_bytes());
+    token
+}
+
+/// The LSN in a stored logical token; panics unless the token is format 1.
+pub fn token_lsn(token: &[u8]) -> pges_core::lsn::Lsn {
+    let [1, lsn @ ..] = token else {
+        panic!("not a format-1 logical token: {token:?}");
+    };
+    pges_core::lsn::Lsn::new(u64::from_be_bytes(lsn.try_into().unwrap()))
+}
+
 /// The appenders' pool. Decoding only sees flushed WAL, and the test server runs with
 /// `synchronous_commit = off`, so appends flush their commits to keep the logical source's latency low.
 async fn writers(db: &pges_testing::TestDb) -> Result<PgPool> {

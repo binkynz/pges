@@ -103,7 +103,7 @@ async fn a_new_slot_stores_its_consistent_point_and_a_missing_token_halts_only_w
     // A source that read no token before another process (a bootstrap) stored one reads it again, so it
     // opens although a store holds a commit.
     sqlx::query("UPDATE pges.sequencer SET source = 'logical', source_token = $1")
-        .bind(confirmed.get().to_be_bytes().to_vec())
+        .bind(common::logical_token(confirmed))
         .execute(&f.pool)
         .await?;
     let mut late = f.logical_source(f.pool.clone())?;
@@ -287,7 +287,7 @@ async fn stored_token(pool: &PgPool) -> Result<Option<lsn::Lsn>> {
         .await?;
     Ok(token
         .filter(|token| !token.is_empty())
-        .map(|token| lsn::Lsn::new(u64::from_be_bytes(token.try_into().unwrap()))))
+        .map(|token| common::token_lsn(&token)))
 }
 
 async fn clear_token(pool: &PgPool) -> Result<()> {

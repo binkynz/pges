@@ -125,7 +125,7 @@ async fn restarts_resume_from_the_token_without_gaps_or_duplicates() -> Result<(
     let token = stored_token(&f.pool)
         .await?
         .context("no token after a graceful stop")?;
-    assert_eq!(token.len(), 8);
+    assert_eq!(token.len(), 9);
 
     // This one never stores a token while it runs, and crashes after its log rows committed.
     let mut lazy = common::fast();
@@ -186,7 +186,7 @@ async fn the_slot_is_confirmed_up_to_the_token_and_past_idle_wal() -> Result<()>
     f.append(Target::Job(stream::StreamId::new_v7()), 1).await?;
     common::wait_sequenced(&f.pool, 1).await?;
     let token = wait_for_token(&f.pool, |stored| !stored.is_empty()).await?;
-    let token = u64::from_be_bytes(token.try_into().unwrap());
+    let token = common::token_lsn(&token).get();
     wait_confirmed(&f.pool, &slot, token).await?;
 
     // WAL the publication does not carry: the slot moves past it once the source is idle.
@@ -211,7 +211,7 @@ async fn the_slot_is_confirmed_up_to_the_token_and_past_idle_wal() -> Result<()>
     // the token and resumes instead of halting with `SlotLost::Ahead`.
     running.stop().await?;
     let token = stored_token(&f.pool).await?.context("no token")?;
-    let token = u64::from_be_bytes(token.try_into().unwrap());
+    let token = common::token_lsn(&token).get();
     let confirmed = confirmed_flush(&f.pool, &slot).await?;
     assert!(
         confirmed <= token,

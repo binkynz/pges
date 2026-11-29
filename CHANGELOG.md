@@ -126,6 +126,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   `Default::default()` and their fields: `v1::WatchRequest { store_id }` ->
   `v1::WatchRequest::new(store)`, `v1::StatusRequest {}` -> `v1::StatusRequest::default()`. A `match` on
   `v1::SequencerState` needs a wildcard arm. The crate docs state the wire compatibility rule.
+- The logical source's stored token starts with a format byte (format 1: the byte, then the end LSN,
+  big-endian), so a later release can change the format without being misread. A 0.1 token (8 bytes, no
+  format byte) fails `open` with `SourceError::Invalid`; there is no upgrade from 0.1.
 ### Removed
 
 - The `From<sqlx::Error>` impls of the operation error enums: `AppendError`, `ReadError`, `LoadError`,

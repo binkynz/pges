@@ -548,7 +548,7 @@ async fn check_cleared(f: &Fixture, resequenced: &logical::Resequenced) -> Resul
     assert_eq!(source.as_deref(), Some("logical"));
     assert_eq!(
         token,
-        Some(resequenced.consistent_point.get().to_be_bytes().to_vec())
+        Some(common::logical_token(resequenced.consistent_point))
     );
     assert_eq!(resequenced.slot.as_str(), f.slot().await?);
     let invalidated: Option<String> = sqlx::query_scalar(

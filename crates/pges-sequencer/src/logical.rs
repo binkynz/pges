@@ -38,8 +38,11 @@ mod streaming;
 ///   transaction is no longer running in a new snapshot, checking after 1 ms, then doubling up to 50 ms, and
 ///   keeps sending status updates. Transactions keep their WAL order, so one writer's wait holds back the
 ///   ones after it. The wait ends when the writer's does; it logs a warning every 10 s.
-/// - The token is the end LSN of the last transaction of a batch (eight bytes, big-endian). Opening from a
-///   token drops every transaction that ends at or below it. [`Source::ack`](source::Source::ack) confirms
+/// - The token is the end LSN of the last transaction of a batch, after a format byte (format 1: nine bytes,
+///   the byte then the LSN big-endian). A token of a format this release does not know fails
+///   [`Source::open`](source::Source::open) with [`source::SourceError::Invalid`]; a release that writes a
+///   new format raises the shared scope's `min_compatible` first. Opening from a token drops every
+///   transaction that ends at or below it. [`Source::ack`](source::Source::ack) confirms
 ///   the token to the slot, so the server can release the WAL before it. Nothing else confirms the slot:
 ///   it is never confirmed past a token stored in `pges.sequencer`.
 /// - While idle, with nothing buffered, it hands out the WAL position of the server's keepalives as the
