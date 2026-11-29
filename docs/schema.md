@@ -131,7 +131,7 @@ The `migrate` rustdoc covers the API and its errors.
   `UPDATE` on `pges.scopes` can take it. Before that table exists, the advisory lock `hashtext('pges.migrate')`
   stands in for it.
 - The runner tries the lock and never waits in the server. It sleeps between tries, for at most
-  `MigrateConfig::lock_wait` in all (60 s by default). Then it fails with `MigrateError::LockTimeout`, naming
+  `MigrateConfig::lock_wait` in all. Then it fails with `MigrateError::LockTimeout`, naming
   the holder.
 - A run that finds every migration applied takes no lock.
 - Each migration's transaction sets `lock_timeout = '1s'` and `TimeZone = 'UTC'`. A statement that waits
@@ -181,8 +181,7 @@ cannot change what they call. None is `SECURITY DEFINER`, so each runs with its 
 From the 0.2.0 release on, the shared and store `0001_init.sql` and `opt_outbox.sql` are never edited again.
 Every later schema change is a new migration (`0002_<name>.sql`, or the next outbox migration). An edit would
 fail every existing database with `ChecksumMismatch`. `crates/pges-postgres/tests/released.rs` pins each
-released checksum. A database created by 0.1.x fails with `ChecksumMismatch` for scope `pges` and must be
-recreated.
+released checksum. [From 0.1](operations.md#from-01) covers databases created by 0.1.x.
 
 Releases change the schema by expand and contract. A new migration keeps the previous release working. Its
 `min_compatible` stays at or below the newest released version of its scope until a later release contracts.
@@ -284,7 +283,7 @@ session: `pg_try_advisory_lock(hashtext('pges.maintain.' || store))`. These are 
 
 - The lock is tried, never waited for in the server. Between tries the operation returns its connection to the
   pool, so waiting operations cannot drain the store's pool.
-- After its lock wait (`Admin::with_lock_wait`, 60 s by default) the operation fails with its error's
+- After its lock wait (`Admin::with_lock_wait`) the operation fails with its error's
   `LockTimeout` variant, naming the holder.
 - With the lock, the session sets `TimeZone = 'UTC'`, `lock_timeout = '1s'` and `jit = off`.
 - DDL that times out on a lock (55P03) is retried with backoff, up to 8 attempts.
@@ -389,9 +388,10 @@ first refusal stops the category:
    after every commit of the leaf ended. The scan returns the leaf's horizon and the first position that
    stays. It also returns whether every commit of the leaf has a log row, and the next scan start. A leaf
    with an unsequenced commit is refused as `NotSequenced`.
-2. **Policy.** Window refuses a leaf while a stream with commits in it is not deleted and had a commit within
-   `keep` (`LiveStreams`). SnapshotAndTruncate refuses a leaf while a stream in it has no snapshot at or above
-   its last version in the leaf (`MissingSnapshots`). A refusal names at most `REPORTED_STREAMS` (100) streams.
+2. **Policy.** Window refuses a leaf with `LiveStreams` while a stream with commits in it is not deleted and
+   had a commit within `keep`. SnapshotAndTruncate refuses a leaf with `MissingSnapshots` while a stream in it
+   has no snapshot at or above its last version in the leaf. A refusal names at most `REPORTED_STREAMS`
+   (100) streams.
 3. **Floors.** Each stream's floor is raised to its last version in the leaf. This runs in transactions of
    1000 streams, locking rows in stream id order as `append_many` does, so the two cannot deadlock.
 4. **Horizon.** The category's horizon is raised to the scan's horizon. Its start position is raised to the
