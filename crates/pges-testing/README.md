@@ -1,28 +1,16 @@
 # pges-testing
 
-Test support for pges, an event store on PostgreSQL 18+. It is for the pges crates' own tests and for
-applications that test against a real server.
+Test support for pges, an event store on PostgreSQL 18+. It serves the pges crates' own tests and applications
+that test against a real server. It finds a PostgreSQL 18 server with logical replication, from
+`PGES_TEST_DATABASE_URL`, the local cluster of `nix develop -c pg-up`, or a reusable Docker container.
+`TestDb::new` gives each test its own database, cloned from a migrated template, and drops it when the test
+fails. It also has fixtures, a fault-injection proxy, Toxiproxy, a primary with a streaming replica, a cancellation
+harness, and a checker for SQL statements. It is not part of the
+[`pges`](https://docs.rs/pges) facade; add it as a dev-dependency.
 
-- It finds PostgreSQL 18 with logical replication: `PGES_TEST_DATABASE_URL`, the local cluster from
-  `nix develop -c pg-up`, or a reusable Docker container, in that order. `PGES_TEST_BACKEND=docker|local`
-  forces one.
-- `TestDb::new` gives each test its own database, cloned in milliseconds from a migrated template. A
-  `TestDb` dropped without `cleanup`, as in a test that failed, drops its database and replication slots,
-  and the first `TestDb::new` of a process drops test databases more than an hour old, left by killed
-  processes.
-- `create_store` (with `definition`, a small store definition), `register_category` and
-  `create_log_partition` set up fixtures; `position` and `version` build ids from test numbers.
-- `proxy::Proxy` sits between a test and the server, and can drop connections or hold traffic one way.
-- `toxiproxy::ToxicProxy` puts Toxiproxy (in Docker) between a test and the server, for latency, resets and
-  connections cut after some bytes.
-- `statement` checks a crate's SQL statement registry against PostgreSQL 18: parameter and column types,
-  DDL, the `sql/` files, and that no SQL bypasses the registry.
-- `replica::Pair` starts a private primary with a streaming hot standby (two Docker containers, or two
-  local clusters with the `pg-up` backend), whose replay can be paused, for tests of replica reads.
+## Features
 
-It is not part of the [`pges`](https://docs.rs/pges) facade; add it as a dev-dependency.
-
-Features: `tls` adds `tls::Pki`, throwaway certificates for TLS tests (rcgen).
+- `tls`: `tls::Pki`, throwaway certificates for TLS tests (rcgen).
 
 ## Example
 
@@ -43,4 +31,4 @@ async fn a_store_opens() -> anyhow::Result<()> {
 }
 ```
 
-Docs: <https://docs.rs/pges-testing>.
+Reference: <https://docs.rs/pges-testing>.

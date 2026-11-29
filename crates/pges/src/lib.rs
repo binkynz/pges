@@ -167,6 +167,68 @@
 //! example once an hour. [`postgres::admin::Admin::apply_retention`] drops what each category's
 //! [`Retention`](postgres::retention::Retention) no longer keeps.
 //!
+//! # Commands
+//!
+//! [`Store::handle`](postgres::store::Store::handle) handles a command: it loads the aggregate, calls
+//! `decide` with its state, and appends the events `decide` returns at the version it loaded. When another
+//! append to the stream commits in between, it loads and decides again. `decide` rejects a command by
+//! returning an error; nothing is appended then. The [`command`](postgres::command) module has the rules.
+//!
+//! ```no_run
+//! # #[cfg(feature = "derive")]
+//! # mod example {
+//! use pges::core::{aggregate, commit, stream};
+//! use pges::postgres::{command, store};
+//!
+//! #[derive(Debug, pges::Event)]
+//! #[event(category = "accounts")]
+//! enum AccountEvent {
+//!     #[event(name = "account.deposited")]
+//!     Deposited { amount: u64 },
+//!     #[event(name = "account.withdrawn")]
+//!     Withdrawn { amount: u64 },
+//! }
+//!
+//! #[derive(Default)]
+//! struct Account {
+//!     balance: u64,
+//! }
+//!
+//! impl aggregate::Aggregate for Account {
+//!     type Event = AccountEvent;
+//!
+//!     fn apply(&mut self, event: &AccountEvent) {
+//!         match event {
+//!             AccountEvent::Deposited { amount } => self.balance += amount,
+//!             AccountEvent::Withdrawn { amount } => self.balance -= amount,
+//!         }
+//!     }
+//! }
+//!
+//! #[derive(Debug)]
+//! struct InsufficientFunds;
+//!
+//! /// `commit_id` is generated once per command, so running the command again after an unknown outcome
+//! /// returns the first run's commit instead of withdrawing twice.
+//! async fn withdraw(
+//!     store: &store::Store,
+//!     account: stream::StreamId,
+//!     amount: u64,
+//!     commit_id: commit::CommitId,
+//! ) -> Result<command::Handled<AccountEvent>, command::HandleError<InsufficientFunds>> {
+//!     store
+//!         .handle(account, |account: &Account| {
+//!             if account.balance < amount {
+//!                 return Err(InsufficientFunds);
+//!             }
+//!             Ok(vec![AccountEvent::Withdrawn { amount }])
+//!         })
+//!         .commit_id(commit_id)
+//!         .await
+//! }
+//! # }
+//! ```
+//!
 //! # Sequencer
 //!
 //! Appends become visible to subscriptions once the sequencer has written them to the store's log. Run it

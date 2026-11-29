@@ -1,16 +1,18 @@
-//! Test support for pges.
+#![doc = include_str!("../README.md")]
 //!
-//! - [`server`] finds a PostgreSQL 18 server with logical replication enabled: `PGES_TEST_DATABASE_URL`, the
-//!   local cluster from `pg-up` in the Nix dev shell, or a reusable Docker container started through
-//!   testcontainers, in that order. `PGES_TEST_BACKEND=docker|local` forces one.
-//! - [`TestDb::new`] gives each test its own database, cloned from a template that already has the shared
-//!   `pges` migration applied. Cloning a template is a file copy, so it takes milliseconds. A failed test
-//!   leaves nothing behind: dropping a [`TestDb`] that was not cleaned up drops its database and slots.
+//! ## Contents
+//!
+//! - [`server`] finds the server: `PGES_TEST_DATABASE_URL`, the local cluster from `pg-up`, or a Docker
+//!   container started through testcontainers, in that order. `PGES_TEST_BACKEND=docker|local` forces one.
+//!   The container survives the test process and the next run reuses it; remove it with
+//!   `docker rm -f pges-test-pg18`.
+//! - [`TestDb::new`] gives each test its own database, cloned from a template that has the shared `pges`
+//!   migration applied. Dropping a [`TestDb`] that was not cleaned up drops its database and slots.
 //! - [`create_store`] creates a store with the migration runner of `pges-postgres`. [`register_category`] and
-//!   [`create_log_partition`] create partitions with the statements `Admin` runs, but also in the past, so
-//!   tests can have data in leaves retention would drop.
-//! - [`proxy::Proxy`] sits between a test and the server and can drop every connection, hold traffic one
-//!   way, or refuse new connections, to test what happens when a connection or a response is lost.
+//!   [`create_log_partition`] create partitions with the statements `Admin` runs, also in the past, so tests
+//!   can have data in leaves retention would drop.
+//! - [`proxy::Proxy`] sits between a test and the server. It can drop every connection, hold traffic one
+//!   way, or refuse new connections.
 //! - [`toxiproxy::ToxicProxy`] puts Toxiproxy (in Docker) between a test and the server, for latency, resets
 //!   and connections cut after some bytes.
 //! - [`replica::Pair`] starts a private primary with a streaming hot standby, for replica reads.
@@ -19,9 +21,6 @@
 //! - `tls::Pki` (feature `tls`) generates a CA, server and client certificates for TLS tests.
 //! - [`statement`] checks a crate's statement registry: files, parameter and column types, DDL, and that no
 //!   SQL bypasses it.
-//!
-//! The container is started with `ReuseDirective::Always` under a fixed name, so it survives the test process
-//! and the next run reuses it. Remove it with `docker rm -f pges-test-pg18`.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 
@@ -34,10 +33,6 @@ pub mod statement;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod toxiproxy;
-
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-struct ReadmeDoctests;
 
 use std::num::NonZeroU16;
 

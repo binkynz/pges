@@ -1,42 +1,9 @@
 //! `pges-sequencer`: runs a [`Sequencer`](pges_sequencer::sequencer::Sequencer) for one database until
-//! SIGINT or SIGTERM, then finishes its batch, stores its token and releases the lease. A second SIGINT or
-//! SIGTERM during that shutdown exits at once, with status 130 (SIGINT) or 143 (SIGTERM), without waiting
-//! for the release: the lease may be left to expire. It exits with status 1 when the sequencer stops on an
-//! error (`Status::Halted`). A panic in the run ends the process with Rust's status 101 and the run as
-//! `Status::Abandoned`: the lease is not released, and a standby takes over once it expires.
+//! SIGINT or SIGTERM, and has the `migrate`, `bootstrap` and `resequence` subcommands.
 //!
-//! `pges-sequencer migrate` migrates the shared schema and every store (`migrate::run_all`), then prints one
-//! line per migration scope to stdout: its schema version, `min_compatible`, this release's newest migration,
-//! its state and its pending migrations. With `--status` it only prints them (`migrate::status`). It exits 0
-//! when every scope is current or ahead of this release, and 1 otherwise or on an error. Run it as the owner
-//! of the schema `pges`, before a release that needs the new schema starts.
-//!
-//! `pges-sequencer resequence` recovers a halted database (`LogicalSource::resequence`): stop every
-//! sequencer, run it, then start the sequencers again. It replaces the lost slot, sequences the commits the
-//! sequencers never saw, clears `pges.sequencer.halted` and exits 0, or exits 1 if it refused or failed.
-//!
-//! `pges-sequencer bootstrap` creates the logical source's publication and replication slot if they are
-//! missing, then exits (`LogicalSource::bootstrap`). Run it after the migrations and before writers start.
-//! With `--failover` the slot is created with `FAILOVER` (PostgreSQL 17+), so standbys with
-//! `sync_replication_slots` on keep a copy of it. On an existing slot, `bootstrap --failover` turns
-//! `FAILOVER` on and `bootstrap --no-failover` turns it off, with `ALTER_REPLICATION_SLOT`; stop the
-//! sequencers first, because a slot in use cannot be altered. Without either flag, an existing slot keeps
-//! its setting and a new slot is created without `FAILOVER`.
-//!
-//! With `--grpc-listen` (feature `watch-grpc`) it also serves the gRPC watch, `pges.watch.v1.Watch`, on that
-//! address while it runs; a standby answers `UNAVAILABLE`. A host name (`localhost:50051`) is resolved at
-//! start, and the watch is served on each of its addresses; an address the host does not have is skipped
-//! with a warning. If the gRPC server fails, the sequencer shuts down and the process exits with status 1.
-//! `--grpc-max-streams` caps the streams served at once (default 10 000). With `--grpc-tls-cert` and
-//! `--grpc-tls-key` (feature `watch-grpc-tls`) it serves over TLS; `--grpc-tls-client-ca` also requires
-//! client certificates signed by that CA. The files are read, and checked, before anything connects.
-//!
-//! Every option can also be set through the environment variable named in `--help`. Durations take a unit:
-//! `250ms`, `10s`, `1m`, `2h`; each is at most 30 days, and every one except `--token-interval` at least
-//! 1 ms. An invalid option, or an option of the other source (`--slot`, `--replication-url`, `--failover`,
-//! `--no-failover` or `PGES_FAILOVER` with `--source outbox`; `--recheck-interval` with `--source logical`),
-//! exits with status 2 before anything connects. Logs go to stderr; `RUST_LOG` filters them (default
-//! `info`).
+//! `pges-sequencer --help` lists every option and its environment variable. The operations guide documents
+//! the subcommands, exit codes and signals:
+//! <https://github.com/binkynz/pges/blob/main/docs/operations.md#the-sequencer-binary>.
 
 mod arg;
 #[cfg(feature = "source-logical")]

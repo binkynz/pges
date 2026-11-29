@@ -1,24 +1,11 @@
-//! `#[derive(Event)]` for pges, an event store on PostgreSQL 18+.
+#![doc = include_str!("../README.md")]
 //!
-//! The derive implements [`pges_core::event::Event`] for an enum with one variant per event type. See
-//! [`macro@Event`] for the attributes, the upcaster signature and the compile-time checks.
-//!
-//! The generated code names `pges-core` by absolute path, found in the calling crate's `Cargo.toml`: through
-//! the `pges` facade (`::pges::core`) when the crate depends on it, else `pges-core` itself (`::pges_core`),
-//! each under whatever name the crate gives it. The crate needs no other import than the derive itself. A
-//! crate that reaches `pges-core` some other way, such as a re-export of its own, names the path with
-//! `#[event(crate = "...")]`.
-//!
-//! [`pges_core::event::Event`]: https://docs.rs/pges-core/latest/pges_core/event/trait.Event.html
+//! See [`macro@Event`] for the attributes, the upcaster signature and the compile-time checks.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod core_path;
 mod expand;
 mod input;
-
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-struct ReadmeDoctests;
 
 use proc_macro::TokenStream;
 
