@@ -1,24 +1,23 @@
 //! The logical replication source: commits decoded from the write-ahead log through a replication slot.
 
-use std::{
-    collections::{HashMap, VecDeque},
-    num::NonZeroUsize,
-    time::Duration,
-};
+use std::{num::NonZeroUsize, time::Duration};
 
 use sqlx::{PgConnection, PgPool};
 use tokio::time::Instant;
 
 use pges_core::{interval, lsn, position, store};
-use pges_postgres::{limit, sql::typed::Query as _};
-use pges_replication::{config, connection, error, name, pgoutput, stream};
+use pges_postgres::limit;
+use pges_replication::{config, connection, name, pgoutput, stream};
 
-use crate::{lease, sequencer, source, source_kind, sql::statement};
+use crate::{lease, sequencer, source, source_kind};
 
 mod decoder;
+mod pending;
 mod progress;
 mod resequence;
+mod route;
 mod slot;
+mod streaming;
 
 /// Sequences every store without the outbox option, in WAL commit order, from the publication `pges` through
 /// a logical replication slot (pgoutput, `streaming 'off'`).
@@ -83,29 +82,14 @@ mod slot;
 /// with `synchronous_commit = off` add up to `wal_writer_delay` to sequencing latency, because decoding sees
 /// only flushed WAL.
 pub struct LogicalSource {
-    pool: PgPool,
-    replication: config::Config,
     config: LogicalConfig,
-    slot: Option<name::SlotName>,
-    stream: Option<stream::ReplicationStream>,
-    relations: pgoutput::Relations,
-    routes: HashMap<String, Route>,
-    held: Option<stream::ReplicationMessage>,
-    open: Option<Transaction>,
-    buffer: VecDeque<Transaction>,
-    buffered: usize,
-    /// How many transactions at the front of `buffer` are visible on the primary.
-    visible: usize,
-    /// When `ready` began waiting for the front transaction to become visible, and when it last warned.
-    invisible: Option<Invisible>,
-    resume: lsn::Lsn,
-    delivered: lsn::Lsn,
-    acked: lsn::Lsn,
-    /// The newest WAL position up to which the stream carried nothing to sequence, seen while nothing was
-    /// buffered: the token of the next empty batch.
-    idle: lsn::Lsn,
-    idle_reported: Instant,
-    status_sent: Instant,
+    slot: slot::Slot,
+    streaming: streaming::Streaming,
+    decoder: decoder::Decoder,
+    /// A message waiting for the stores to be read again; taken in first by the next `ready`.
+    held: Option<pgoutput::Message>,
+    pending: pending::Pending,
+    progress: progress::Progress,
 }
 
 impl LogicalSource {
@@ -114,32 +98,20 @@ impl LogicalSource {
     /// checks it.
     pub fn new(pool: PgPool, replication: config::Config, config: LogicalConfig) -> Self {
         Self {
-            pool,
-            replication,
-            slot: config.slot.clone(),
+            slot: slot::Slot::new(pool, replication, config.slot.clone()),
             config,
-            stream: None,
-            relations: pgoutput::Relations::new(),
-            routes: HashMap::new(),
+            streaming: streaming::Streaming::new(),
+            decoder: decoder::Decoder::default(),
             held: None,
-            open: None,
-            buffer: VecDeque::new(),
-            buffered: 0,
-            visible: 0,
-            invisible: None,
-            resume: lsn::Lsn::ZERO,
-            delivered: lsn::Lsn::ZERO,
-            acked: lsn::Lsn::ZERO,
-            idle: lsn::Lsn::ZERO,
-            idle_reported: Instant::now(),
-            status_sent: Instant::now(),
+            pending: pending::Pending::default(),
+            progress: progress::Progress::new(None, Instant::now()),
         }
     }
 
     /// The slot this source streams from: [`LogicalConfig::slot`], or `pges_<oid>` once the source has been
     /// opened or bootstrapped.
     pub fn slot(&self) -> Option<&name::SlotName> {
-        self.slot.as_ref()
+        self.slot.name()
     }
 
     /// Creates the publication and the slot if they are missing, without streaming and without taking the
@@ -167,13 +139,8 @@ impl LogicalSource {
     /// Safe to run again. Run it before sequencers and writers start: run during a sequencer's first start, the
     /// sequencer can end the bootstrap's walsender before its check finishes. It needs the same grants as the source.
     pub async fn bootstrap(&mut self) -> Result<Bootstrap, source::SourceError> {
-        let prepared = self.prepare().await?;
-        if self.routes.values().any(|route| *route == Route::Skipped)
-            && !self
-                .routes
-                .values()
-                .any(|route| matches!(route, Route::Store(_)))
-        {
+        let prepared = self.slot.prepare(self.decoder.routes_mut()).await?;
+        if self.decoder.routes().only_outbox() {
             return Err(source::SourceError::Invalid(
                 "the database's stores use the outbox; the logical source needs no slot".to_owned(),
             ));
@@ -181,28 +148,39 @@ impl LogicalSource {
         if let Some(state) = prepared.existing {
             state.check(&prepared.slot, &prepared.database.name)?;
             // Without a token of its own, the check reads the stored one.
-            self.check_confirmed(&state, &prepared.slot, None).await?;
+            self.slot
+                .check_confirmed(&state, &prepared.slot, None, self.decoder.routes())
+                .await?;
             let failover = match self.config.failover {
                 SlotFailover::Set(failover) if failover != state.failover => failover,
                 _ => return Ok(Bootstrap::Exists),
             };
 
-            let mut replication = self.connect_checked(&prepared.database).await?;
+            let mut replication = self.slot.connect_checked(&prepared.database).await?;
             let altered = self
+                .slot
                 .alter_failover(&mut replication, &prepared.slot, failover)
                 .await;
             let _ = replication.close().await;
 
             return altered;
         }
-        if slot::stored_token(&self.pool).await?.is_some() {
+        if slot::stored_token(self.slot.pool()).await?.is_some() {
             return Err(halt(SlotLost::Missing {
                 slot: prepared.slot.to_string(),
             }));
         }
 
-        let mut replication = self.connect_checked(&prepared.database).await?;
-        let created = self.create_slot(&mut replication, &prepared.slot).await;
+        let mut replication = self.slot.connect_checked(&prepared.database).await?;
+        let created = self
+            .slot
+            .create(
+                &mut replication,
+                &prepared.slot,
+                self.config.failover,
+                self.decoder.routes(),
+            )
+            .await;
         let _ = replication.close().await;
 
         // Recorded like a sequencer's halt, so `resequence` can recover before any sequencer started.
@@ -212,7 +190,7 @@ impl LogicalSource {
                 Some(SlotLost::CommitsBeforeSlot { .. })
             )
         {
-            lease::halt_unleased(&self.pool, &lost.to_string()).await?;
+            lease::halt_unleased(self.slot.pool(), &lost.to_string()).await?;
         }
 
         created
@@ -263,17 +241,15 @@ impl source::Source for LogicalSource {
     async fn open(&mut self, token: Option<&[u8]>) -> Result<(), source::SourceError> {
         self.reset();
         let token = token.map(progress::decode_token).transpose()?.flatten();
-        self.resume = token.unwrap_or(lsn::Lsn::ZERO);
-        self.delivered = self.resume;
-        self.acked = self.resume;
-        self.idle = self.resume;
-        self.idle_reported = Instant::now();
+        self.progress = progress::Progress::new(token, Instant::now());
 
-        let prepared = self.prepare().await?;
+        let prepared = self.slot.prepare(self.decoder.routes_mut()).await?;
         let create = match &prepared.existing {
             Some(state) => {
                 state.check(&prepared.slot, &prepared.database.name)?;
-                self.check_confirmed(state, &prepared.slot, token).await?;
+                self.slot
+                    .check_confirmed(state, &prepared.slot, token, self.decoder.routes())
+                    .await?;
                 false
             }
             None if token.is_some() => {
@@ -284,25 +260,41 @@ impl source::Source for LogicalSource {
             None => true,
         };
 
-        let mut replication = self.connect_checked(&prepared.database).await?;
+        let mut replication = self.slot.connect_checked(&prepared.database).await?;
         if create {
-            self.create_slot(&mut replication, &prepared.slot).await?;
+            self.slot
+                .create(
+                    &mut replication,
+                    &prepared.slot,
+                    self.config.failover,
+                    self.decoder.routes(),
+                )
+                .await?;
         }
 
-        let stream = self.start(replication, &prepared.slot, token).await?;
-        self.stream = Some(stream);
-        self.status_sent = Instant::now();
+        let stream = self
+            .slot
+            .start(
+                replication,
+                &prepared.slot,
+                token,
+                self.config.start_timeout.get(),
+            )
+            .await?;
+        self.streaming.started(stream);
 
         Ok(())
     }
 
     async fn ready(&mut self) -> Result<(), source::SourceError> {
+        let interval = self.config.status_interval.get();
+
         loop {
-            let waiting = self.buffer.is_empty();
-            if !waiting && self.buffered >= self.config.read_ahead.get() {
+            let waiting = self.pending.is_empty();
+            if !waiting && self.pending.commits() >= self.config.read_ahead.get() {
                 return self.until_visible().await;
             }
-            if waiting && self.idle_due() {
+            if waiting && self.progress.idle_due(interval, Instant::now()) {
                 return Ok(());
             }
 
@@ -311,30 +303,27 @@ impl source::Source for LogicalSource {
                 None => {
                     // While transactions are buffered, read only what has already arrived.
                     let wait = if waiting {
-                        self.idle_wait()
+                        self.progress.idle_wait(interval, Instant::now())
                     } else {
                         Duration::ZERO
                     };
-                    let stream = self.stream()?;
-                    match tokio::time::timeout(wait, stream.next()).await {
-                        Ok(message) => message
-                            .map_err(transient)?
-                            .ok_or_else(|| transient_message("the server ended streaming"))?,
-                        Err(_) if waiting => {
+                    match self.streaming.receive(wait).await? {
+                        Some(stream::ReplicationMessage::XLogData(data)) => data.message,
+                        Some(stream::ReplicationMessage::Keepalive(keepalive)) => {
+                            self.note_idle(keepalive.wal_end);
+                            continue;
+                        }
+                        Some(_) => continue,
+                        None if waiting => {
                             self.heartbeat().await?;
                             continue;
                         }
-                        Err(_) => return self.until_visible().await,
+                        None => return self.until_visible().await,
                     }
                 }
             };
 
-            if let Handled::NeedsRoutes { message, schema } = self.handle(message).await? {
-                // Held until the stores are read: if this is cancelled, the next call handles it again.
-                self.held = Some(message);
-                self.refresh_routes().await?;
-                self.routes.entry(schema).or_insert(Route::Skipped);
-            }
+            self.take_in(message).await?;
         }
     }
 
@@ -345,87 +334,52 @@ impl source::Source for LogicalSource {
     ) -> Result<source::SourceBatch, source::SourceError> {
         self.heartbeat().await?;
 
-        // Recorded only while nothing was buffered, so every buffered transaction ends after it.
-        if self.idle > self.delivered {
-            self.delivered = self.idle;
-            self.idle_reported = Instant::now();
-        }
-        let mut commits = Vec::new();
-        while self.visible > 0
-            && let Some(front) = self.buffer.front()
-        {
-            if !commits.is_empty() && commits.len() + front.commits.len() > limit.get() {
-                break;
-            }
-            let Some(transaction) = self.buffer.pop_front() else {
-                break;
-            };
-            self.visible -= 1;
-            self.buffered -= transaction.commits.len();
-            commits.extend(transaction.commits);
-            self.delivered = self.delivered.max(transaction.end);
+        self.progress.begin_batch(Instant::now());
+        let taken = self.pending.take(limit);
+        if let Some(end) = taken.end {
+            self.progress.deliver(end);
         }
 
         Ok(source::SourceBatch::new(
-            commits,
-            progress::encode_token(self.delivered),
+            taken.commits,
+            self.progress.token(),
         ))
     }
 
     async fn ack(&mut self, token: &[u8]) -> Result<(), source::SourceError> {
-        let Some(acked) = progress::decode_token(token)? else {
+        let Some(confirm) = self.progress.ack(token)? else {
             return Ok(());
         };
-        self.acked = self.acked.max(acked);
 
-        if let Some(stream) = &mut self.stream {
-            stream.confirm(self.acked).await.map_err(transient)?;
-            self.status_sent = Instant::now();
-        }
-
-        Ok(())
+        self.streaming.confirm(confirm).await
     }
 
     async fn keep_alive(&mut self) -> Result<(), source::SourceError> {
-        if self.stream.is_none() {
-            return Ok(());
-        }
-
-        loop {
-            tokio::time::sleep_until(self.status_sent + self.config.status_interval.get()).await;
-            self.heartbeat().await?;
-        }
+        self.streaming
+            .keep_alive(self.config.status_interval.get())
+            .await
     }
 
     /// Ends streaming (`CopyDone`) and closes the replication connection, so the walsender lets go of the
     /// slot at once instead of after `wal_sender_timeout`. A server that does not answer within a second
     /// is left to notice the closed socket.
     async fn close(&mut self) {
-        let Some(stream) = self.stream.take() else {
+        let Some(stream) = self.streaming.take() else {
             return;
         };
         self.reset();
 
-        let stopped = tokio::time::timeout(CLOSE_TIMEOUT, async {
-            let connection = stream.stop().await.map_err(transient)?;
-            connection.close().await.map_err(transient)
-        })
-        .await;
-        match stopped {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::debug!(%error, "closing the replication stream failed"),
-            Err(_) => tracing::debug!("closing the replication stream timed out"),
-        }
+        streaming::stop(stream).await;
     }
 }
 
 impl std::fmt::Debug for LogicalSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LogicalSource")
-            .field("slot", &self.slot)
-            .field("delivered", &self.delivered)
-            .field("acked", &self.acked)
-            .field("buffered", &self.buffered)
+            .field("slot", &self.slot.name())
+            .field("delivered", &self.progress.delivered())
+            .field("acked", &self.progress.acked())
+            .field("buffered", &self.pending.commits())
             .finish_non_exhaustive()
     }
 }
@@ -630,502 +584,87 @@ pub enum SlotLost {
     },
 }
 
+/// The source kind stored next to the token.
 const KIND: source::SourceKind = source_kind!("logical");
+/// The publication the migrations create and the source streams; the same in every database.
 const PUBLICATION: name::PublicationName = pges_replication::publication_name!("pges");
+/// The table of a store whose inserts the source sequences.
 const COMMITS: &str = "commits";
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
-/// The first and the longest pause between checks that a decoded transaction is visible.
-const VISIBILITY_POLL_MIN: Duration = Duration::from_millis(1);
-const VISIBILITY_POLL_MAX: Duration = Duration::from_millis(50);
-/// How often a wait for a decoded transaction to become visible logs a warning.
-const VISIBILITY_WARN_EVERY: Duration = Duration::from_secs(10);
-
-/// How the commits table of a schema is sequenced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Route {
-    Store(store::StoreId),
-    /// An outbox store, or a schema that is not a store.
-    Skipped,
-}
-
-/// One transaction with the commits it inserted; `end` is set once its commit arrived.
-struct Transaction {
-    xid: pgoutput::TransactionId,
-    commits: Vec<source::CommitRef>,
-    end: lsn::Lsn,
-}
-
-/// A wait for the front transaction of the buffer to become visible.
-struct Invisible {
-    xid: pgoutput::TransactionId,
-    since: Instant,
-    warned: Instant,
-}
-
-enum Handled {
-    Done,
-    /// The insert names a schema this source has not seen yet; read the stores again, then handle it. A
-    /// schema that is still not a store is skipped.
-    NeedsRoutes {
-        message: stream::ReplicationMessage,
-        schema: String,
-    },
-}
 
 impl LogicalSource {
-    /// Names the slot, reads the stores, repairs the publication and reads the slot's state.
-    async fn prepare(&mut self) -> Result<slot::Prepared, source::SourceError> {
-        let database = slot::database(&self.pool).await?;
-        let slot = match &self.slot {
-            Some(slot) => slot.clone(),
-            None => {
-                let slot = slot::slot_name(database.oid)?;
-                self.slot = Some(slot.clone());
-                slot
-            }
-        };
-        self.refresh_routes().await?;
-        slot::ensure_publication(&self.pool, &self.routes).await?;
-        let existing = slot::slot_state(&self.pool, &slot).await?;
-
-        Ok(slot::Prepared {
-            database,
-            slot,
-            existing,
-        })
-    }
-
-    /// A replication connection, checked to reach the pool's database.
-    async fn connect_checked(
-        &self,
-        database: &slot::Database,
-    ) -> Result<connection::ReplicationConnection, source::SourceError> {
-        let mut replication = slot::connect(&self.replication).await?;
-        let identity = replication.identify_system().await.map_err(transient)?;
-        if identity.database.as_deref() != Some(database.name.as_str()) {
-            return Err(source::SourceError::Invalid(format!(
-                "the replication connection reaches database {:?}, the pool {:?}",
-                identity.database, database.name
-            )));
-        }
-
-        Ok(replication)
-    }
-
-    /// Sets the slot's failover setting. ALTER_REPLICATION_SLOT waits while another process uses the slot,
-    /// which a running sequencer never stops doing, so a slot in use is refused instead. The check runs once
-    /// the replication connection is open, so a sequencer has little time to take the slot before the ALTER.
-    async fn alter_failover(
-        &self,
-        replication: &mut connection::ReplicationConnection,
-        slot: &name::SlotName,
-        failover: connection::Failover,
-    ) -> Result<Bootstrap, source::SourceError> {
-        let activity = slot::slot_state(&self.pool, slot)
-            .await?
-            .map(|state| state.activity);
-        if activity == Some(slot::SlotActivity::Active) {
-            return Err(transient_message(&format!(
-                "replication slot {slot} is in use; stop the sequencers to change its failover setting"
-            )));
-        }
-
-        replication
-            .alter_slot_failover(slot, failover)
-            .await
-            .map_err(transient)?;
-
-        Ok(Bootstrap::FailoverChanged)
-    }
-
-    /// Creates the slot and checks, in the snapshot exported at its consistent point, that no store holds a
-    /// commit yet: those committed before the slot and would never be delivered. Then stores the consistent
-    /// point as the token, unless one is stored. If a store holds a commit, or the check or the store
-    /// fails, the slot is dropped again. [`Bootstrap::Exists`]: another process created it meanwhile.
-    async fn create_slot(
-        &self,
-        replication: &mut connection::ReplicationConnection,
-        slot: &name::SlotName,
-    ) -> Result<Bootstrap, source::SourceError> {
-        let created = match replication
-            .create_slot_with(
-                slot,
-                self.config.failover.for_new_slot(),
-                connection::SlotSnapshot::Export,
-            )
-            .await
-        {
-            Ok(created) => created,
-            Err(error::CommandError::Server(server))
-                if server.code == error::SqlState::DUPLICATE_OBJECT =>
-            {
-                return Ok(Bootstrap::Exists);
-            }
-            Err(error) => return Err(transient(error)),
-        };
-
-        let checked = match &created.snapshot {
-            Some(snapshot) => slot::commits_before_slot(&self.pool, snapshot, &self.routes).await,
-            None => Err(transient_message("the new slot exported no snapshot")),
-        };
-        let checked = match checked {
-            Ok(None) => slot::store_initial_token(&self.pool, created.consistent_point)
-                .await
-                .map(|()| None),
-            other => other,
-        };
-        let error = match checked {
-            Ok(None) => return Ok(Bootstrap::Created),
-            Ok(Some(store)) => halt(SlotLost::CommitsBeforeSlot {
-                slot: slot.to_string(),
-                store,
-            }),
-            Err(error) => error,
-        };
-        // The exported snapshot ends with the next command on this connection, so the drop comes after the
-        // check.
-        if let Err(dropped) = replication
-            .drop_slot(slot, connection::DropWait::NoWait)
-            .await
-        {
-            return Err(source::SourceError::Fatal(
-                format!(
-                    "replication slot {slot} was created but could not be checked ({error}) nor dropped \
-                     ({dropped}); drop it before sequencing"
-                )
-                .into(),
-            ));
-        }
-
-        Err(error)
-    }
-
-    /// Halts with [`SlotLost::Ahead`] if the slot was confirmed past the stored token. The source confirms
-    /// only stored tokens, so on a healthy server the slot is at or behind the token (behind after a
-    /// crash, when the slot's position was not saved yet).
-    ///
-    /// A slot the source creates has its consistent point stored as the token at once. A slot without a
-    /// token therefore comes from a source that failed before storing it, or the token's transaction was
-    /// lost together with the commits after it; only the stores tell. Without commits there is nothing to
-    /// lose. Without a token the stored one is read again first: a bootstrap may have created the slot and
-    /// stored its consistent point after the caller read the token. It is read after `state`, and a token is
-    /// stored before the slot is confirmed to it, so a token read later is never behind the slot.
-    async fn check_confirmed(
-        &self,
-        state: &slot::SlotState,
-        slot: &name::SlotName,
-        token: Option<lsn::Lsn>,
-    ) -> Result<(), source::SourceError> {
-        let token = match token {
-            Some(token) => Some(token),
-            None => slot::stored_token(&self.pool)
-                .await?
-                .map(|token| progress::decode_token(&token))
-                .transpose()?
-                .flatten(),
-        };
-        let Some(lost) = state.ahead_of(slot, token.unwrap_or(lsn::Lsn::ZERO)) else {
-            return Ok(());
-        };
-        if token.is_none() && !slot::stores_hold_commits(&self.pool, &self.routes).await? {
-            return Ok(());
-        }
-
-        Err(halt(lost))
-    }
-
-    /// Whether the idle position goes out as an empty batch: it moved past the last token, and the last
-    /// one went out at least [`LogicalConfig::status_interval`] ago. Each empty batch writes WAL of its own,
-    /// which the next keepalive reports, so they are spaced out.
-    fn idle_due(&self) -> bool {
-        self.idle > self.delivered
-            && self.idle_reported.elapsed() >= self.config.status_interval.get()
-    }
-
-    /// How long to wait for a message while nothing is buffered: until the next status update, or until
-    /// the idle position is due.
-    fn idle_wait(&self) -> Duration {
-        let interval = self.config.status_interval.get();
-        if self.idle <= self.delivered {
-            return interval;
-        }
-
-        interval.saturating_sub(self.idle_reported.elapsed())
-    }
-
-    /// Records `lsn` as the idle position if everything received before it is handed out: nothing
-    /// buffered and no transaction open.
-    fn note_idle(&mut self, lsn: lsn::Lsn) {
-        if self.buffer.is_empty() && self.open.is_none() && lsn > self.delivered.max(self.idle) {
-            self.idle = lsn;
-        }
-    }
-
     /// Forgets everything read from the previous stream; the server sends it again from the token.
     fn reset(&mut self) {
-        self.stream = None;
-        self.relations = pgoutput::Relations::new();
+        self.streaming.forget();
+        self.decoder.reset();
         self.held = None;
-        self.open = None;
-        self.buffer.clear();
-        self.buffered = 0;
-        self.visible = 0;
-        self.invisible = None;
+        self.pending.clear();
     }
 
-    fn stream(&mut self) -> Result<&mut stream::ReplicationStream, source::SourceError> {
-        self.stream
-            .as_mut()
-            .ok_or_else(|| transient_message("the logical source is not open"))
-    }
-
-    /// `START_REPLICATION` from the token. While the slot is still active for another process (a previous
-    /// leader, or this source's previous connection), ends that process and tries again.
-    async fn start(
-        &self,
-        mut replication: connection::ReplicationConnection,
-        slot: &name::SlotName,
-        token: Option<lsn::Lsn>,
-    ) -> Result<stream::ReplicationStream, source::SourceError> {
-        let options = connection::StartOptions::new(slot.clone(), PUBLICATION)
-            .start_at(token.unwrap_or(lsn::Lsn::ZERO));
-        let deadline = Instant::now() + self.config.start_timeout.get();
-        let mut pause = Duration::from_millis(10);
-
-        loop {
-            slot::terminate_holder(&self.pool, slot).await?;
-
-            let error = match replication.start(&options).await {
-                Ok(stream) => return Ok(stream),
-                Err(error) => error,
-            };
-            let in_use = matches!(
-                &error,
-                error::CommandError::Server(server) if server.code == error::SqlState::OBJECT_IN_USE
-            );
-            if !in_use || Instant::now() >= deadline {
-                return Err(self.start_failed(slot, token, error).await);
-            }
-
-            tokio::time::sleep(pause).await;
-            pause = (pause * 2).min(Duration::from_secs(1));
-            replication = slot::connect(&self.replication).await?;
-        }
-    }
-
-    /// Turns a failed `START_REPLICATION` into a halt if the slot was lost meanwhile.
-    async fn start_failed(
-        &self,
-        slot: &name::SlotName,
-        token: Option<lsn::Lsn>,
-        error: error::CommandError,
-    ) -> source::SourceError {
-        match slot::slot_state(&self.pool, slot).await {
-            Ok(Some(state)) => state
-                .invalidated(slot)
-                .map_or_else(|| transient(error), halt),
-            Ok(None) if token.is_some() => halt(SlotLost::Missing {
-                slot: slot.to_string(),
-            }),
-            _ => transient(error),
-        }
-    }
-
-    /// Reads `pges.stores` again. Outbox stores are skipped, and so is a schema that is not a store.
-    async fn refresh_routes(&mut self) -> Result<(), source::SourceError> {
-        let rows = statement::logical_stores::Query::fixed()
-            .bind(statement::logical_stores::Params {})
-            .fetch_all(&self.pool)
-            .await?;
-
-        let mut routes = HashMap::with_capacity(rows.len());
-        for row in rows {
-            let statement::logical_stores::Row {
-                store_id: id,
-                schema_name: schema,
-                outbox,
-            } = row;
-            if store::StoreName::parse(schema.as_str()).is_err() {
-                return Err(source::SourceError::Invalid(format!(
-                    "store {id} has an invalid schema name {schema:?}"
-                )));
-            }
-
-            let route = if outbox {
-                if !self.routes.contains_key(&schema) {
-                    tracing::warn!(
-                        store = %schema,
-                        "the logical source skips outbox stores; sequence this database with one kind of source"
-                    );
+    /// Takes in one message from the stream. Cancel safe: a message that needs the stores read again is
+    /// held until they are, and taken in again by the next call.
+    async fn take_in(&mut self, message: pgoutput::Message) -> Result<(), source::SourceError> {
+        match self.decoder.decode(message)? {
+            decoder::Decoded::Nothing => {}
+            decoder::Decoded::Committed(transaction) => {
+                if self.progress.covers(transaction.end) {
+                    return Ok(());
                 }
-                Route::Skipped
-            } else {
-                Route::Store(store::StoreId::new(id))
-            };
-            routes.insert(schema, route);
-        }
-        // A schema the publication sends that is not a store stays skipped until it becomes one.
-        for (schema, route) in &self.routes {
-            routes.entry(schema.clone()).or_insert(*route);
+                if transaction.commits.is_empty() {
+                    self.note_idle(transaction.end);
+                    return Ok(());
+                }
+
+                self.pending.push(transaction);
+            }
+            decoder::Decoded::NeedsRoutes { message, schema } => {
+                self.held = Some(message);
+                self.decoder.routes_mut().refresh(self.slot.pool()).await?;
+                self.decoder.routes_mut().skip_unknown(schema);
+            }
         }
 
-        self.routes = routes;
         Ok(())
     }
 
-    async fn handle(
-        &mut self,
-        message: stream::ReplicationMessage,
-    ) -> Result<Handled, source::SourceError> {
-        let data = match message {
-            stream::ReplicationMessage::XLogData(data) => data,
-            stream::ReplicationMessage::Keepalive(keepalive) => {
-                self.note_idle(keepalive.wal_end);
-                return Ok(Handled::Done);
-            }
-            _ => return Ok(Handled::Done),
+    /// Records `lsn` as the idle position if everything received before it is handed out.
+    fn note_idle(&mut self, lsn: lsn::Lsn) {
+        let backlog = if self.pending.is_empty() && !self.decoder.in_transaction() {
+            progress::Backlog::Empty
+        } else {
+            progress::Backlog::Pending
         };
 
-        match data.message {
-            pgoutput::Message::Begin(begin) => {
-                self.open = Some(Transaction {
-                    xid: begin.xid,
-                    commits: Vec::new(),
-                    end: lsn::Lsn::ZERO,
-                });
-            }
-            pgoutput::Message::Relation(relation) => self.relations.insert(relation),
-            pgoutput::Message::Insert(ref insert) => {
-                let Some(relation) = self.relations.get(insert.relation) else {
-                    return Err(transient_message(
-                        "an insert arrived before its relation message",
-                    ));
-                };
-                if relation.name != COMMITS {
-                    return Ok(Handled::Done);
-                }
-                let store = match self.routes.get(&relation.namespace) {
-                    Some(Route::Store(store)) => *store,
-                    Some(Route::Skipped) => return Ok(Handled::Done),
-                    None => {
-                        let schema = relation.namespace.clone();
-                        let message = stream::ReplicationMessage::XLogData(data);
-                        return Ok(Handled::NeedsRoutes { message, schema });
-                    }
-                };
-                let commit = decoder::commit_ref(store, relation, &insert.new)?;
-                let Some(open) = &mut self.open else {
-                    return Err(transient_message("an insert arrived outside a transaction"));
-                };
-                open.commits.push(commit);
-            }
-            pgoutput::Message::Commit(commit) => {
-                let Some(mut transaction) = self.open.take() else {
-                    return Err(transient_message("a commit arrived without its begin"));
-                };
-                if commit.end_lsn <= self.resume {
-                    return Ok(Handled::Done);
-                }
-                if transaction.commits.is_empty() {
-                    self.note_idle(commit.end_lsn);
-                    return Ok(Handled::Done);
-                }
-
-                transaction.end = commit.end_lsn;
-                self.buffered += transaction.commits.len();
-                self.buffer.push_back(transaction);
-            }
-            _ => {}
-        }
-
-        Ok(Handled::Done)
+        self.progress.note_idle(lsn, backlog);
     }
 
-    /// Returns once the front transaction of the buffer is visible on the primary, and counts how many at the
-    /// front are (`visible`). Status updates go on meanwhile. Cancel safe: what it learnt is kept.
+    /// Returns once the front transaction of the buffer is visible on the primary. Status updates go on
+    /// meanwhile. Cancel safe: what it learnt is kept.
     async fn until_visible(&mut self) -> Result<(), source::SourceError> {
-        let mut pause = VISIBILITY_POLL_MIN;
+        let mut pause = pending::VISIBILITY_POLL_MIN;
 
         loop {
             self.heartbeat().await?;
-            if self.visible > 0 {
-                self.invisible = None;
+            if self.pending.has_visible() {
+                self.pending.waited();
                 return Ok(());
             }
 
-            let unknown: Vec<i64> = self
-                .buffer
-                .iter()
-                .skip(self.visible)
-                .map(|transaction| i64::from(transaction.xid.0))
-                .collect();
-            let running = statement::logical_running::Query::fixed()
-                .bind(statement::logical_running::Params { xids: &unknown })
-                .fetch_one(&self.pool)
-                .await?
-                .running
-                .unwrap_or_default();
-            let newly = self
-                .buffer
-                .iter()
-                .skip(self.visible)
-                .take_while(|transaction| !running.contains(&i64::from(transaction.xid.0)))
-                .count();
-            self.visible += newly;
-            if self.visible > 0 {
+            let running = pending::running(self.slot.pool(), &self.pending.unknown_xids()).await?;
+            self.pending.mark_visible(&running);
+            if self.pending.has_visible() {
                 continue;
             }
 
-            self.note_invisible();
+            self.pending.note_invisible(Instant::now());
             tokio::time::sleep(pause).await;
-            pause = (pause * 2).min(VISIBILITY_POLL_MAX);
+            pause = (pause * 2).min(pending::VISIBILITY_POLL_MAX);
         }
     }
 
-    /// Logs the wait for the front transaction: when it starts, and every [`VISIBILITY_WARN_EVERY`].
-    fn note_invisible(&mut self) {
-        let Some(front) = self.buffer.front() else {
-            return;
-        };
-        match &mut self.invisible {
-            Some(invisible) if invisible.xid == front.xid => {
-                if invisible.warned.elapsed() >= VISIBILITY_WARN_EVERY {
-                    invisible.warned = Instant::now();
-                    tracing::warn!(
-                        xid = front.xid.0,
-                        waited = ?invisible.since.elapsed(),
-                        "a decoded transaction is still not visible on the primary; its writer may wait for a synchronous standby"
-                    );
-                }
-            }
-            _ => {
-                tracing::debug!(
-                    xid = front.xid.0,
-                    "waiting for a decoded transaction to become visible on the primary"
-                );
-                let now = Instant::now();
-                self.invisible = Some(Invisible {
-                    xid: front.xid,
-                    since: now,
-                    warned: now,
-                });
-            }
-        }
-    }
-
-    /// Sends a status update if none went out for [`LogicalConfig::status_interval`], so the server does not
-    /// time the connection out while the sequencer is busy.
     async fn heartbeat(&mut self) -> Result<(), source::SourceError> {
-        if self.status_sent.elapsed() < self.config.status_interval.get() {
-            return Ok(());
-        }
-
-        self.stream()?
-            .send_status(stream::Reply::NotRequested)
+        self.streaming
+            .heartbeat(self.config.status_interval.get())
             .await
-            .map_err(transient)?;
-        self.status_sent = Instant::now();
-        Ok(())
     }
 }
 
