@@ -33,6 +33,13 @@ mod resequence;
 ///   also while the sequencer works through a backlog or waits on a slow batch
 ///   ([`Source::keep_alive`](source::Source::keep_alive)), so the server does not end the connection after
 ///   `wal_sender_timeout`.
+/// - A transaction is handed out only once it is visible on the primary. Decoding sends a commit once it is
+///   flushed (with `synchronized_standby_slots`, once those standbys flushed it), but the writer's rows
+///   become visible only after its wait for synchronous standbys (`synchronous_commit = remote_apply` waits
+///   for the standby's replay). [`Source::ready`](source::Source::ready) waits until the front buffered
+///   transaction is no longer running in a new snapshot, checking after 1 ms, then doubling up to 50 ms, and
+///   keeps sending status updates. Transactions keep their WAL order, so one writer's wait holds back the
+///   ones after it. The wait ends when the writer's does; it logs a warning every 10 s.
 /// - The token is the end LSN of the last transaction of a batch (eight bytes, big-endian). Opening from a
 ///   token drops every transaction that ends at or below it. [`Source::ack`](source::Source::ack) confirms
 ///   the token to the slot, so the server can release the WAL before it. Nothing else confirms the slot:
@@ -85,9 +92,13 @@ pub struct LogicalSource {
     relations: pgoutput::Relations,
     routes: HashMap<String, Route>,
     held: Option<stream::ReplicationMessage>,
-    open: Option<Vec<source::CommitRef>>,
+    open: Option<Transaction>,
     buffer: VecDeque<Transaction>,
     buffered: usize,
+    /// How many transactions at the front of `buffer` are visible on the primary.
+    visible: usize,
+    /// When `ready` began waiting for the front transaction to become visible, and when it last warned.
+    invisible: Option<Invisible>,
     resume: lsn::Lsn,
     delivered: lsn::Lsn,
     acked: lsn::Lsn,
@@ -115,6 +126,8 @@ impl LogicalSource {
             open: None,
             buffer: VecDeque::new(),
             buffered: 0,
+            visible: 0,
+            invisible: None,
             resume: lsn::Lsn::ZERO,
             delivered: lsn::Lsn::ZERO,
             acked: lsn::Lsn::ZERO,
@@ -288,7 +301,7 @@ impl source::Source for LogicalSource {
         loop {
             let waiting = self.buffer.is_empty();
             if !waiting && self.buffered >= self.config.read_ahead.get() {
-                return self.heartbeat().await;
+                return self.until_visible().await;
             }
             if waiting && self.idle_due() {
                 return Ok(());
@@ -312,7 +325,7 @@ impl source::Source for LogicalSource {
                             self.heartbeat().await?;
                             continue;
                         }
-                        Err(_) => return self.heartbeat().await,
+                        Err(_) => return self.until_visible().await,
                     }
                 }
             };
@@ -339,13 +352,16 @@ impl source::Source for LogicalSource {
             self.idle_reported = Instant::now();
         }
         let mut commits = Vec::new();
-        while let Some(front) = self.buffer.front() {
+        while self.visible > 0
+            && let Some(front) = self.buffer.front()
+        {
             if !commits.is_empty() && commits.len() + front.commits.len() > limit.get() {
                 break;
             }
             let Some(transaction) = self.buffer.pop_front() else {
                 break;
             };
+            self.visible -= 1;
             self.buffered -= transaction.commits.len();
             commits.extend(transaction.commits);
             self.delivered = self.delivered.max(transaction.end);
@@ -620,6 +636,11 @@ const PUBLICATION: name::PublicationName = pges_replication::publication_name!("
 const COMMITS: &str = "commits";
 const TOKEN_LEN: usize = 8;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// The first and the longest pause between checks that a decoded transaction is visible.
+const VISIBILITY_POLL_MIN: Duration = Duration::from_millis(1);
+const VISIBILITY_POLL_MAX: Duration = Duration::from_millis(50);
+/// How often a wait for a decoded transaction to become visible logs a warning.
+const VISIBILITY_WARN_EVERY: Duration = Duration::from_secs(10);
 
 /// How the commits table of a schema is sequenced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -629,10 +650,18 @@ enum Route {
     Skipped,
 }
 
-/// One committed transaction with the commits it inserted.
+/// One transaction with the commits it inserted; `end` is set once its commit arrived.
 struct Transaction {
+    xid: pgoutput::TransactionId,
     commits: Vec<source::CommitRef>,
     end: lsn::Lsn,
+}
+
+/// A wait for the front transaction of the buffer to become visible.
+struct Invisible {
+    xid: pgoutput::TransactionId,
+    since: Instant,
+    warned: Instant,
 }
 
 enum Handled {
@@ -917,6 +946,8 @@ impl LogicalSource {
         self.open = None;
         self.buffer.clear();
         self.buffered = 0;
+        self.visible = 0;
+        self.invisible = None;
     }
 
     fn stream(&mut self) -> Result<&mut stream::ReplicationStream, source::SourceError> {
@@ -1033,7 +1064,13 @@ impl LogicalSource {
         };
 
         match data.message {
-            pgoutput::Message::Begin(_) => self.open = Some(Vec::new()),
+            pgoutput::Message::Begin(begin) => {
+                self.open = Some(Transaction {
+                    xid: begin.xid,
+                    commits: Vec::new(),
+                    end: lsn::Lsn::ZERO,
+                });
+            }
             pgoutput::Message::Relation(relation) => self.relations.insert(relation),
             pgoutput::Message::Insert(ref insert) => {
                 let Some(relation) = self.relations.get(insert.relation) else {
@@ -1057,30 +1094,100 @@ impl LogicalSource {
                 let Some(open) = &mut self.open else {
                     return Err(transient_message("an insert arrived outside a transaction"));
                 };
-                open.push(commit);
+                open.commits.push(commit);
             }
             pgoutput::Message::Commit(commit) => {
-                let Some(commits) = self.open.take() else {
+                let Some(mut transaction) = self.open.take() else {
                     return Err(transient_message("a commit arrived without its begin"));
                 };
                 if commit.end_lsn <= self.resume {
                     return Ok(Handled::Done);
                 }
-                if commits.is_empty() {
+                if transaction.commits.is_empty() {
                     self.note_idle(commit.end_lsn);
                     return Ok(Handled::Done);
                 }
 
-                self.buffered += commits.len();
-                self.buffer.push_back(Transaction {
-                    commits,
-                    end: commit.end_lsn,
-                });
+                transaction.end = commit.end_lsn;
+                self.buffered += transaction.commits.len();
+                self.buffer.push_back(transaction);
             }
             _ => {}
         }
 
         Ok(Handled::Done)
+    }
+
+    /// Returns once the front transaction of the buffer is visible on the primary, and counts how many at the
+    /// front are (`visible`). Status updates go on meanwhile. Cancel safe: what it learnt is kept.
+    async fn until_visible(&mut self) -> Result<(), source::SourceError> {
+        let mut pause = VISIBILITY_POLL_MIN;
+
+        loop {
+            self.heartbeat().await?;
+            if self.visible > 0 {
+                self.invisible = None;
+                return Ok(());
+            }
+
+            let unknown: Vec<i64> = self
+                .buffer
+                .iter()
+                .skip(self.visible)
+                .map(|transaction| i64::from(transaction.xid.0))
+                .collect();
+            let running = statement::logical_running::Query::fixed()
+                .bind(statement::logical_running::Params { xids: &unknown })
+                .fetch_one(&self.pool)
+                .await?
+                .running
+                .unwrap_or_default();
+            let newly = self
+                .buffer
+                .iter()
+                .skip(self.visible)
+                .take_while(|transaction| !running.contains(&i64::from(transaction.xid.0)))
+                .count();
+            self.visible += newly;
+            if self.visible > 0 {
+                continue;
+            }
+
+            self.note_invisible();
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(VISIBILITY_POLL_MAX);
+        }
+    }
+
+    /// Logs the wait for the front transaction: when it starts, and every [`VISIBILITY_WARN_EVERY`].
+    fn note_invisible(&mut self) {
+        let Some(front) = self.buffer.front() else {
+            return;
+        };
+        match &mut self.invisible {
+            Some(invisible) if invisible.xid == front.xid => {
+                if invisible.warned.elapsed() >= VISIBILITY_WARN_EVERY {
+                    invisible.warned = Instant::now();
+                    tracing::warn!(
+                        xid = front.xid.0,
+                        waited = ?invisible.since.elapsed(),
+                        "a decoded transaction is still not visible on the primary; its writer may wait for a synchronous standby"
+                    );
+                }
+            }
+            _ => {
+                tracing::debug!(
+                    xid = front.xid.0,
+                    "waiting for a decoded transaction to become visible on the primary"
+                );
+                let now = Instant::now();
+                self.invisible = Some(Invisible {
+                    xid: front.xid,
+                    since: now,
+                    warned: now,
+                });
+            }
+        }
     }
 
     /// Sends a status update if none went out for [`LogicalConfig::status_interval`], so the server does not

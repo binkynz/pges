@@ -425,6 +425,16 @@ pges_postgres::typed_query! {
 }
 
 pges_postgres::typed_query! {
+    /// The transactions among the given ids that a new snapshot still sees as running.
+    pub LOGICAL_RUNNING, mod logical_running {
+        name: "logical/running",
+        files: [sql_file!("logical/running.sql")],
+        params<'q> { xids: &'q [i64] },
+        row { running: Option<Vec<i64>> },
+    }
+}
+
+pges_postgres::typed_query! {
     /// Every store, with whether it uses the outbox.
     pub LOGICAL_STORES, mod logical_stores {
         name: "logical/stores",
@@ -719,6 +729,7 @@ pub const ALL: &[&template::Statement] = &[
     &OUTBOX_PROBE_NONE,
     &LOGICAL_DATABASE,
     &LOGICAL_STORES,
+    &LOGICAL_RUNNING,
     &PUBLICATION_EXISTS,
     &CREATE_PUBLICATION,
     &PUBLISHED,
@@ -768,6 +779,7 @@ pub const TYPED: &[typed::Shape] = &[
     typed::Shape::of::<outbox_probe_none::Query>(),
     typed::Shape::of::<logical_database::Query>(),
     typed::Shape::of::<logical_stores::Query>(),
+    typed::Shape::of::<logical_running::Query>(),
     typed::Shape::of::<publication_exists::Query>(),
     typed::Shape::of::<published::Query>(),
     typed::Shape::of::<slot::Query>(),
