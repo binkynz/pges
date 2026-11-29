@@ -869,7 +869,7 @@ outcomes are classified after the statement wrote no row.
 | `load::LoadError` | `Read(ReadError)`, `SnapshotDecode`, `SnapshotSave(SnapshotError)`, `SnapshotStateVersion` |
 | `load::SnapshotError` | `Encode`, `UnknownCategory`, `Database` |
 | `unit_of_work::TransactionError` | `Aborted`, `Database` |
-| `migrate::MigrateError` | `SharedSchemaMissing`, `SharedSchemaNotOwned { owner }`, `ChecksumMismatch`, `CrateTooOld`, `OutboxMismatch { store, outbox }`, `Failed`, `LockTimeout(lock::LockTimeout)`, `Database` |
+| `migrate::MigrateError` | `SharedSchemaMissing`, `SharedSchemaBehind { database, required }`, `SharedSchemaNotOwned { owner }`, `ChecksumMismatch`, `CrateTooOld`, `OutboxMismatch { store, outbox }`, `Failed`, `LockTimeout(lock::LockTimeout)`, `Database` |
 | `admin::RegisterCategoryError` | `UnsupportedBucket`, `NameTaken { name }`, `KeepTooLong(Duration)`, `Database`, `LockTimeout` |
 | `admin::MaintainError` | `UnsupportedBucket`, `NameTaken { name }`, `Database`, `LockTimeout` |
 | `admin::ChangeBucketError` | `UnknownCategory`, `NameTaken { name }`, `Database`, `LockTimeout` |

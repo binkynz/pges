@@ -186,7 +186,10 @@ own statements in `crates/pges-postgres/sql/migrate/`.
   that inherits from a NOLOGIN owner group runs `SET ROLE <owner>` on the connection first (Roles).
   `run_store` alone does not check: it trusts a schema the owner migrated, so a store creator granted
   privileges in `pges` creates stores without owning it (Roles, The publication). It is called alone only
-  after the owner ran `run_shared`.
+  after the owner ran `run_shared`, and it checks that: before it changes anything it compares the shared
+  scope with the crate's shared migrations, as `Store::open` does, and fails with `SharedSchemaMissing`,
+  `SharedSchemaBehind` (a release's store migration may need its shared migration), `CrateTooOld` or
+  `ChecksumMismatch`.
 - An applied migration is compared with the embedded text by its SHA-256 checksum; an edited one fails with
   `ChecksumMismatch`. A runner whose newest migration is below the scope's `min_compatible` fails with
   `CrateTooOld`.

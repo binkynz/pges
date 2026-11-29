@@ -219,7 +219,10 @@ pub fn run_shared<'a>(
 /// Unlike [`run_shared`], it does not check who owns the schema `pges`: it trusts the schema the owner
 /// migrated, so a role granted the store creator's privileges there can create stores without owning it. Call
 /// it alone only after the owner ran [`run_shared`] (or [`run`]); on a database whose `pges` may belong to
-/// someone else, run [`run`], which checks first.
+/// someone else, run [`run`], which checks first. It does check the shared scope's version, before it changes
+/// anything: [`MigrateError::SharedSchemaMissing`] or [`MigrateError::SharedSchemaBehind`] until the owner
+/// migrated it to this crate's version, [`MigrateError::CrateTooOld`] or [`MigrateError::ChecksumMismatch`]
+/// (scope `pges`) as [`run_shared`] would fail.
 ///
 /// Run it on a connection outside a transaction. Each migration then runs in a transaction of its own, which a
 /// dropped future rolls back. On a connection already inside a transaction, each is a savepoint instead, and a
@@ -231,10 +234,9 @@ pub fn run_store<'a>(
     definition: &'a store::StoreDefinition,
     config: MigrateConfig,
 ) -> BoxFuture<'a, Result<(), MigrateError>> {
-    Box::pin(async move {
-        let mut wait = lock::LockWait::new(config.lock_wait);
-        migrate_store(conn, name, Some(definition), EMBEDDED, &mut wait).await
-    })
+    Box::pin(create_or_migrate_store(
+        conn, name, definition, config, EMBEDDED,
+    ))
 }
 
 /// Runs [`run_shared`], then [`run_store`]. [`MigrateConfig::lock_wait`] bounds both together.
@@ -377,6 +379,18 @@ pub enum MigrateError {
     /// The shared `pges` schema is missing; run [`run_shared`] first.
     #[error("the shared pges schema is missing; run the shared migrations first")]
     SharedSchemaMissing,
+    /// The shared `pges` schema is older than this crate needs, so [`run_store`] changed nothing; its owner
+    /// runs [`run_shared`] (or [`run_all`]) first.
+    #[error(
+        "the shared pges schema is at version {database}, this crate needs {required}; run the shared \
+         migrations first"
+    )]
+    SharedSchemaBehind {
+        /// The shared scope's schema version in the database.
+        database: SchemaVersion,
+        /// The schema version this crate needs for it.
+        required: SchemaVersion,
+    },
     /// The schema `pges` belongs to another role than the migrating one (`current_user`). A schema's owner
     /// may drop any table in it and put its own in its place, whose triggers then run as each role that
     /// writes to it, so the runner neither reads nor writes it, whatever it holds. Nothing was changed.
@@ -703,6 +717,42 @@ async fn ensure_supported(
     }
 }
 
+/// Refuses to migrate a store while the shared scope is missing, behind this crate, retired it, or holds an
+/// edited migration: the store's migrations may depend on the shared schema of the same release.
+async fn ensure_shared_current(
+    conn: &mut PgConnection,
+    catalog: Catalog,
+) -> Result<(), MigrateError> {
+    let compatibility = compatibility(conn, SHARED_SCOPE, catalog.shared)
+        .await
+        .map_err(MigrateError::database)?;
+
+    match compatibility {
+        Compatibility::Compatible => Ok(()),
+        Compatibility::Missing => Err(MigrateError::SharedSchemaMissing),
+        Compatibility::Behind { database, required } => {
+            Err(MigrateError::SharedSchemaBehind { database, required })
+        }
+        Compatibility::CrateTooOld {
+            min_compatible,
+            crate_version,
+        } => Err(MigrateError::CrateTooOld {
+            scope: SHARED_SCOPE.to_owned(),
+            min_compatible,
+            crate_version,
+        }),
+        Compatibility::ChecksumMismatch { version } => Err(MigrateError::ChecksumMismatch {
+            scope: SHARED_SCOPE.to_owned(),
+            version,
+            name: catalog
+                .shared
+                .iter()
+                .find(|migration| migration.version == version)
+                .map_or("", |migration| migration.name),
+        }),
+    }
+}
+
 /// Refuses a `pges` schema that belongs to another role than `current_user`. It reads the catalog only, so
 /// nothing in the schema (a `pges.migrations` its owner filled in, a view in place of a table) can make it
 /// pass, and it runs before the runner reads or writes the schema.
@@ -766,6 +816,20 @@ enum Attempt {
     Created,
     /// A lock was taken by another session; nothing was done.
     Busy(lock::Lock),
+}
+
+/// [`run_store`] with the migrations of `catalog`.
+async fn create_or_migrate_store(
+    conn: &mut PgConnection,
+    store_name: &core_store::StoreName,
+    definition: &store::StoreDefinition,
+    config: MigrateConfig,
+    catalog: Catalog,
+) -> Result<(), MigrateError> {
+    ensure_shared_current(conn, catalog).await?;
+    let mut wait = lock::LockWait::new(config.lock_wait);
+
+    migrate_store(conn, store_name, Some(definition), catalog, &mut wait).await
 }
 
 /// Migrates a store's scope, then its outbox scope.
@@ -1324,14 +1388,13 @@ mod tests {
             outbox: store::Outbox::Enabled,
             ..store::StoreDefinition::default()
         };
-        let mut wait = lock::LockWait::new(lock::DEFAULT_WAIT);
 
-        migrate_store(
+        create_or_migrate_store(
             conn,
             &pges_core::store_name!("es"),
-            Some(&definition),
+            &definition,
+            MigrateConfig::default(),
             catalog,
-            &mut wait,
         )
         .await
     }
@@ -1407,6 +1470,46 @@ mod tests {
         create(&mut conn, TWO_EACH).await?;
         let status = scope_status(&mut conn, Scope::Store(pges_core::store_name!("es"))).await?;
         assert_eq!(status.schema_version, SchemaVersion(2));
+
+        conn.close().await?;
+        db.cleanup().await
+    }
+
+    /// A store creator running a release with a shared migration the owner has not applied yet is refused
+    /// before anything changes, instead of failing in a store migration that needs the new shared schema.
+    #[tokio::test]
+    async fn a_store_is_not_created_on_a_shared_schema_behind_the_crate() -> anyhow::Result<()> {
+        const SHARED_AHEAD: Catalog = Catalog {
+            shared: &[
+                SHARED[0],
+                Migration {
+                    version: SchemaVersion(2),
+                    name: "0002_second",
+                    sql: "CREATE TABLE pges.second ()",
+                    min_compatible: SchemaVersion(1),
+                },
+            ],
+            ..TWO_EACH
+        };
+        let db = pges_testing::TestDb::new().await?;
+        let mut conn = db.connect().await?;
+
+        let error = create(&mut conn, SHARED_AHEAD).await.unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                MigrateError::SharedSchemaBehind {
+                    database: SchemaVersion(1),
+                    required: SchemaVersion(2),
+                }
+            ),
+            "{error:?}"
+        );
+        let stores: i64 = sqlx::query_scalar("SELECT count(*) FROM pges.stores")
+            .fetch_one(&mut conn)
+            .await?;
+        assert_eq!(stores, 0);
 
         conn.close().await?;
         db.cleanup().await
