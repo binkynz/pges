@@ -449,9 +449,26 @@ struct Ctx<'a> {
 struct Term {
     conn: PoolConnection<Postgres>,
     fence: Fence,
+    times: LeaseTimes,
+}
+
+/// When a term renews its lease, and past when the lease may have expired. Plain state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LeaseTimes {
     /// Past this local instant the lease may have expired; never sequence after it without renewing.
     deadline: Instant,
     renew_at: Instant,
+}
+
+impl LeaseTimes {
+    /// The times of `lease` taken or renewed by a statement sent at `sent`, counted from `sent`: the
+    /// server started its clock no earlier.
+    fn after(lease: Lease, sent: Instant) -> Self {
+        Self {
+            deadline: sent + lease.ttl().get(),
+            renew_at: sent + lease.renew(),
+        }
+    }
 }
 
 /// Sets a run's final status when it ends, and [`Status::Abandoned`] when its future is dropped before it
@@ -546,14 +563,10 @@ async fn acquire(
         return Err(RunError::Halted(reason));
     }
 
-    let deadline = sent + ctx.config.lease.ttl().get();
-    ctx.watch.set_lease_deadline(deadline);
-
     Ok(Some(Term {
         conn,
         fence: acquired.fence,
-        deadline,
-        renew_at: sent + ctx.config.lease.renew(),
+        times: extended(ctx, sent),
     }))
 }
 
@@ -602,7 +615,7 @@ async fn lead_term<S: source::Source>(
                 () = shutdown.as_mut() => return Ok(Ended::Shutdown),
                 () = tokio::time::sleep(ctx.config.retry_interval.get()) => {}
             }
-            if Instant::now() >= term.deadline {
+            if Instant::now() >= term.times.deadline {
                 return Ok(Ended::LeaseLost);
             }
 
@@ -645,31 +658,20 @@ async fn incompatible(ctx: &Ctx<'_>) -> Option<RunError> {
 
 /// Gives the lease up, on the term's connection or, if that one failed, on a new one.
 async fn release(ctx: &Ctx<'_>, term: &mut Term) {
-    if lease::release(&mut term.conn, term.fence).await.is_ok() {
-        return;
-    }
-
-    if let Ok(mut conn) = ctx.pool.acquire().await {
-        let _ = lease::release(&mut conn, term.fence).await;
-    }
+    let _ = lease::end(&mut term.conn, ctx.pool, term.fence, lease::End::Release).await;
 }
 
 /// Records the halt under the term's fence, on the term's connection or, if that one failed, on a new one.
 async fn record_halt(ctx: &Ctx<'_>, term: &mut Term, reason: &str) {
-    if lease::halt(&mut term.conn, term.fence, reason)
-        .await
-        .is_ok()
-    {
-        return;
-    }
-
-    match ctx.pool.acquire().await {
-        Ok(mut conn) => {
-            if let Err(error) = lease::halt(&mut conn, term.fence, reason).await {
-                tracing::error!(%error, reason, "the halt could not be recorded");
-            }
-        }
-        Err(error) => tracing::error!(%error, reason, "the halt could not be recorded"),
+    let recorded = lease::end(
+        &mut term.conn,
+        ctx.pool,
+        term.fence,
+        lease::End::Halt(reason),
+    )
+    .await;
+    if let Err(error) = recorded {
+        tracing::error!(%error, reason, "the halt could not be recorded");
     }
 }
 
@@ -686,10 +688,17 @@ async fn renew(ctx: &Ctx<'_>, term: &mut Term) -> Result<bool, RunError> {
         return Ok(false);
     }
 
-    term.deadline = sent + ctx.config.lease.ttl().get();
-    ctx.watch.set_lease_deadline(term.deadline);
-    term.renew_at = sent + ctx.config.lease.renew();
+    term.times = extended(ctx, sent);
     Ok(true)
+}
+
+/// The term's times after its lease was taken or renewed by a statement sent at `sent`, announced to
+/// watchers.
+fn extended(ctx: &Ctx<'_>, sent: Instant) -> LeaseTimes {
+    let times = LeaseTimes::after(ctx.config.lease, sent);
+    ctx.watch.set_lease_deadline(times.deadline);
+
+    times
 }
 
 /// The state of a term since it (re)started: everything is read again from the database after an error.
@@ -699,12 +708,66 @@ struct Leader {
     stored: Option<Vec<u8>>,
     /// The token of the newest committed batch.
     latest: Option<Vec<u8>>,
-    persisted_at: Instant,
+    token_due: TokenDue,
 }
 
 impl Leader {
     fn is_dirty(&self) -> bool {
         self.logs.is_dirty() || self.latest != self.stored
+    }
+
+    fn stored_state(&self) -> Stored {
+        if self.is_dirty() {
+            Stored::Behind
+        } else {
+            Stored::Current
+        }
+    }
+
+    fn persist_at(&self) -> Option<Instant> {
+        self.token_due.persist_at(self.stored_state())
+    }
+}
+
+/// When the source's token and the coarse marks are next due to be stored:
+/// [`SequencerConfig::token_interval`] after the last store, if anything changed since. Plain state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TokenDue {
+    stored_at: Instant,
+    period: Duration,
+}
+
+/// Whether the stored token and marks are those of the newest batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    Current,
+    Behind,
+}
+
+impl TokenDue {
+    fn new(interval: TokenInterval, now: Instant) -> Self {
+        Self {
+            stored_at: now,
+            period: interval.period(),
+        }
+    }
+
+    fn stored(&mut self, now: Instant) {
+        self.stored_at = now;
+    }
+
+    /// When the next store is due: `None` while the stored token is current, or for a token interval too
+    /// long for an `Instant`, which never comes due.
+    fn persist_at(self, stored: Stored) -> Option<Instant> {
+        match stored {
+            Stored::Current => None,
+            Stored::Behind => self.stored_at.checked_add(self.period),
+        }
+    }
+
+    /// Whether a batch committing at `now` stores the token and the marks.
+    fn persist_due(self, stored: Stored, now: Instant) -> bool {
+        self.persist_at(stored).is_some_and(|at| now >= at)
     }
 }
 
@@ -736,33 +799,25 @@ async fn sequence<S: source::Source>(
         logs: log::Logs::load(&mut term.conn, ctx.config.dedupe_tail).await?,
         latest: token.clone(),
         stored: token,
-        persisted_at: Instant::now(),
+        token_due: TokenDue::new(ctx.config.token_interval, Instant::now()),
     };
     publish(ctx, term, &leader.logs, leader.logs.store_ids()).await?;
     ctx.watch.set_status(Status::Leading(term.fence));
 
     loop {
-        if Instant::now() >= term.renew_at {
+        if Instant::now() >= term.times.renew_at {
             if !renew(ctx, term).await? {
                 return Ok(Ended::LeaseLost);
             }
             continue;
         }
 
-        // A token interval too long for an `Instant` never comes due.
-        let persist_at = leader
-            .is_dirty()
-            .then(|| {
-                leader
-                    .persisted_at
-                    .checked_add(ctx.config.token_interval.period())
-            })
-            .flatten();
+        let persist_at = leader.persist_at();
         let wake = tokio::select! {
             biased;
             () = shutdown.as_mut() => Wake::Shutdown,
-            () = tokio::time::sleep_until(term.renew_at) => Wake::Renew,
-            () = tokio::time::sleep_until(persist_at.unwrap_or(term.renew_at)), if persist_at.is_some() => {
+            () = tokio::time::sleep_until(term.times.renew_at) => Wake::Renew,
+            () = tokio::time::sleep_until(persist_at.unwrap_or(term.times.renew_at)), if persist_at.is_some() => {
                 Wake::Persist
             }
             ready = source.ready() => Wake::Ready(ready),
@@ -807,7 +862,7 @@ async fn open<S: source::Source>(
                 opened?;
                 return Ok(None);
             }
-            () = tokio::time::sleep_until(term.renew_at) => {
+            () = tokio::time::sleep_until(term.times.renew_at) => {
                 if !renew(ctx, term).await? {
                     return Ok(Some(Ended::LeaseLost));
                 }
@@ -837,8 +892,9 @@ async fn batch<S: source::Source>(
         let touched = leader.logs.write(&mut tx, &batch.commits).await?;
         leader.latest = Some(batch.token);
 
-        let persist_now = leader.is_dirty()
-            && leader.persisted_at.elapsed() >= ctx.config.token_interval.period();
+        let persist_now = leader
+            .token_due
+            .persist_due(leader.stored_state(), Instant::now());
         if persist_now && !store_token(kind, fence, &mut tx, leader).await? {
             tx.rollback().await?;
             return Ok(None);
@@ -924,7 +980,7 @@ async fn store_token(
 async fn persisted<S: source::Source>(source: &mut S, leader: &mut Leader) -> Result<(), RunError> {
     leader.logs.persisted();
     leader.stored = leader.latest.clone();
-    leader.persisted_at = Instant::now();
+    leader.token_due.stored(Instant::now());
 
     let token = leader.stored.clone().unwrap_or_default();
     source.ack(&token).await?;
@@ -975,5 +1031,92 @@ pub(crate) fn pg_interval(ttl: interval::Interval) -> PgInterval {
         months: 0,
         days: 0,
         microseconds: i64::try_from(ttl.get().as_micros()).unwrap_or(i64::MAX),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn the_token_is_due_an_interval_after_the_last_store_once_something_changed() {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let mut due = TokenDue::new(TokenInterval::Every(interval!(1 s)), start);
+
+        assert_eq!(due.persist_at(Stored::Current), None);
+        assert!(!due.persist_due(Stored::Current, start + second * 10));
+        assert_eq!(due.persist_at(Stored::Behind), Some(start + second));
+        assert!(!due.persist_due(Stored::Behind, start + second / 2));
+        assert!(due.persist_due(Stored::Behind, start + second));
+
+        due.stored(start + second * 3);
+        assert_eq!(due.persist_at(Stored::Behind), Some(start + second * 4));
+    }
+
+    #[test]
+    fn with_every_batch_the_token_is_due_whenever_something_changed() {
+        let start = Instant::now();
+        let due = TokenDue::new(TokenInterval::EveryBatch, start);
+
+        assert!(due.persist_due(Stored::Behind, start));
+        assert!(!due.persist_due(Stored::Current, start));
+    }
+
+    #[test]
+    fn a_lease_is_renewed_halfway_and_expires_after_its_ttl_from_when_the_statement_was_sent() {
+        let sent = Instant::now();
+
+        let times = LeaseTimes::after(Lease::DEFAULT, sent);
+        assert_eq!(times.deadline, sent + Duration::from_secs(10));
+        assert_eq!(times.renew_at, sent + Duration::from_secs(5));
+
+        let fast = Lease::with_renew(interval!(800 ms), interval!(200 ms)).unwrap();
+        let times = LeaseTimes::after(fast, sent);
+        assert_eq!(times.deadline, sent + Duration::from_millis(800));
+        assert_eq!(times.renew_at, sent + Duration::from_millis(200));
+    }
+
+    proptest! {
+        /// The batch's rule and the idle wake-up agree: a store is due exactly from the instant the
+        /// sequencer sleeps until.
+        #[test]
+        fn a_store_is_due_exactly_from_its_instant(
+            period_ms in prop::option::of(0_u64..100_000),
+            stored_ms in 0_u64..100_000,
+            now_ms in 0_u64..300_000,
+        ) {
+            let start = Instant::now();
+            let interval = match period_ms {
+                None => TokenInterval::EveryBatch,
+                Some(ms) => TokenInterval::Every(
+                    interval::Interval::new(Duration::from_millis(ms.max(1))).unwrap(),
+                ),
+            };
+            let mut due = TokenDue::new(interval, start);
+            due.stored(start + Duration::from_millis(stored_ms));
+            let now = start + Duration::from_millis(now_ms);
+
+            let at = due.persist_at(Stored::Behind).unwrap();
+            prop_assert_eq!(due.persist_due(Stored::Behind, now), now >= at);
+            prop_assert_eq!(at - (start + Duration::from_millis(stored_ms)), interval.period());
+            prop_assert!(!due.persist_due(Stored::Current, now));
+        }
+
+        /// A lease is always renewed before its deadline.
+        #[test]
+        fn a_lease_is_renewed_before_it_may_expire(ttl_ms in 2_u64..100_000, renew_ms in 1_u64..100_000) {
+            let sent = Instant::now();
+            let ttl = interval::Interval::new(Duration::from_millis(ttl_ms)).unwrap();
+            let renew = interval::Interval::new(Duration::from_millis(renew_ms)).unwrap();
+
+            for lease in [Some(Lease::new(ttl)), Lease::with_renew(ttl, renew)].into_iter().flatten() {
+                let times = LeaseTimes::after(lease, sent);
+                prop_assert!(times.renew_at < times.deadline);
+                prop_assert_eq!(times.deadline - sent, ttl.get());
+            }
+        }
     }
 }
