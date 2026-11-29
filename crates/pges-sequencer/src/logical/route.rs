@@ -105,3 +105,89 @@ impl Routes {
         Ok(Self(routes))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: i32, schema: &str, outbox: bool) -> statement::logical_stores::Row {
+        statement::logical_stores::Row {
+            store_id: id,
+            schema_name: schema.to_owned(),
+            outbox,
+        }
+    }
+
+    #[test]
+    fn outbox_stores_are_skipped_and_others_routed() {
+        let routes = Routes::default()
+            .merged(vec![row(1, "orders", false), row(2, "mail", true)])
+            .unwrap();
+
+        assert_eq!(
+            routes.get("orders"),
+            Some(Route::Store(store::StoreId::new(1)))
+        );
+        assert_eq!(routes.get("mail"), Some(Route::Skipped));
+        assert_eq!(routes.get("other"), None);
+        assert_eq!(
+            routes.stores().collect::<Vec<_>>(),
+            vec![("orders", store::StoreId::new(1))]
+        );
+        assert!(!routes.only_outbox());
+    }
+
+    #[test]
+    fn a_skipped_schema_stays_skipped_until_it_becomes_a_store() {
+        let mut routes = Routes::default();
+        routes.skip_unknown("later".to_owned());
+        let routes = routes.merged(vec![row(1, "orders", false)]).unwrap();
+        assert_eq!(routes.get("later"), Some(Route::Skipped));
+
+        let routes = routes
+            .merged(vec![row(1, "orders", false), row(3, "later", false)])
+            .unwrap();
+        assert_eq!(
+            routes.get("later"),
+            Some(Route::Store(store::StoreId::new(3)))
+        );
+    }
+
+    #[test]
+    fn skip_unknown_keeps_a_known_route() {
+        let mut routes = Routes::default()
+            .merged(vec![row(1, "orders", false)])
+            .unwrap();
+        routes.skip_unknown("orders".to_owned());
+
+        assert_eq!(
+            routes.get("orders"),
+            Some(Route::Store(store::StoreId::new(1)))
+        );
+    }
+
+    #[test]
+    fn only_outbox_needs_a_skipped_store_and_no_routed_one() {
+        assert!(!Routes::default().only_outbox());
+        assert!(
+            Routes::default()
+                .merged(vec![row(2, "mail", true)])
+                .unwrap()
+                .only_outbox()
+        );
+        assert!(
+            !Routes::default()
+                .merged(vec![row(1, "orders", false), row(2, "mail", true)])
+                .unwrap()
+                .only_outbox()
+        );
+    }
+
+    #[test]
+    fn an_invalid_schema_name_is_invalid() {
+        assert!(matches!(
+            Routes::default().merged(vec![row(1, "Orders", false)]),
+            Err(source::SourceError::Invalid(_))
+        ));
+    }
+}

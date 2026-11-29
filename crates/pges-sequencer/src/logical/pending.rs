@@ -165,3 +165,142 @@ pub(super) async fn running(pool: &PgPool, xids: &[i64]) -> Result<Vec<i64>, sou
 
     Ok(running)
 }
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use pges_core::{category, commit, store};
+
+    use super::*;
+
+    fn commit_ref(n: u64) -> source::CommitRef {
+        source::CommitRef::new(
+            store::StoreId::new(1),
+            commit::CommitId::from_uuid(uuid::Uuid::from_u128(
+                0x0190_0000_0000_7000_8000_0000_0000_0000 | u128::from(n),
+            ))
+            .unwrap(),
+            category::CategoryId::new(1),
+            commit::EventCount::new(1).unwrap(),
+        )
+    }
+
+    /// A transaction with xid `xid`, ending at `xid * 100`, holding `commits` commits numbered after
+    /// `xid * 1000`.
+    fn transaction(xid: u32, commits: usize) -> decoder::Transaction {
+        decoder::Transaction {
+            xid: pgoutput::TransactionId(xid),
+            commits: (0..commits)
+                .map(|n| commit_ref(u64::from(xid) * 1000 + n as u64))
+                .collect(),
+            end: lsn::Lsn::new(u64::from(xid) * 100),
+        }
+    }
+
+    fn limit(n: usize) -> NonZeroUsize {
+        NonZeroUsize::new(n).unwrap()
+    }
+
+    #[test]
+    fn nothing_is_taken_before_it_is_visible() {
+        let mut pending = Pending::default();
+        pending.push(transaction(1, 2));
+
+        assert_eq!(pending.take(limit(10)), Taken::default());
+        assert_eq!(pending.commits(), 2);
+        assert_eq!(pending.unknown_xids(), vec![1]);
+    }
+
+    #[test]
+    fn visibility_stops_at_the_first_running_transaction() {
+        let mut pending = Pending::default();
+        for xid in 1..=3 {
+            pending.push(transaction(xid, 1));
+        }
+
+        pending.mark_visible(&[2]);
+        assert_eq!(pending.unknown_xids(), vec![2, 3]);
+        let taken = pending.take(limit(10));
+        assert_eq!(taken.commits, transaction(1, 1).commits);
+        assert_eq!(taken.end, Some(lsn::Lsn::new(100)));
+        assert!(!pending.has_visible());
+
+        pending.mark_visible(&[]);
+        assert_eq!(pending.take(limit(10)).end, Some(lsn::Lsn::new(300)));
+        assert!(pending.is_empty());
+        assert_eq!(pending.commits(), 0);
+    }
+
+    #[test]
+    fn a_transaction_is_taken_whole_even_past_the_limit() {
+        let mut pending = Pending::default();
+        pending.push(transaction(1, 3));
+        pending.push(transaction(2, 1));
+        pending.mark_visible(&[]);
+
+        let taken = pending.take(limit(2));
+        assert_eq!(taken.commits.len(), 3);
+        assert_eq!(taken.end, Some(lsn::Lsn::new(100)));
+        assert_eq!(pending.commits(), 1);
+        assert!(pending.has_visible());
+    }
+
+    #[test]
+    fn clear_forgets_everything() {
+        let mut pending = Pending::default();
+        pending.push(transaction(1, 1));
+        pending.mark_visible(&[]);
+        pending.note_invisible(Instant::now());
+        pending.clear();
+
+        assert!(pending.is_empty());
+        assert!(!pending.has_visible());
+        assert_eq!(pending.commits(), 0);
+    }
+
+    proptest! {
+        /// Taking hands out visible transactions whole and in order, within the limit unless the commits
+        /// of one transaction alone pass it, and keeps the commit count right.
+        #[test]
+        fn take_keeps_order_and_wholeness(
+            sizes in prop::collection::vec(0usize..5, 0..20),
+            running in prop::collection::vec(1u32..21, 0..5),
+            limit_n in 1usize..8,
+        ) {
+            let mut pending = Pending::default();
+            for (at, size) in sizes.iter().enumerate() {
+                pending.push(transaction(u32::try_from(at).unwrap() + 1, *size));
+            }
+            let running: Vec<i64> = running.into_iter().map(i64::from).collect();
+            pending.mark_visible(&running);
+            let visible_prefix = sizes
+                .iter()
+                .enumerate()
+                .take_while(|(at, _)| !running.contains(&(i64::try_from(*at).unwrap() + 1)))
+                .count();
+
+            let mut expected = Vec::new();
+            let mut taken_n = 0;
+            let mut non_empty = 0;
+            for (at, size) in sizes.iter().enumerate().take(visible_prefix) {
+                if !expected.is_empty() && expected.len() + size > limit_n {
+                    break;
+                }
+                expected.extend(transaction(u32::try_from(at).unwrap() + 1, *size).commits);
+                taken_n += 1;
+                non_empty += usize::from(*size > 0);
+            }
+
+            let taken = pending.take(limit(limit_n));
+            prop_assert_eq!(&taken.commits, &expected);
+            prop_assert!(taken.commits.len() <= limit_n || non_empty == 1);
+            prop_assert_eq!(
+                taken.end,
+                (taken_n > 0).then(|| lsn::Lsn::new(u64::try_from(taken_n).unwrap() * 100))
+            );
+            prop_assert_eq!(pending.commits(), sizes.iter().skip(taken_n).sum::<usize>());
+            prop_assert_eq!(pending.has_visible(), taken_n < visible_prefix);
+        }
+    }
+}

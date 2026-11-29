@@ -145,7 +145,166 @@ pub(super) fn decode_token(token: &[u8]) -> Result<Option<lsn::Lsn>, source::Sou
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    const INTERVAL: Duration = Duration::from_secs(10);
+
+    fn at(n: u64) -> lsn::Lsn {
+        lsn::Lsn::new(n)
+    }
+
+    #[test]
+    fn a_stream_resumes_after_its_token() {
+        let progress = Progress::new(Some(at(0x200)), Instant::now());
+
+        assert!(progress.covers(at(0x200)));
+        assert!(!progress.covers(at(0x201)));
+        assert_eq!(progress.delivered(), at(0x200));
+        assert_eq!(progress.acked(), at(0x200));
+        assert_eq!(progress.token(), encode_token(at(0x200)));
+        assert_eq!(
+            Progress::new(None, Instant::now()).token(),
+            Vec::<u8>::new()
+        );
+    }
+
+    #[test]
+    fn the_idle_position_is_due_once_per_interval() {
+        let start = Instant::now();
+        let mut progress = Progress::new(Some(at(0x100)), start);
+        assert!(!progress.idle_due(INTERVAL, start + INTERVAL));
+        assert_eq!(progress.idle_wait(INTERVAL, start + INTERVAL), INTERVAL);
+
+        progress.note_idle(at(0x180), Backlog::Empty);
+        assert!(!progress.idle_due(INTERVAL, start + Duration::from_secs(4)));
+        assert_eq!(
+            progress.idle_wait(INTERVAL, start + Duration::from_secs(4)),
+            Duration::from_secs(6)
+        );
+        assert!(progress.idle_due(INTERVAL, start + INTERVAL));
+        assert_eq!(
+            progress.idle_wait(INTERVAL, start + INTERVAL),
+            Duration::ZERO
+        );
+
+        progress.begin_batch(start + INTERVAL);
+        assert_eq!(progress.token(), encode_token(at(0x180)));
+        assert!(!progress.idle_due(INTERVAL, start + INTERVAL * 3));
+    }
+
+    #[test]
+    fn an_idle_position_with_a_backlog_is_ignored() {
+        let mut progress = Progress::new(Some(at(0x100)), Instant::now());
+        progress.note_idle(at(0x180), Backlog::Pending);
+        progress.begin_batch(Instant::now());
+
+        assert_eq!(progress.delivered(), at(0x100));
+    }
+
+    #[test]
+    fn an_empty_or_invalid_ack_confirms_nothing() {
+        let mut progress = Progress::new(Some(at(0x100)), Instant::now());
+
+        assert_eq!(progress.ack(&[]).unwrap(), None);
+        assert!(matches!(
+            progress.ack(&[1, 2, 3]),
+            Err(source::SourceError::Invalid(_))
+        ));
+        assert_eq!(progress.acked(), at(0x100));
+    }
+
+    #[derive(Debug, Clone)]
+    enum Step {
+        /// A keepalive or an empty transaction at this distance past the newest position seen.
+        Idle { ahead: u64, backlog: Backlog },
+        /// A batch handing out transactions up to this distance past the newest position seen, if any.
+        Batch { ahead: Option<u64> },
+        /// The sequencer stores the token of the batch this many batches back.
+        Ack { back: usize },
+        /// Time passes.
+        Wait { secs: u64 },
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            (
+                1u64..100,
+                prop_oneof![Just(Backlog::Empty), Just(Backlog::Pending)]
+            )
+                .prop_map(|(ahead, backlog)| Step::Idle { ahead, backlog }),
+            prop::option::of(1u64..100).prop_map(|ahead| Step::Batch { ahead }),
+            (0usize..4).prop_map(|back| Step::Ack { back }),
+            (0u64..20).prop_map(|secs| Step::Wait { secs }),
+        ]
+    }
+
+    proptest! {
+        /// Tokens round-trip; zero is the empty token.
+        #[test]
+        fn tokens_round_trip(n in any::<u64>()) {
+            let token = encode_token(at(n));
+            prop_assert_eq!(decode_token(&token).unwrap(), (n != 0).then(|| at(n)));
+            prop_assert_eq!(token.len(), if n == 0 { 0 } else { TOKEN_LEN });
+        }
+
+        /// Batch tokens never go back; the slot is confirmed only to a token the sequencer stored, never
+        /// past the newest one, and never backwards; an idle position moves the token only when it was
+        /// seen with nothing pending.
+        #[test]
+        fn positions_only_move_forward(
+            resume in prop::option::of(1u64..1_000),
+            steps in prop::collection::vec(step(), 0..60),
+        ) {
+            let start = Instant::now();
+            let mut now = start;
+            let mut progress = Progress::new(resume.map(at), start);
+            let mut seen = resume.unwrap_or(0);
+            let mut quiet_idle = resume.unwrap_or(0);
+            let mut tokens = vec![progress.token()];
+            let mut stored: Option<lsn::Lsn> = None;
+            let mut confirmed: Option<lsn::Lsn> = None;
+
+            for step in steps {
+                match step {
+                    Step::Idle { ahead, backlog } => {
+                        seen += ahead;
+                        progress.note_idle(at(seen), backlog);
+                        if backlog == Backlog::Empty {
+                            quiet_idle = seen;
+                        }
+                    }
+                    Step::Batch { ahead } => {
+                        let before = progress.delivered();
+                        progress.begin_batch(now);
+                        prop_assert!(progress.delivered().get() <= before.get().max(quiet_idle));
+                        if let Some(ahead) = ahead {
+                            seen += ahead;
+                            progress.deliver(at(seen));
+                        }
+                        prop_assert!(progress.delivered() >= before);
+                        tokens.push(progress.token());
+                    }
+                    Step::Ack { back } => {
+                        let token = &tokens[tokens.len().saturating_sub(back + 1)];
+                        let decoded = decode_token(token).unwrap();
+                        stored = stored.max(decoded);
+                        let confirm = progress.ack(token).unwrap();
+                        prop_assert_eq!(confirm.is_some(), decoded.is_some());
+                        if let Some(confirm) = confirm {
+                            prop_assert_eq!(Some(confirm), stored.max(resume.map(at)));
+                            prop_assert!(confirmed.is_none_or(|before| confirm >= before));
+                            prop_assert!(confirm <= progress.delivered());
+                            confirmed = Some(confirm);
+                        }
+                    }
+                    Step::Wait { secs } => now += Duration::from_secs(secs),
+                }
+                prop_assert!(progress.acked() <= progress.delivered());
+            }
+        }
+    }
 
     #[test]
     fn tokens_round_trip_and_empty_means_none() {
