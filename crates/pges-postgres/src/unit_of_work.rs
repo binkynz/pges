@@ -11,34 +11,19 @@ use crate::{append, error, error::DbResult as _, load, read, sql, store};
 /// committing rolls back. [`UnitOfWork::wrap`] gives a [`WrappedUnitOfWork`] in a transaction the caller
 /// owns instead.
 ///
-/// Separate [`UnitOfWork::append`] calls lock streams in call order, so two units of work appending to the
-/// same streams in different orders can deadlock; the loser fails with a retryable database error.
-/// [`UnitOfWork::append_many`] locks in stream id order. It sets `plan_cache_mode = force_custom_plan` for
-/// its own statements and puts the transaction's previous value back after them.
+/// Separate [`UnitOfWork::append`] calls lock streams in call order. Two units of work appending to the same
+/// streams in different orders can deadlock; the loser fails with a retryable database error.
+/// [`UnitOfWork::append_many`] locks in stream id order.
 ///
-/// After an append fails in a way that aborts or partly writes the transaction (a database error, a
-/// duplicate or skewed commit id, or any [`UnitOfWork::append_many`] that fails or is dropped before it
-/// completes), or a statement of the caller's through [`UnitOfWork::conn`] fails, [`UnitOfWork::commit`]
-/// rolls back and fails with [`TransactionError::Aborted`]. PostgreSQL itself would turn that COMMIT into a ROLLBACK and report
-/// success. Conflicts from [`UnitOfWork::append`] write nothing and leave the unit of work usable. An
-/// [`UnitOfWork::append`] dropped before it completes also fails the unit of work: its statement may still
-/// raise, or have written its commit. So does a load that fails with a database error or is dropped before
-/// it completes: its statement's error may be left unread on the connection.
+/// A conflict from [`UnitOfWork::append`] writes nothing and leaves the unit of work usable. Other failures
+/// abort it; [`UnitOfWork::commit`] lists them. Loads ([`UnitOfWork::load`], [`UnitOfWork::handle`]) read on
+/// the transaction's connection, so they see its own appends.
 ///
-/// Savepoints on [`UnitOfWork::conn`] (`conn.begin()`) are allowed, but a savepoint begin that fails (on an
-/// aborted transaction) or is dropped before it completes makes sqlx roll back the whole transaction. The
-/// unit of work then fails: later appends with [`append::AppendError::TransactionEnded`] and `commit` with
-/// [`TransactionError::Aborted`]. The caller's own statements after it run in autocommit.
-///
-/// Loads ([`UnitOfWork::load`], [`UnitOfWork::handle`]) read on the transaction's connection, so they see its
-/// own appends.
-///
-/// The first append or load of an event type the store has not registered yet registers it on a second
-/// pooled connection, committed on its own (see [`store::Store::register`]): the type ids must be committed
-/// before a payload refers to them. A unit of work started by [`store::Store::begin`] on a pool of size 1
-/// cannot get that connection and fails with [`append::AppendError::NoSpareConnection`] or
-/// [`load::LoadError::NoSpareConnection`]; with a larger pool that is exhausted, it waits for the pool's
-/// acquire timeout. Call [`store::Store::register`] for every event type up front to avoid both.
+/// The first append or load of an event type the store has not registered yet needs a second pooled
+/// connection (see [`store::Store::register`]). A unit of work from [`store::Store::begin`] on a pool of size
+/// 1 then fails with [`append::AppendError::NoSpareConnection`] or [`load::LoadError::NoSpareConnection`].
+/// On a larger, exhausted pool it waits for the pool's acquire timeout. Call [`store::Store::register`] for
+/// every event type up front to avoid both.
 pub struct UnitOfWork<'a> {
     work: Work<'a, Transaction<'static, Postgres>>,
 }
@@ -71,9 +56,8 @@ impl<'a> UnitOfWork<'a> {
 
     /// The transaction's connection, for the caller's own statements.
     ///
-    /// If one of them fails, the transaction is aborted and [`UnitOfWork::commit`] fails with
-    /// [`TransactionError::Aborted`]. Savepoints are allowed; a failed or dropped savepoint begin ends the
-    /// transaction (see [`UnitOfWork`]).
+    /// A failed statement aborts the unit of work. Savepoints (`conn.begin()`) are allowed, but a savepoint
+    /// begin that fails or is dropped before it completes ends the whole transaction.
     pub fn conn(&mut self) -> &mut PgConnection {
         self.work.conn()
     }
@@ -90,6 +74,8 @@ impl<'a> UnitOfWork<'a> {
 
     /// Appends to several streams in one statement inside the transaction. See
     /// [`store::Store::append_many`].
+    ///
+    /// It sets `plan_cache_mode` for its own statement and puts the transaction's value back after it.
     pub fn append_many<'b>(
         &'b mut self,
         entries: impl IntoIterator<Item = append::AppendEntry<'b>>,
@@ -115,6 +101,14 @@ impl<'a> UnitOfWork<'a> {
     ///
     /// It saves no snapshot, whatever the aggregate's policy: write one with the next append
     /// ([`append::Append::snapshot_after`]), which commits or rolls back with the events it covers.
+    ///
+    /// # Errors
+    ///
+    /// - Those of [`store::Store::load_snapshotted`].
+    /// - [`read::ReadError::Corrupt`] (as [`load::LoadError::Read`]): at REPEATABLE READ or SERIALIZABLE,
+    ///   retention truncated the stream during the load. The transaction's snapshot still shows the old floor,
+    ///   so the load cannot start again. Retry in a new transaction. A load never returns a state with
+    ///   versions missing.
     pub async fn load_snapshotted<A: aggregate::Snapshotted>(
         &mut self,
         stream_id: stream::StreamId,
@@ -124,9 +118,24 @@ impl<'a> UnitOfWork<'a> {
 
     /// Commits the transaction.
     ///
-    /// Fails with [`TransactionError::Aborted`], after rolling back, if a failed append, load or statement of
-    /// the caller's aborted the transaction, or an append or load was dropped before it completed. If that
-    /// rollback fails too, the error is still `Aborted`.
+    /// # Errors
+    ///
+    /// [`TransactionError::Aborted`], after rolling back, when any of these happened in the unit of work:
+    ///
+    /// - an append failed with a database error, [`append::AppendError::DuplicateCommit`] or
+    ///   [`append::AppendError::CommitIdSkew`];
+    /// - an [`UnitOfWork::append_many`] failed or was dropped before it completed, since it may have written
+    ///   part of its batch;
+    /// - an [`UnitOfWork::append`] was dropped before it completed, since its statement may still fail or may
+    ///   have written its commit;
+    /// - a load failed with a database error or was dropped before it completed;
+    /// - a statement of the caller's through [`UnitOfWork::conn`] failed;
+    /// - a savepoint begin on [`UnitOfWork::conn`] failed or was dropped, which ended the transaction. Later
+    ///   appends then fail with [`append::AppendError::TransactionEnded`], and the caller's own statements
+    ///   run in autocommit.
+    ///
+    /// The error is `Aborted` even if the rollback fails too. PostgreSQL itself would turn such a COMMIT into
+    /// a ROLLBACK and report success.
     pub async fn commit(mut self) -> Result<(), TransactionError> {
         if let Err(error) = self.work.check().await {
             if let TransactionError::Aborted = error {
@@ -196,9 +205,8 @@ pub struct WrappedUnitOfWork<'a> {
 impl<'a> WrappedUnitOfWork<'a> {
     /// The transaction's connection, for the caller's own statements.
     ///
-    /// If one of them fails, the transaction is aborted and [`WrappedUnitOfWork::finish`] fails with
-    /// [`TransactionError::Aborted`]. Savepoints are allowed; a failed or dropped savepoint begin ends the
-    /// transaction (see [`UnitOfWork`]).
+    /// A failed statement aborts the unit of work. Savepoints (`conn.begin()`) are allowed, but a savepoint
+    /// begin that fails or is dropped before it completes ends the whole transaction.
     pub fn conn(&mut self) -> &mut PgConnection {
         self.work.conn()
     }
@@ -215,6 +223,8 @@ impl<'a> WrappedUnitOfWork<'a> {
 
     /// Appends to several streams in one statement inside the transaction. See
     /// [`store::Store::append_many`].
+    ///
+    /// It sets `plan_cache_mode` for its own statement and puts the transaction's value back after it.
     pub fn append_many<'b>(
         &'b mut self,
         entries: impl IntoIterator<Item = append::AppendEntry<'b>>,
@@ -242,9 +252,10 @@ impl<'a> WrappedUnitOfWork<'a> {
     /// Checks that the transaction is still usable, and gives the connection back to the caller, who commits
     /// or rolls back. Ends nothing itself.
     ///
-    /// Fails with [`TransactionError::Aborted`] if a failed append, load or statement of the caller's aborted
-    /// the transaction, an append or load was dropped before it completed, or a failed or dropped savepoint
-    /// begin ended it; roll it back then.
+    /// # Errors
+    ///
+    /// [`TransactionError::Aborted`] in the cases [`UnitOfWork::commit`] lists. Roll the transaction back
+    /// then.
     pub async fn finish(mut self) -> Result<(), TransactionError> {
         self.work.check().await
     }

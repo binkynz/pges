@@ -27,18 +27,17 @@ pub struct Store {
 impl Store {
     /// Opens the store named in `config`.
     ///
-    /// With [`AutoMigrate::CreateOrMigrate`] it first applies the migrations, creating the store from the
-    /// [`StoreDefinition`] if it does not exist, with [`StoreConfig::migrate_config`]: it fails with
-    /// [`migrate::MigrateError::LockTimeout`] when other sessions hold the migration lock for longer than its
-    /// [`lock_wait`](migrate::MigrateConfig::lock_wait). Then it checks that the shared `pges` schema and the store schema (and, for a store with the outbox, its
-    /// outbox scope `<store>.outbox`) are at the version this crate needs and that their applied migrations
-    /// match the embedded ones, reads the store's `outbox` flag, lists the partitions of
-    /// `streams` so each append can name its stream's partition (with [`AppendRouting::Auto`], the
-    /// default), and loads the ids of its categories and event types.
+    /// With [`AutoMigrate::CreateOrMigrate`], creates the store if it does not exist and applies any
+    /// pending migrations first. Otherwise the schema must already be at the version this crate needs.
     ///
-    /// Fails with [`OpenError::StoreNotFound`] for a store that does not exist (and is not created), and with
-    /// [`OpenError::ClockSkewAboveStore`] if [`StoreConfig::max_clock_skew`] is set larger than the store's
-    /// own.
+    /// # Errors
+    ///
+    /// - [`OpenError::StoreNotFound`]: the store does not exist and auto-migrate is off.
+    /// - [`OpenError::SchemaBehind`] / [`OpenError::CrateTooOld`]: the schema and this crate do not match.
+    /// - [`OpenError::ChecksumMismatch`]: an applied migration differs from the one embedded in this crate.
+    /// - [`OpenError::ClockSkewAboveStore`]: [`StoreConfig::max_clock_skew`] exceeds the store's limit.
+    /// - [`OpenError::Migrate`]: a migration failed, including a wait for the migration lock that took
+    ///   longer than [`lock_wait`](migrate::MigrateConfig::lock_wait).
     pub async fn open(pool: PgPool, config: StoreConfig) -> Result<Self, OpenError> {
         let store_name = config.name.clone();
 
@@ -447,11 +446,12 @@ pub struct StoreDefinition {
     /// Hash partitions of `streams` and `snapshots`. Default 64, enough for about 1B streams. More partitions
     /// cost [`Store::append_many`] batches that touch many of them, which lock each one they touch.
     ///
-    /// A single append names its stream's partition ([`AppendRouting::Auto`]) only while one prepared
-    /// statement per partition fits each connection's statement cache with 36 entries to spare: sqlx's
-    /// `statement_cache_capacity` (default 100) at least `stream_partitions + 36`. The default 64 fit; with
-    /// more, appends go through `streams`, whose plans may lock every partition. Each partition statement
-    /// holds about 130 KB of plan cache per connection (8.6 MB at 64 partitions).
+    /// A single append names its stream's partition ([`AppendRouting::Auto`]) only while sqlx's
+    /// `statement_cache_capacity` (default 100) is at least `stream_partitions + 36`. The default 64 fits;
+    /// with more, appends go through `streams`, whose plans may lock every partition. [Sizing] in the
+    /// operations guide gives the memory cost per connection.
+    ///
+    /// [Sizing]: https://github.com/binkynz/pges/blob/main/docs/operations.md#sizing
     ///
     /// The partitions are `streams_p<remainder>` and `snapshots_p<remainder>`, the remainder padded with
     /// zeros to 3 digits, or to as many as the highest remainder has (`streams_p0000` to `streams_p1000` for
@@ -503,7 +503,9 @@ pub enum Outbox {
 pub enum AppendRouting {
     /// Name the stream's hash partition, so an append locks only that partition whatever the planner's
     /// statistics and `plan_cache_mode`, and its plan is reused. Each connection prepares one statement per
-    /// partition, about 130 KB of plan cache each.
+    /// partition; [Sizing] in the operations guide gives the memory cost.
+    ///
+    /// [Sizing]: https://github.com/binkynz/pges/blob/main/docs/operations.md#sizing
     ///
     /// [`Store::open`] falls back to [`AppendRouting::Streams`] when the statements do not fit the pool's
     /// statement cache (`statement_cache_capacity` below [`StoreDefinition::stream_partitions`] + 36), when

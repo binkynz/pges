@@ -179,15 +179,17 @@ pub(crate) fn outbox_scope(store: &core_store::StoreName) -> String {
 
 /// Applies every [`SHARED`] migration the database does not have yet.
 ///
-/// Fails if an applied migration was edited, or if the database requires a newer crate. Fails with
-/// [`MigrateError::SharedSchemaNotOwned`], before it reads or writes anything in the schema, when a schema
-/// `pges` exists and the current role (`current_user`) is not its owner, whatever the schema holds: migrate
-/// as the owner, or `SET ROLE` to it first.
+/// Call this on a connection that is not in a transaction. Each migration runs in its own transaction.
+/// Inside a caller's transaction, cancelling the future can silently roll back the caller's work.
 ///
-/// Run it on a connection outside a transaction. Each migration then runs in a transaction of its own, which a
-/// dropped future rolls back. On a connection already inside a transaction, each is a savepoint instead, and a
-/// future dropped while one begins rolls back the caller's whole transaction without its `Transaction`
-/// knowing, so its commit does nothing.
+/// # Errors
+///
+/// - [`MigrateError::SharedSchemaNotOwned`]: a schema `pges` exists and `current_user` does not own it.
+///   Nothing was read or written. Migrate as the owner, or `SET ROLE` to it first.
+/// - [`MigrateError::ChecksumMismatch`]: an applied migration was edited.
+/// - [`MigrateError::CrateTooOld`]: the database requires a newer crate.
+/// - [`MigrateError::LockTimeout`]: the migration lock stayed taken longer than [`MigrateConfig::lock_wait`].
+/// - [`MigrateError::Failed`]: a migration's SQL failed.
 pub fn run_shared<'a>(
     conn: &'a mut PgConnection,
     config: MigrateConfig,
@@ -199,35 +201,30 @@ pub fn run_shared<'a>(
 }
 
 /// Creates the store `name` from `definition` if it does not exist, then applies every [`STORE`] migration it
-/// does not have yet, and every [`OUTBOX`] migration of a store with the outbox. [`run_shared`] must have run
-/// first.
+/// does not have yet, and every [`OUTBOX`] migration of a store with the outbox.
 ///
-/// Store creation is one transaction: the schema, its `pges.stores` row, every [`STORE`] migration and the
-/// options in `definition` (with the outbox, every [`OUTBOX`] migration), so a store never exists part-way
-/// migrated. The definition of an existing
-/// store is never changed, and `definition` is then not read. A database holds stores of one outbox kind; a
-/// store whose [`store::StoreDefinition::outbox`] differs from the existing stores' fails with
-/// [`MigrateError::OutboxMismatch`]. Creating a store without the outbox fails with [`MigrateError::Failed`]
-/// (SQLSTATE 42501) when the `pges` publication exists and the role lacks the privileges of its owner, which
-/// adding the store's `commits` to it needs. Without the publication the store is created outside it, and the
-/// logical source adds it.
+/// Creating a store is one transaction, so a store never exists part-way migrated. The definition of an
+/// existing store never changes, and `definition` is then not read. Each store migration also holds the
+/// store's maintenance lock, so it never runs while an [`Admin`](crate::admin::Admin) operation does.
 ///
-/// Each store migration also holds the store's maintenance lock, so it never runs while an
-/// [`Admin`](crate::admin::Admin) operation of the store does. It waits for that lock as for the migration
-/// lock, within [`MigrateConfig::lock_wait`].
+/// It does not check who owns the schema `pges`, so a role with the store creator's privileges can create
+/// stores. Call it alone only after the owner ran [`run_shared`]; otherwise call [`run`], which checks.
 ///
-/// Unlike [`run_shared`], it does not check who owns the schema `pges`: it trusts the schema the owner
-/// migrated, so a role granted the store creator's privileges there can create stores without owning it. Call
-/// it alone only after the owner ran [`run_shared`] (or [`run`]); on a database whose `pges` may belong to
-/// someone else, run [`run`], which checks first. It does check the shared scope's version, before it changes
-/// anything: [`MigrateError::SharedSchemaMissing`] or [`MigrateError::SharedSchemaBehind`] until the owner
-/// migrated it to this crate's version, [`MigrateError::CrateTooOld`] or [`MigrateError::ChecksumMismatch`]
-/// (scope `pges`) as [`run_shared`] would fail.
+/// Call this on a connection that is not in a transaction. Each migration runs in its own transaction.
+/// Inside a caller's transaction, cancelling the future can silently roll back the caller's work.
 ///
-/// Run it on a connection outside a transaction. Each migration then runs in a transaction of its own, which a
-/// dropped future rolls back. On a connection already inside a transaction, each is a savepoint instead, and a
-/// future dropped while one begins rolls back the caller's whole transaction without its `Transaction`
-/// knowing, so its commit does nothing.
+/// # Errors
+///
+/// - [`MigrateError::SharedSchemaMissing`] / [`MigrateError::SharedSchemaBehind`]: the owner has not yet
+///   migrated the shared scope to this crate's version. Nothing was changed.
+/// - [`MigrateError::OutboxMismatch`]: [`store::StoreDefinition::outbox`] differs from the existing stores'.
+///   A database holds stores of one outbox kind.
+/// - [`MigrateError::Failed`] with SQLSTATE 42501: creating a store without the outbox needs the privileges
+///   of the `pges` publication's owner, when that publication exists.
+/// - [`MigrateError::ChecksumMismatch`] / [`MigrateError::CrateTooOld`]: as [`run_shared`], for the store or
+///   the shared scope.
+/// - [`MigrateError::LockTimeout`]: the migration lock or the store's maintenance lock stayed taken longer
+///   than [`MigrateConfig::lock_wait`].
 pub fn run_store<'a>(
     conn: &'a mut PgConnection,
     name: &'a core_store::StoreName,
@@ -241,10 +238,12 @@ pub fn run_store<'a>(
 
 /// Runs [`run_shared`], then [`run_store`]. [`MigrateConfig::lock_wait`] bounds both together.
 ///
-/// Run it on a connection outside a transaction. Each migration then runs in a transaction of its own, which a
-/// dropped future rolls back. On a connection already inside a transaction, each is a savepoint instead, and a
-/// future dropped while one begins rolls back the caller's whole transaction without its `Transaction`
-/// knowing, so its commit does nothing.
+/// Call this on a connection that is not in a transaction. Each migration runs in its own transaction.
+/// Inside a caller's transaction, cancelling the future can silently roll back the caller's work.
+///
+/// # Errors
+///
+/// Those of [`run_shared`] and [`run_store`].
 pub fn run<'a>(
     conn: &'a mut PgConnection,
     name: &'a core_store::StoreName,
@@ -262,17 +261,21 @@ pub fn run<'a>(
 /// migrations of every existing store, in name order. It creates no store. [`MigrateConfig::lock_wait`]
 /// bounds the whole run.
 ///
-/// Run it as the owner of the schema `pges`, as [`run_shared`] requires, before a release that needs the new
-/// schema starts; another role fails with [`MigrateError::SharedSchemaNotOwned`] before anything changes. It
-/// stops at the first scope that fails; the scopes migrated before stay migrated, and running it again
-/// continues. [`status`] shows where each scope stands.
+/// Run it as the owner of the schema `pges` before a release that needs the new schema starts. It migrates
+/// every store as the same role, so that role must own each store's objects too. It stops at the first scope
+/// that fails; scopes migrated before stay migrated, and running it again continues. [`status`] shows where
+/// each scope stands.
 ///
-/// It migrates every store as the same role. A store migration creates and alters that store's objects, so
-/// the role must own them as well: a store another role created, whose schema it may not create in or whose
-/// tables it does not own, fails with [`MigrateError::Failed`] (SQLSTATE 42501) when it has a migration to
-/// apply. Migrate such a store with [`run_store`] as its owner first; `run_all` then finds it current.
+/// Call this on a connection that is not in a transaction. Each migration runs in its own transaction.
+/// Inside a caller's transaction, cancelling the future can silently roll back the caller's work.
 ///
-/// Run it on a connection outside a transaction, as [`run`].
+/// # Errors
+///
+/// - Those of [`run_shared`], checked before anything changes.
+/// - [`MigrateError::Failed`] with SQLSTATE 42501: a store this role does not own has a migration to apply.
+///   Migrate that store with [`run_store`] as its owner first.
+/// - [`MigrateError::ChecksumMismatch`], [`MigrateError::CrateTooOld`], [`MigrateError::LockTimeout`] or
+///   [`MigrateError::Failed`] for a store's scope.
 pub fn run_all(
     conn: &mut PgConnection,
     config: MigrateConfig,
