@@ -24,7 +24,7 @@ pub enum ConnectError {
     /// The server asks for an authentication method this crate does not implement (GSSAPI, SSPI, Kerberos,
     /// or a SASL mechanism other than SCRAM-SHA-256 and SCRAM-SHA-256-PLUS).
     #[error("unsupported authentication method: {0}")]
-    UnsupportedAuthentication(String),
+    UnsupportedAuthentication(UnsupportedMethod),
     /// SCRAM-SHA-256 failed on the client side, e.g. the server's signature did not verify.
     #[error("SCRAM-SHA-256 authentication failed")]
     Scram(#[source] io::Error),
@@ -42,6 +42,30 @@ pub enum ConnectError {
     /// the client without SCRAM. No password was sent.
     #[error("channel binding is required, and the server would authenticate without it")]
     ChannelBindingRequired,
+}
+
+/// An authentication method the server asked for that this crate does not implement.
+#[derive(Debug, Clone, PartialEq, Eq, strum::Display)]
+#[non_exhaustive]
+pub enum UnsupportedMethod {
+    /// Kerberos V5.
+    #[strum(to_string = "Kerberos V5")]
+    KerberosV5,
+    /// GSSAPI.
+    #[strum(to_string = "GSSAPI")]
+    Gssapi,
+    /// SSPI.
+    #[strum(to_string = "SSPI")]
+    Sspi,
+    /// SCM credentials.
+    #[strum(to_string = "SCM credentials")]
+    ScmCredential,
+    /// SASL, without a mechanism this crate implements among those the server offers.
+    #[strum(to_string = "SASL mechanisms {mechanisms:?}")]
+    Sasl {
+        /// The mechanisms the server offers.
+        mechanisms: Vec<String>,
+    },
 }
 
 /// TLS could not be established (part of [`ConnectError`]). Not to be confused with
@@ -132,7 +156,7 @@ pub enum StreamError {
 
 /// An error report from the server (`ErrorResponse`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{severity:?}: {message} ({code})")]
+#[error("{severity}: {message} ({code})")]
 #[non_exhaustive]
 pub struct ServerError {
     /// How severe the error is.
@@ -154,8 +178,9 @@ impl ServerError {
     }
 }
 
-/// Severity of a [`ServerError`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Severity of a [`ServerError`]. It displays as PostgreSQL writes it: `ERROR`, `FATAL` or `PANIC`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+#[strum(serialize_all = "UPPERCASE")]
 #[non_exhaustive]
 pub enum Severity {
     /// The command failed; the session continues.
@@ -240,5 +265,26 @@ mod tests {
             error.source().map(ToString::to_string).as_deref(),
             Some("invalid server signature")
         );
+    }
+
+    #[test]
+    fn server_errors_and_unsupported_methods_read_as_postgresql_writes_them() {
+        let error = ServerError {
+            severity: Severity::Fatal,
+            code: SqlState::INVALID_PASSWORD,
+            message: "password authentication failed".to_owned(),
+            detail: None,
+            hint: None,
+        };
+        let sasl = UnsupportedMethod::Sasl {
+            mechanisms: vec!["SCRAM-SHA-1".to_owned()],
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "FATAL: password authentication failed (28P01)"
+        );
+        assert_eq!(UnsupportedMethod::Gssapi.to_string(), "GSSAPI");
+        assert_eq!(sasl.to_string(), r#"SASL mechanisms ["SCRAM-SHA-1"]"#);
     }
 }
