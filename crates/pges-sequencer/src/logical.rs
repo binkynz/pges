@@ -640,7 +640,7 @@ impl LogicalSource {
     /// Returns once the front transaction of the buffer is visible on the primary. Status updates go on
     /// meanwhile. Cancel safe: what it learnt is kept.
     async fn until_visible(&mut self) -> Result<(), source::SourceError> {
-        let mut pause = pending::VISIBILITY_POLL_MIN;
+        let mut pause = pending::VISIBILITY_POLL;
 
         loop {
             self.heartbeat().await?;
@@ -656,8 +656,7 @@ impl LogicalSource {
             }
 
             self.pending.note_invisible(Instant::now());
-            tokio::time::sleep(pause).await;
-            pause = (pause * 2).min(pending::VISIBILITY_POLL_MAX);
+            tokio::time::sleep(pause.pause()).await;
         }
     }
 

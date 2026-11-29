@@ -10,15 +10,18 @@ use pges_core::lsn;
 use pges_postgres::sql::typed::Query as _;
 use pges_replication::pgoutput;
 
-use crate::{source, sql::statement};
+use crate::{backoff, source, sql::statement};
 
 use super::decoder;
 
 /// The first pause between checks that a decoded transaction is visible: most writers finish their
 /// synchronous-commit wait within a millisecond or two.
-pub(super) const VISIBILITY_POLL_MIN: Duration = Duration::from_millis(1);
+const VISIBILITY_POLL_MIN: Duration = Duration::from_millis(1);
 /// The longest pause between those checks, so a slow standby adds at most this much latency once it answers.
-pub(super) const VISIBILITY_POLL_MAX: Duration = Duration::from_millis(50);
+const VISIBILITY_POLL_MAX: Duration = Duration::from_millis(50);
+/// The pauses between those checks.
+pub(super) const VISIBILITY_POLL: backoff::Doubling =
+    backoff::Doubling::new(VISIBILITY_POLL_MIN, VISIBILITY_POLL_MAX);
 /// How often a wait for a decoded transaction to become visible logs a warning.
 const VISIBILITY_WARN_EVERY: Duration = Duration::from_secs(10);
 
@@ -173,6 +176,18 @@ mod tests {
     use pges_core::{category, commit, store};
 
     use super::*;
+
+    #[test]
+    fn visibility_checks_pause_from_1_ms_doubling_up_to_50_ms() {
+        let mut poll = VISIBILITY_POLL;
+        let pauses: Vec<_> = std::iter::repeat_with(|| poll.pause()).take(8).collect();
+
+        let ms = Duration::from_millis;
+        assert_eq!(
+            pauses,
+            [ms(1), ms(2), ms(4), ms(8), ms(16), ms(32), ms(50), ms(50)]
+        );
+    }
 
     fn commit_ref(n: u64) -> source::CommitRef {
         source::CommitRef::new(

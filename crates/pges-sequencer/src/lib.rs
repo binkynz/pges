@@ -130,6 +130,9 @@ pub mod watch;
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
+// Only the logical source pauses between tries so far.
+#[cfg(feature = "source-logical")]
+mod backoff;
 mod lease;
 mod log;
 #[cfg(feature = "watch-notify")]
