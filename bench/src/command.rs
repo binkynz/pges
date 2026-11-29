@@ -11,7 +11,8 @@
 //! - `snapshots`: `Store::handle` with snapshots on a random stream, the aggregate saving one every
 //!   [`SNAPSHOT_EVERY`] events.
 //!
-//! `hot` loads from snapshots so the stream it grows does not make each load slower as the run goes on; its
+//! In the `hot` and `snapshots` modes every stream gets a snapshot before the warm-up, so no measured command
+//! replays a whole stream. `hot` loads from snapshots so the stream it grows does not make each load slower as the run goes on; its
 //! difference from `snapshots` at the same concurrency is the cost of the conflicts. An attempt is one call
 //! of `decide`: a command that conflicts runs again, up to `--max-attempts` times, and fails when every
 //! attempt conflicted (`exhausted`). Latency counts only the commands that succeeded, over every attempt.
@@ -30,11 +31,12 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sqlx::Executor as _;
 
 use pges::core::{aggregate, stream, version};
 use pges::postgres::{append, command, store};
 
-use crate::{append as bench_append, database, event, measure, report};
+use crate::{append as bench_append, database, event, measure, report, sql};
 
 /// Options of `pges-bench command`.
 #[derive(Debug, Clone, clap::Args)]
@@ -115,9 +117,12 @@ pub async fn run(server: &database::Server, args: &Args) -> Result<report::Repor
             "errors",
         ],
     );
+    // `append` first at each level, so the other modes can be compared with it.
+    let mut modes = args.modes.clone();
+    modes.sort_by_key(|mode| *mode != Mode::Append);
     for concurrency in &args.concurrency {
         let mut append_rate = None;
-        for mode in &args.modes {
+        for mode in &modes {
             let scratch = server.scratch().await?;
             let result = measure_mode(&scratch, *mode, *concurrency, max_attempts, args).await;
             scratch.cleanup().await?;
@@ -133,12 +138,9 @@ pub async fn run(server: &database::Server, args: &Args) -> Result<report::Repor
                 .map(|append| rate / append);
             let summary = load.latency.summary();
             let other_errors = load.errors.saturating_sub(measured.exhausted);
-            let started = load.calls + measured.exhausted;
-            // Each command's last attempt either committed or failed for a reason other than a conflict,
-            // unless it was exhausted, where every attempt conflicted.
-            let conflicts = measured.attempts.saturating_sub(load.calls + other_errors);
-            let attempts_per_command = if started > 0 {
-                measured.attempts as f64 / started as f64
+            let conflicts = measured.conflicts;
+            let attempts_per_command = if measured.commands > 0 {
+                measured.attempts as f64 / measured.commands as f64
             } else {
                 0.0
             };
@@ -217,15 +219,21 @@ struct Measured {
     load: measure::Load,
     /// Calls of `decide` over every command, or appends in the `append` mode.
     attempts: u64,
+    /// Attempts that ended in a version conflict.
+    conflicts: u64,
     /// Commands whose every attempt conflicted.
     exhausted: u64,
+    /// Commands run, whatever their outcome.
+    commands: u64,
 }
 
-/// Attempts and exhausted commands, counted across workers.
+/// What the commands did, counted across workers.
 #[derive(Default)]
 struct Counts {
     attempts: AtomicU64,
+    conflicts: AtomicU64,
     exhausted: AtomicU64,
+    commands: AtomicU64,
 }
 
 /// One call of a mode, run by every worker.
@@ -249,6 +257,7 @@ impl measure::Operation for CommandOperation {
         };
         let event = &self.events[rng.below(self.events.len())];
 
+        self.counts.commands.fetch_add(1, Ordering::Relaxed);
         if self.mode == Mode::Append {
             self.counts.attempts.fetch_add(1, Ordering::Relaxed);
             self.store
@@ -273,6 +282,15 @@ impl measure::Operation for CommandOperation {
         };
         self.counts.attempts.fetch_add(attempts, Ordering::Relaxed);
 
+        // Every attempt but the last conflicted; the last conflicted too when the command was exhausted.
+        // A command that failed otherwise, in its load or its append, ended without a conflict.
+        let conflicts = match handled {
+            Err(command::HandleError::Conflict { .. }) => attempts,
+            _ => attempts.saturating_sub(1),
+        };
+        self.counts
+            .conflicts
+            .fetch_add(conflicts, Ordering::Relaxed);
         match handled {
             Ok(_) => Ok(1),
             Err(command::HandleError::Conflict { attempts, .. }) => {
@@ -315,6 +333,11 @@ async fn measure_on(
         .map(|_| stream::StreamId::new_v7())
         .collect();
     prefill(&store, &streams, args).await?;
+    if matches!(mode, Mode::Hot | Mode::Snapshots) {
+        snapshot(&store, &streams).await?;
+    }
+    // As autovacuum would, so no analyze of the prefill starts during the measurement.
+    pool.execute(sql::statement::ANALYZE.sql()).await?;
 
     let events: Arc<[event::BenchEvent]> =
         event::BenchEvent::batch(64, args.payload, &mut event::Rng::new(13)).into();
@@ -358,7 +381,9 @@ async fn measure_on(
     Ok(Measured {
         load,
         attempts: counts.attempts.load(Ordering::Relaxed),
+        conflicts: counts.conflicts.load(Ordering::Relaxed),
         exhausted: counts.exhausted.load(Ordering::Relaxed),
+        commands: counts.commands.load(Ordering::Relaxed),
     })
 }
 
@@ -395,6 +420,23 @@ async fn prefill(
     }
     while let Some(written) = tasks.join_next().await {
         written??;
+    }
+
+    Ok(())
+}
+
+/// Saves a snapshot of every stream, so the measured commands load from one as they would in a store that
+/// runs, not by replaying the whole prefill on their first command. Runs one command per stream, which
+/// appends one event and saves the snapshot as `SNAPSHOT_EVERY` asks.
+async fn snapshot(store: &store::Store, streams: &Arc<[stream::StreamId]>) -> Result<()> {
+    let event = event::BenchEvent::sized(1, &mut event::Rng::new(15));
+    for stream in streams.iter() {
+        store
+            .handle(*stream, |_: &Tally| {
+                Ok::<_, Infallible>(vec![event.clone()])
+            })
+            .snapshots()
+            .await?;
     }
 
     Ok(())

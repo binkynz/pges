@@ -18,7 +18,9 @@
 //!   `days - (days - 2) * r / n` days and applies it, so each run drops the leaves the window no longer keeps.
 //!
 //! The subscription's lag is from an append returning to its handler receiving the event, as in `wake`.
-//! A retention run that ends after `--duration` delays the end of the phase, and the report says so.
+//! A retention run that ends after `--duration` delays the end of the phase, and the report says so. The
+//! baseline runs first, so the retention phase meets a larger leaf for today and warmer caches; compare
+//! phases of one run, not across runs of other sizes.
 
 use std::{
     sync::{
@@ -29,6 +31,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use clap::ValueEnum as _;
 use serde_json::json;
 use sqlx::{Executor as _, PgPool};
 use tokio::{sync::oneshot, time::Instant};
@@ -133,18 +136,16 @@ pub async fn run(server: &database::Server, args: &Args) -> Result<report::Repor
 }
 
 /// Whether a phase applies retention.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum Phase {
     Baseline,
     Retention,
 }
 
 impl Phase {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Baseline => "baseline",
-            Self::Retention => "retention",
-        }
+    fn label(self) -> String {
+        self.to_possible_value()
+            .map_or_else(|| format!("{self:?}"), |value| value.get_name().to_owned())
     }
 }
 
@@ -162,11 +163,6 @@ async fn measure_all(
     report: &mut report::Report,
 ) -> Result<()> {
     let url = Url::parse(scratch.url()).context("parsing the scratch database URL")?;
-    let writer_role = url.username().to_owned();
-    ensure!(
-        !writer_role.is_empty(),
-        "the scratch database URL names no role"
-    );
     let database = url.path().trim_start_matches('/').to_owned();
 
     // Appends, loads, the subscription and retention's sessions share it; none waits for a connection.
@@ -175,6 +171,11 @@ async fn measure_all(
         .await?;
     let store = prepare(&pool, &database, args).await?;
     fill(&pool, &store, args).await?;
+    let writer_role = sql::statement::current_user::Query::fixed()
+        .bind(sql::statement::current_user::Params {})
+        .fetch_one(&pool)
+        .await?
+        .role;
 
     let sequencer_pool = scratch.pool(SEQUENCER_CONNECTIONS).await?;
     let mut source = logical::LogicalSource::new(
@@ -300,6 +301,11 @@ async fn fill(pool: &PgPool, store: &store::Store, args: &Args) -> Result<()> {
         "filled {} commits",
         filled.rows_affected()
     );
+    sql::statement::fill_retained_streams::Query::render(&values)
+        .bind(sql::statement::fill_retained_streams::Params {})
+        .execute(pool)
+        .await
+        .context("writing the filled streams")?;
 
     Ok(())
 }
@@ -329,6 +335,11 @@ async fn load_streams(
             .append(*id, version::ExpectedVersion::NoStream, &events)
             .await?;
     }
+    // As autovacuum would, so no analyze of the filled tables starts during a phase.
+    store
+        .pool()
+        .execute(sql::statement::VACUUM_ANALYZE.sql())
+        .await?;
 
     Ok(load_streams)
 }
@@ -595,7 +606,7 @@ fn push_phase(report: &mut report::Report, phase: Phase, measured: &Measured, ar
                 .or_else(|| measured.loads.first_error.clone()),
         }),
         vec![
-            phase.label().to_owned(),
+            phase.label(),
             report::rate(measured.appends.events_per_second()),
             triple(&append),
             report::rate(measured.loads.calls_per_second()),
@@ -609,6 +620,14 @@ fn push_phase(report: &mut report::Report, phase: Phase, measured: &Measured, ar
     );
 
     for (index, run) in measured.runs.iter().enumerate() {
+        if run.dropped == 0 || !run.refused.is_empty() {
+            eprintln!(
+                "warning: retention run {} dropped {} leaves and was refused {:?}; its time is not that of a drop",
+                index + 1,
+                run.dropped,
+                run.refused
+            );
+        }
         report.push(
             json!({
                 "bench": "retention-load",
@@ -623,10 +642,11 @@ fn push_phase(report: &mut report::Report, phase: Phase, measured: &Measured, ar
             }),
             vec![
                 format!(
-                    "run {} (keep {}d, {} dropped)",
+                    "run {} (keep {}d, {} dropped, {} refused)",
                     index + 1,
                     run.keep_days,
-                    run.dropped
+                    run.dropped,
+                    run.refused.len()
                 ),
                 "-".into(),
                 "-".into(),

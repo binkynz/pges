@@ -46,8 +46,8 @@ Notes on method:
 - `append` runs `ANALYZE` after its prefill, as autovacuum would. `--statistics autovacuum` skips it, so the
   appends start with the plans the prefill cached.
 - `append` runs a `CHECKPOINT` first, unless `--checkpoint skip`.
-- `append`, `outbox-notify` and `load` run unmeasured for `--warmup` first, so connections are open and
-  statements prepared.
+- `append`, `outbox-notify`, `load`, `command`, `run-pg`'s lag run and `retention-load` run unmeasured for
+  `--warmup` first, so connections are open and statements prepared.
 - The sequencer's writers are an open loop. A call's latency counts from when it was due, so a stall shows in
   the calls it delayed. Each append's position is read back from the log by commit id, so the lag is exact
   per event.
