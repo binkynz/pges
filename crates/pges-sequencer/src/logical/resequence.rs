@@ -175,7 +175,11 @@ impl logical::LogicalSource {
                 .drop_slot(&slot, connection::DropWait::NoWait)
                 .await
         {
-            tracing::warn!(%slot, %error, "could not drop the new replication slot; resequence drops it when run again");
+            tracing::warn!(
+                %slot,
+                error = &error as &dyn std::error::Error,
+                "could not drop the new replication slot; resequence drops it when run again"
+            );
         }
         let _ = replication.close().await;
 
@@ -199,7 +203,11 @@ impl logical::LogicalSource {
         }
         .await;
         if let Err(error) = dropped {
-            tracing::warn!(%slot, %error, "could not drop the new replication slot; resequence drops it when run again");
+            tracing::warn!(
+                %slot,
+                error = &error as &dyn std::error::Error,
+                "could not drop the new replication slot; resequence drops it when run again"
+            );
         }
     }
 }
@@ -230,7 +238,10 @@ async fn under_lease<T>(
                         tracing::warn!(%fence, "lost the lease while resequencing");
                         return Err(logical::ResequenceError::LeaseLost);
                     }
-                    Err(error) => tracing::warn!(%error, "renewing the lease failed"),
+                    Err(error) => tracing::warn!(
+                        error = &error as &dyn std::error::Error,
+                        "renewing the lease failed"
+                    ),
                 }
             }
         }
@@ -522,6 +533,9 @@ async fn release(
 ) {
     let released = lease::end(conn, source.slot.pool(), fence, lease::End::Release).await;
     if let Err(error) = released {
-        tracing::warn!(%error, "could not release the lease; it expires by itself");
+        tracing::warn!(
+            error = &error as &dyn std::error::Error,
+            "could not release the lease; it expires by itself"
+        );
     }
 }

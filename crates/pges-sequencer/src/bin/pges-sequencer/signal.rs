@@ -40,7 +40,7 @@ impl Signals {
                 Err(error) => {
                     tracing::warn!(
                         target: crate::LOG_TARGET,
-                        %error,
+                        error = &error as &dyn std::error::Error,
                         signal = name,
                         "cannot listen for the signal",
                     );

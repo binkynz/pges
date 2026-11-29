@@ -126,7 +126,10 @@ impl Listener {
             Ok(Ok(None)) => Recheck::Empty,
             // A real problem with the queues shows again in the drain that follows a new listener.
             Ok(Err(error)) => {
-                tracing::debug!(%error, "the outbox source's recheck failed");
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "the outbox source's recheck failed"
+                );
                 Recheck::ListenerLost
             }
             Err(_) => {

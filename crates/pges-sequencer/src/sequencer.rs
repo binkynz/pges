@@ -672,7 +672,11 @@ async fn record_halt(ctx: &Ctx<'_>, term: &mut Term, reason: &str) {
     )
     .await;
     if let Err(error) = recorded {
-        tracing::error!(%error, reason, "the halt could not be recorded");
+        tracing::error!(
+            error = &error as &dyn std::error::Error,
+            reason,
+            "the halt could not be recorded"
+        );
     }
 }
 
