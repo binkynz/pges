@@ -12,7 +12,7 @@
 -- UTC (maintain/session.sql).
 WITH newest AS (
   SELECT max(uuid_extract_timestamp(
-           substring(pg_get_expr(c.relpartbound, c.oid) FROM 'TO \(''([0-9a-f-]{36})''\)')::uuid)) AS upper
+           substring(pg_get_expr(c.relpartbound, c.oid) FROM 'TO \(''([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})''\)')::uuid)) AS upper
   FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
   WHERE i.inhparent = to_regclass($1)
 ),
