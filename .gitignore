@@ -1,3 +1,8 @@
 /target
 /.pg
 /ci/upgrade/target
+# bench/run.sh: a published run keeps its JSON lines, commands and machine description; logs, partial
+# output and --quick dry runs stay local.
+/bench/results/*/*.log
+/bench/results/*/*.partial
+/bench/results/*-quick/
