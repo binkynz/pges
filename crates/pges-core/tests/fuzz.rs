@@ -68,6 +68,7 @@ fn store_names_follow_the_documented_rule() {
                     prop_assert!(!name.starts_with("pg_"), "{name:?}");
                     prop_assert_eq!(parsed.as_str(), name.as_str());
                 }
+                Err(store::StoreNameError::Keyword) => prop_assert!(identifier(&name, 40), "{name:?}"),
                 Err(_) => prop_assert!(
                     !identifier(&name, 40)
                         || name.starts_with("pg_")
