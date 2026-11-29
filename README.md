@@ -199,7 +199,7 @@ With the `otel` feature, an append with no trace from its metadata or scope reco
 
 ## Examples
 
-[`examples/`](examples) has runnable programs: `quickstart`, `unit_of_work`, `subscription`,
+[`examples/`](examples) has runnable programs: `quickstart`, `command`, `unit_of_work`, `subscription`,
 `multi_category`, `sharded`, `backfill`, `sequencer_logical`, `outbox`, `grpc_watch` and `metadata`. Run one
 with:
 

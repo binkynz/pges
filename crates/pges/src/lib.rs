@@ -18,7 +18,7 @@
     not(feature = "derive"),
     doc = " | `derive` | `pges-derive` | `#[derive(Event)]`, also at the root as `pges::Event` |"
 )]
-//! | [`postgres`] | `pges-postgres` | [`Store`](postgres::store::Store): appends, reads, loads, snapshots, units of work; migrations; [`Admin`](postgres::admin::Admin) for categories and partitions |
+//! | [`postgres`] | `pges-postgres` | [`Store`](postgres::store::Store): appends, reads, loads, snapshots, commands, units of work; migrations; [`Admin`](postgres::admin::Admin) for categories and partitions |
 #![cfg_attr(
     feature = "subscribe",
     doc = " | [`subscribe`] | `pges-subscribe` | subscriptions: `run_pg` (exactly once, in the projection's transaction) and `run` (at least once); wakers |"

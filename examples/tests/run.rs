@@ -7,6 +7,9 @@
 #[path = "../examples/backfill.rs"]
 mod backfill;
 #[allow(dead_code)]
+#[path = "../examples/command.rs"]
+mod command;
+#[allow(dead_code)]
 #[path = "../examples/grpc_watch.rs"]
 mod grpc_watch;
 #[allow(dead_code)]
@@ -37,6 +40,11 @@ mod unit_of_work;
 #[tokio::test(flavor = "multi_thread")]
 async fn quickstart_runs() -> anyhow::Result<()> {
     quickstart::run().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn command_runs() -> anyhow::Result<()> {
+    command::run().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
