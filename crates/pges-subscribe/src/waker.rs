@@ -152,8 +152,8 @@ mod sealed {
 /// Several wakers as one, at least one: resolves when any of them does.
 ///
 /// A waker that fails is left out until the next call, so one broken waker (for example an in-process
-/// channel whose sequencer stopped) does not stall the others. The call fails only when every waker failed,
-/// with the last error.
+/// channel whose sequencer stopped) does not stall the others. The call fails when every waker failed, with
+/// the last error, or at once when one fails with [`WakeError::Corrupt`], which stops the subscription.
 ///
 /// ```no_run
 /// # #[cfg(all(feature = "wake-notify", feature = "wake-poll"))]
@@ -214,7 +214,7 @@ impl Waker for Wakers {
             let (result, _, rest) = future::select_all(pending).await;
             match result {
                 Ok(high) => return Ok(high),
-                Err(error) if rest.is_empty() => return Err(error),
+                Err(error) if rest.is_empty() || !error.is_retried() => return Err(error),
                 Err(_) => pending = rest,
             }
         }
@@ -245,7 +245,8 @@ pub fn has_passed(high: &high_water::HighWater, known: &high_water::HighWater) -
 /// A boxed error from a waker.
 pub type BoxError = Box<dyn error::Error + Send + Sync + 'static>;
 
-/// A waker could not wait for changes.
+/// A waker could not wait for changes. A subscription retries after every error but
+/// [`WakeError::Corrupt`] ([`WakeError::is_retried`]).
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum WakeError {
@@ -258,12 +259,21 @@ pub enum WakeError {
     /// Any other failure, for custom wakers.
     #[error(transparent)]
     Other(BoxError),
-    /// A log row the waker read breaks an invariant of the schema, such as a negative position.
+    /// A log row the waker read breaks an invariant of the schema, such as a negative position. The
+    /// subscription stops: reading again cannot fix it.
     #[error("the waker read an invalid log row: {reason}")]
     Corrupt {
         /// What is wrong.
         reason: &'static str,
     },
+}
+
+impl WakeError {
+    /// Whether a subscription retries after this error instead of stopping: every error but
+    /// [`WakeError::Corrupt`].
+    pub fn is_retried(&self) -> bool {
+        !matches!(self, Self::Corrupt { .. })
+    }
 }
 
 impl From<sqlx::Error> for WakeError {
@@ -345,6 +355,33 @@ mod tests {
         let woken = Waker::changed(&mut wakers, &high(0, &[])).await.unwrap();
 
         assert_eq!(woken.store(), position!(2));
+    }
+
+    struct Corrupt;
+
+    impl Waker for Corrupt {
+        async fn changed(
+            &mut self,
+            _known: &high_water::HighWater,
+        ) -> Result<high_water::HighWater, WakeError> {
+            Err(WakeError::Corrupt {
+                reason: "a negative position",
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn any_fails_at_once_when_a_waker_read_a_corrupt_row() {
+        let mut wakers = Wakers::new(After(Duration::from_secs(60), 1)).or(Corrupt);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            Waker::changed(&mut wakers, &high(0, &[])),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(result, Err(WakeError::Corrupt { .. })));
     }
 
     #[tokio::test]
