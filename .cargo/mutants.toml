@@ -1,0 +1,3 @@
+# cargo-mutants, run by hand, never in CI: docs/testing.md (Mutation testing) has the commands.
+# Debug output is not behaviour worth a test.
+exclude_re = ["impl (std::)?(fmt::)?Debug for"]

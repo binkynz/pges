@@ -117,7 +117,7 @@
 
 /// A named point where a test can make this process fail, through the `fail` crate (feature `failpoints`):
 /// `fail::cfg("<name>", "panic")` crashes the task that reaches it. Without the feature it expands to nothing.
-/// docs/testing.md (Fail points) lists the points.
+/// docs/testing.md (Faults) lists the points.
 #[cfg(feature = "failpoints")]
 macro_rules! fail_point {
     ($name:literal) => {
