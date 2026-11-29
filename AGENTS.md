@@ -199,6 +199,10 @@ One error enum per operation (`AppendError`, `OpenError`). Variants describe wha
 produced the error, and never expose `sqlx::Error` as the only information. No `unwrap`/`expect`/`panic!`
 outside tests.
 
+A database error is a `Database(#[from] pges_postgres::error::DbError)` variant. The enums do not implement
+`From<sqlx::Error>` (only `DbError` and `HandlerError` do): internal code turns a driver result into a `DbError`
+with the doc-hidden `pges_postgres::error::DbResult::db()` before `?`.
+
 Exceptions: `pges_core::__private::{category, store_name, schema_version, check_types}`,
 `pges_subscribe::__private::subscription_name`, and the macros `category!`, `store_name!`, `interval!`,
 `position!`, `version!`, `subscription_name!`, `shards!`, `lanes!` and `source_kind!` panic on an invalid
@@ -283,8 +287,9 @@ as `deliver_pg` and `unit_of_work::Work` do.
   path dependencies carry `version` too, and a version bump changes the workspace version and every one of
   them.
 - A published crate depends on another workspace crate with an exact version (`version = "=0.2.0"`): they
-  share `#[doc(hidden)]` internals (`pges_postgres::sql`, `pges_core::__private`), so only crates of one
-  release work together. All crates are released together, with one version.
+  share `#[doc(hidden)]` internals (`pges_postgres::sql`, `pges_postgres::error::DbResult`,
+  `pges_core::__private`), so only crates of one release work together. All crates are released together,
+  with one version.
 - MSRV policy: the MSRV follows sqlx (currently 1.94); raising it is a minor-version change, with a
   CHANGELOG entry.
 

@@ -39,10 +39,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 - `#[derive(Event)]` takes `write_version` and `downcast(N => f, ...)` on a variant, so a release can read a
   new schema version while it still writes the previous one, until every reader decodes the new one.
   `codec::json::encode_downcast` and `codec::json::Downcaster` do the same for hand-written impls.
-- The name types share one set of constructors and conversions: `new` (a `const fn` for a `&'static str`),
-  `parse(impl Into<String>)`, `FromStr`, `TryFrom<String>`, `AsRef<str>`, `Display` and `as_str`.
-  `CategoryName` gains `FromStr`, `TryFrom<String>` and `AsRef<str>`; `StoreName` and `SubscriptionName`
-  gain `TryFrom<String>`.
+- The name types (`StoreName`, `CategoryName`, `SubscriptionName`) share one set of constructors and
+  conversions: `new` (a `const fn` for a `&'static str`), `parse(impl Into<String>)`, `FromStr`,
+  `TryFrom<String>`, `AsRef<str>`, `Display` and `as_str`. `CategoryName` gains `FromStr`,
+  `TryFrom<String>` and `AsRef<str>`; `StoreName` and `SubscriptionName` gain `TryFrom<String>`.
 
 ### Changed
 
