@@ -103,6 +103,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   longer repeat it in their message, so a reporter that walks the chain prints it once.
 - The sequencer logs a failed lease release and a failed token store at shutdown as warnings, and a failed
   close of a replication connection at debug level, instead of dropping the error.
+- A negative position read from the database is reported as corruption instead of read as the beginning:
+  `RetentionError::Corrupt` for a category's horizon, `RunError::Corrupt` for a store's log or `pges.stores`
+  row in the sequencer, and `WakeError::Corrupt` in the poll waker. The variants are new.
 
 ## [0.1.0] - 2026-11-28
 
