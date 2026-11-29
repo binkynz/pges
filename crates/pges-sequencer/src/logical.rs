@@ -161,7 +161,7 @@ impl LogicalSource {
                 .slot
                 .alter_failover(&mut replication, &prepared.slot, failover)
                 .await;
-            let _ = replication.close().await;
+            close(replication).await;
 
             return altered;
         }
@@ -181,7 +181,7 @@ impl LogicalSource {
                 self.decoder.routes(),
             )
             .await;
-        let _ = replication.close().await;
+        close(replication).await;
 
         // Recorded like a sequencer's halt, so `resequence` can recover before any sequencer started.
         if let Err(source::SourceError::Halt(lost)) = &created
@@ -677,6 +677,17 @@ fn transient(error: impl std::error::Error + Send + Sync + 'static) -> source::S
 
 fn transient_message(message: &str) -> source::SourceError {
     source::SourceError::Transient(message.into())
+}
+
+/// Closes a replication connection that is done with, whatever its last command returned. A failed close
+/// leaves the server to notice the closed socket.
+async fn close(replication: connection::ReplicationConnection) {
+    if let Err(error) = replication.close().await {
+        tracing::debug!(
+            error = &error as &dyn std::error::Error,
+            "closing the replication connection failed"
+        );
+    }
 }
 
 #[cfg(test)]

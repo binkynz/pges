@@ -101,6 +101,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   message again, not only its SQLSTATE.
 - `ResequenceError::CommitUnknown` and `ConnectError::Scram` return their cause from `Error::source` and no
   longer repeat it in their message, so a reporter that walks the chain prints it once.
+- The sequencer logs a failed lease release and a failed token store at shutdown as warnings, and a failed
+  close of a replication connection at debug level, instead of dropping the error.
 
 ## [0.1.0] - 2026-11-28
 
