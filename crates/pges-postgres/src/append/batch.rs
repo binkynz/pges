@@ -105,6 +105,7 @@ async fn set_plan_mode(
     let row = store
         .inner
         .sql
+        .append
         .plan_mode
         .bind(statement::plan_mode::Params { mode })
         .fetch_one(conn)
@@ -212,16 +213,20 @@ async fn run_append_many(
         .iter()
         .map(|p| prepare::expected_code(p.expected))
         .collect();
-    let event_counts: Vec<i16> = entries.iter().map(|p| p.event_count).collect();
-    let formats: Vec<i16> = entries.iter().map(|p| p.format.code()).collect();
-    let payloads: Vec<&[u8]> = entries.iter().map(|p| p.payload.as_slice()).collect();
+    let event_counts: Vec<i16> = entries.iter().map(|p| p.events.event_count).collect();
+    let formats: Vec<i16> = entries.iter().map(|p| p.events.format.code()).collect();
+    let payloads: Vec<&[u8]> = entries
+        .iter()
+        .map(|p| p.events.payload.as_slice())
+        .collect();
     let keys: Vec<Option<&str>> = entries.iter().map(|p| p.key.as_deref()).collect();
     let commit_ids: Vec<Uuid> = entries.iter().map(|p| p.commit_id.as_uuid()).collect();
 
     let rows = store
         .inner
         .sql
-        .append_many
+        .append
+        .many
         .bind(statement::append_many::Params {
             stream_ids,
             category_ids,

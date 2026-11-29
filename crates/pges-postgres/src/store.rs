@@ -127,6 +127,7 @@ impl Store {
             sql::StoreSql::new(&store_name, outbox, leaves, statement_cache_capacity(&pool));
         let mut catalog = catalog::Catalog::default();
         let categories: Vec<(category::CategoryId, String)> = statements
+            .catalog
             .categories
             .bind(sql::statement::categories::Params {})
             .fetch_all(&mut *conn)
@@ -137,6 +138,7 @@ impl Store {
             .collect();
         catalog.add_categories(&store_name, &categories);
         let types = statements
+            .catalog
             .all_types
             .bind(sql::statement::all_types::Params {})
             .fetch_all(&mut *conn)
@@ -254,6 +256,7 @@ impl Store {
         let names: Vec<&str> = types.to_vec();
         self.inner
             .sql
+            .catalog
             .register_types
             .bind(sql::statement::register_types::Params {
                 category_id: category.id.get(),
@@ -265,6 +268,7 @@ impl Store {
         let rows: Vec<(i32, String)> = self
             .inner
             .sql
+            .catalog
             .select_types
             .bind(sql::statement::select_types::Params {
                 category_id: category.id.get(),
@@ -324,6 +328,7 @@ impl Store {
         let rows: Vec<(i32, String)> = self
             .inner
             .sql
+            .catalog
             .category_types
             .bind(sql::statement::category_types::Params {
                 category_id: category_id.get(),
@@ -341,6 +346,7 @@ impl Store {
         let rows: Vec<(category::CategoryId, String)> = self
             .inner
             .sql
+            .catalog
             .categories
             .bind(sql::statement::categories::Params {})
             .fetch_all(&self.inner.pool)
