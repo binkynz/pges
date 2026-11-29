@@ -349,7 +349,7 @@ async fn prepare(pool: &PgPool, leaves: u32, args: &Args) -> Result<(store::Stor
 
 /// Registers `category` with daily buckets and creates its partition and leaves from `back` days before today
 /// to tomorrow, in one transaction.
-async fn create_leaves(
+pub(crate) async fn create_leaves(
     pool: &PgPool,
     values: &template::Values,
     category: category::CategoryName,

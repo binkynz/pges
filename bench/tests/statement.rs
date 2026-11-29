@@ -38,6 +38,8 @@ fn all_sql_comes_from_the_registry() -> Result<()> {
 async fn queries_match_their_registry_types() -> Result<()> {
     let db = pges_testing::TestDb::new().await?;
     let mut conn = setup(&db).await?;
+    // The run-pg statements read and write the read model.
+    conn.execute(statement::CREATE_PROJECTION.sql()).await?;
     let values = values();
 
     let mut failures = Vec::new();
@@ -94,9 +96,21 @@ async fn ddl_statements_run() -> Result<()> {
         &statement::COMMIT_ID_FUNCTION,
         &statement::STREAM_ID_FUNCTION,
         &statement::DATASET_CREATE,
+        &statement::CREATE_PROJECTION,
+        &statement::TRUNCATE_PROJECTION,
     ] {
         run(&mut conn, &mut ran, statement, &values).await?;
     }
+    let database = template::Ident::new(db.name()).unwrap();
+    run(
+        &mut conn,
+        &mut ran,
+        &statement::TRANSACTION_TIMEOUT,
+        &values
+            .clone()
+            .ident(template::IdentPlaceholder::Database, &database),
+    )
+    .await?;
     let mut tx = conn.begin().await?;
     run(&mut tx, &mut ran, &statement::UTC, &values).await?;
     tx.rollback().await?;
@@ -167,7 +181,13 @@ async fn setup(db: &pges_testing::TestDb) -> Result<PgConnection> {
 
 /// A value for every placeholder the crate's statements use.
 fn values() -> template::Values {
-    template::Values::new().store(&STORE_NAME).category(BENCH)
+    template::Values::new()
+        .store(&STORE_NAME)
+        .category(BENCH)
+        .ident(
+            template::IdentPlaceholder::Database,
+            &template::Ident::new("bench").unwrap(),
+        )
 }
 
 async fn run(

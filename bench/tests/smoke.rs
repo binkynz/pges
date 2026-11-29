@@ -302,3 +302,134 @@ async fn scale_runs() {
 
     db.cleanup_with_slots().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn command_runs() {
+    let report = run(&[
+        "command",
+        "--concurrency",
+        "1,4",
+        "--streams",
+        "20",
+        "--length",
+        "150",
+        "--duration",
+        "500ms",
+        "--warmup",
+        "100ms",
+    ])
+    .await;
+
+    assert_eq!(report.records.len(), 8);
+    for record in &report.records {
+        assert!(number(record, "commands") > 0.0, "{record}");
+        assert_eq!(number(record, "errors"), 0.0, "{record}");
+        assert!(
+            number(record, "attempts") >= number(record, "commands"),
+            "{record}"
+        );
+        match record["mode"].as_str().unwrap() {
+            "append" => assert_eq!(number(record, "conflicts"), 0.0, "{record}"),
+            _ => assert!(number(record, "vs_append") > 0.0, "{record}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_pg_runs() {
+    let report = run(&[
+        "run-pg",
+        "--events",
+        "2000",
+        "--batch-sizes",
+        "16,256",
+        "--shards",
+        "2",
+        "--lag-batch-size",
+        "64",
+        "--rate",
+        "200",
+        "--concurrency",
+        "4",
+        "--duration",
+        "1s",
+        "--warmup",
+        "200ms",
+        "--streams",
+        "200",
+    ])
+    .await;
+
+    assert_eq!(report.records.len(), 5);
+    for record in &report.records {
+        assert_eq!(number(record, "recovering"), 0.0, "{record}");
+        match record["what"].as_str().unwrap() {
+            "drain" | "drain sharded" => {
+                assert_eq!(number(record, "events"), 2000.0, "{record}");
+                assert!(number(record, "events_per_s") > 0.0, "{record}");
+            }
+            _ => {
+                assert!(number(record, "events") > 0.0, "{record}");
+                assert_eq!(number(record, "errors"), 0.0, "{record}");
+                assert_eq!(
+                    record["lag"]["count"].as_u64(),
+                    record["events"].as_u64(),
+                    "{record}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_load_runs() {
+    let report = run(&[
+        "retention-load",
+        "--days",
+        "6",
+        "--events",
+        "2000",
+        "--runs",
+        "2",
+        "--rate",
+        "100",
+        "--load-rate",
+        "50",
+        "--concurrency",
+        "2",
+        "--streams",
+        "100",
+        "--load-streams",
+        "5",
+        "--length",
+        "5",
+        "--duration",
+        "1s",
+        "--warmup",
+        "200ms",
+    ])
+    .await;
+
+    assert_eq!(report.records.len(), 4);
+    let mut dropped = 0.0;
+    for record in &report.records {
+        match record["what"].as_str().unwrap() {
+            "retention run" => {
+                dropped += number(record, "dropped");
+                assert!(record["refused"].as_array().unwrap().is_empty(), "{record}");
+            }
+            _ => {
+                assert!(number(record, "appends") > 0.0, "{record}");
+                assert!(number(record, "loads") > 0.0, "{record}");
+                assert_eq!(number(record, "errors"), 0.0, "{record}");
+                assert_eq!(number(record, "recovering"), 0.0, "{record}");
+                assert_eq!(
+                    number(record, "delivered"),
+                    number(record, "appends"),
+                    "{record}"
+                );
+            }
+        }
+    }
+    assert!(dropped > 0.0, "{:?}", report.records);
+}
