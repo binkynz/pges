@@ -90,7 +90,7 @@ use proc_macro::TokenStream;
 ///
 /// # Variant attributes
 ///
-/// `#[event(name = "...", version = N, upcast(1 => path, 2 => path, ...))]`
+/// `#[event(name = "...", version = N, upcast(1 => path, ...), write_version = W, downcast(N => path, ...))]`
 ///
 /// - `name` (required) is the stored type name. It never changes once events are written; the Rust variant
 ///   can be renamed freely. Names must be unique within the enum, and names starting with `$` are reserved
@@ -98,6 +98,8 @@ use proc_macro::TokenStream;
 /// - `version` (default 1) is the schema version written for this event. Bump it for any change that is
 ///   not an additive field with a default. Old events are never rewritten; they are upcast when decoded.
 /// - `upcast` lists one upcaster per older version; see [Upcasting](#upcasting).
+/// - `write_version` (default `version`) is the schema version written, at most `version`, and `downcast`
+///   lists one downcaster per version above it; see [Writing an older version](#writing-an-older-version).
 ///
 /// # Variant shapes
 ///
@@ -237,6 +239,64 @@ use proc_macro::TokenStream;
 /// # Ok::<(), pges_core::event::CodecError>(())
 /// ```
 ///
+/// # Writing an older version
+///
+/// A reader that does not know a version decodes it as `Decoded::Unknown`, and aggregate loads fail on it by
+/// default. So during a rolling deploy, the release that adds version `N` still writes version `N - 1`:
+/// `write_version = N - 1` with `downcast(N => f)`, where `f` turns the value of version `N` into the value
+/// of version `N - 1`. The next release, once every reader decodes version `N`, drops both and writes `N`.
+/// Downcaster `k` takes version `k` to `k - 1`; writing version `W` of version `N` needs one for each of `N`
+/// down to `W + 1`, run in that order. For `"json"` they have the type `pges_core::codec::json::Downcaster`,
+/// the signature of an upcaster. A downcaster's error makes encoding fail with `CodecError::Encode`.
+///
+/// ```
+/// use pges_derive::Event;
+///
+/// mod cast {
+///     use pges_core::event::BoxError;
+///     use serde_json::Value;
+///
+///     /// Version 2 added a required priority; version 1 readers have none.
+///     pub fn created_v1(mut value: Value) -> Result<Value, BoxError> {
+///         value.as_object_mut().ok_or("job.created v1 is not an object")?.insert("priority".into(), 0.into());
+///         Ok(value)
+///     }
+///
+///     pub fn created_v2(mut value: Value) -> Result<Value, BoxError> {
+///         value.as_object_mut().ok_or("job.created v2 is not an object")?.remove("priority");
+///         Ok(value)
+///     }
+/// }
+///
+/// #[derive(Debug, PartialEq, Event)]
+/// #[event(category = "jobs")]
+/// enum JobEvent {
+///     #[event(
+///         name = "job.created",
+///         version = 2,
+///         upcast(1 => cast::created_v1),
+///         write_version = 1,
+///         downcast(2 => cast::created_v2),
+///     )]
+///     Created { title: String, priority: u8 },
+/// }
+///
+/// use pges_core::event::{Decoded, Event as _, SchemaVersion};
+///
+/// let event = JobEvent::Created { title: "Paint".into(), priority: 2 };
+/// let mut data = Vec::new();
+/// event.encode(&mut data)?;
+///
+/// assert_eq!(event.schema_version(), SchemaVersion::FIRST);
+/// assert_eq!(data, br#"{"title":"Paint"}"#);
+/// let second = SchemaVersion::new(2).unwrap();
+/// assert_eq!(
+///     JobEvent::decode("job.created", second, br#"{"title":"Paint","priority":2}"#)?,
+///     Decoded::Event(event)
+/// );
+/// # Ok::<(), pges_core::event::CodecError>(())
+/// ```
+///
 /// # Unknown events and malformed data
 ///
 /// A type name the enum does not list, or a version above the variant's `version`, decodes to
@@ -283,6 +343,8 @@ use proc_macro::TokenStream;
 /// - `version = 0`;
 /// - an upcast chain that does not cover every version from 1 to `version - 1` exactly once, or an entry
 ///   outside that range;
+/// - a `write_version` of 0 or above `version`, or a downcast chain that does not cover every version from
+///   `version` down to `write_version + 1` exactly once, or an entry outside that range;
 /// - a `crate` value that is not a path, or has generic arguments;
 /// - a key given twice;
 /// - a field `#[serde]` attribute outside the list in [Serde attributes on fields](#serde-attributes-on-fields),

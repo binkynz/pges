@@ -22,9 +22,14 @@ pub(crate) struct EventEnum {
 pub(crate) struct EventVariant {
     pub(crate) ident: syn::Ident,
     pub(crate) name: syn::LitStr,
+    /// The newest version, which the variant decodes to.
     pub(crate) version: u16,
     /// `upcasters[i]` takes version `i + 1` to version `i + 2`.
     pub(crate) upcasters: Vec<syn::Path>,
+    /// The version the variant is written at: `version`, or an older one while readers roll out.
+    pub(crate) write_version: u16,
+    /// `downcasters[i]` takes version `version - i` to version `version - i - 1`, down to `write_version`.
+    pub(crate) downcasters: Vec<syn::Path>,
     pub(crate) shape: Shape,
 }
 
@@ -123,19 +128,19 @@ struct ContainerAttrs {
     krate: Option<syn::Path>,
 }
 
-/// `1 => path` inside `upcast(...)`.
-struct UpcastEntry {
+/// `1 => path` inside `upcast(...)` or `downcast(...)`.
+struct ChainEntry {
     from: syn::LitInt,
-    upcaster: syn::Path,
+    path: syn::Path,
 }
 
-impl Parse for UpcastEntry {
+impl Parse for ChainEntry {
     fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
         let from = input.parse()?;
         input.parse::<Token![=>]>()?;
-        let upcaster = input.parse()?;
+        let path = input.parse()?;
 
-        Ok(Self { from, upcaster })
+        Ok(Self { from, path })
     }
 }
 
@@ -259,7 +264,9 @@ fn parse_variant(variant: &syn::Variant) -> syn::Result<EventVariant> {
     let mut errors = Errors::default();
     let mut name: Option<syn::LitStr> = None;
     let mut version: Option<(u16, syn::LitInt)> = None;
-    let mut upcast: Option<(Span, Vec<UpcastEntry>)> = None;
+    let mut upcast: Option<(Span, Vec<ChainEntry>)> = None;
+    let mut write_version: Option<(u16, syn::LitInt)> = None;
+    let mut downcast: Option<(Span, Vec<ChainEntry>)> = None;
 
     for attr in variant
         .attrs
@@ -294,11 +301,34 @@ fn parse_variant(variant: &syn::Variant) -> syn::Result<EventVariant> {
                 }
                 let content;
                 syn::parenthesized!(content in meta.input);
-                let entries = content.parse_terminated(UpcastEntry::parse, Token![,])?;
+                let entries = content.parse_terminated(ChainEntry::parse, Token![,])?;
                 upcast = Some((meta.path.span(), entries.into_iter().collect()));
                 Ok(())
+            } else if meta.path.is_ident("write_version") {
+                let value: syn::LitInt = meta.value()?.parse()?;
+                if write_version.is_some() {
+                    return Err(meta.error("duplicate `write_version`"));
+                }
+                let number: u16 = value.base10_parse()?;
+                if number == 0 {
+                    return Err(syn::Error::new(value.span(), "schema versions start at 1"));
+                }
+                write_version = Some((number, value));
+                Ok(())
+            } else if meta.path.is_ident("downcast") {
+                if downcast.is_some() {
+                    return Err(meta.error("duplicate `downcast`"));
+                }
+                let content;
+                syn::parenthesized!(content in meta.input);
+                let entries = content.parse_terminated(ChainEntry::parse, Token![,])?;
+                downcast = Some((meta.path.span(), entries.into_iter().collect()));
+                Ok(())
             } else {
-                Err(meta.error("unknown variant attribute; expected `name`, `version` or `upcast`"))
+                Err(meta.error(
+                    "unknown variant attribute; expected `name`, `version`, `upcast`, `write_version` \
+                     or `downcast`",
+                ))
             }
         });
         errors.collect(parsed);
@@ -332,15 +362,37 @@ fn parse_variant(variant: &syn::Variant) -> syn::Result<EventVariant> {
             errors.collect(upcast_chain(span, current, Vec::new()))
         }
     };
+    let written = match &write_version {
+        Some((number, literal)) if *number > current => {
+            errors.push(syn::Error::new(
+                literal.span(),
+                format!("write_version {number} is above the variant's version {current}"),
+            ));
+            current
+        }
+        Some((number, _)) => *number,
+        None => current,
+    };
+    let downcasters = match downcast {
+        Some((span, entries)) => errors.collect(downcast_chain(span, current, written, entries)),
+        None => {
+            let span = write_version
+                .as_ref()
+                .map_or(variant.ident.span(), |(_, literal)| literal.span());
+            errors.collect(downcast_chain(span, current, written, Vec::new()))
+        }
+    };
 
     errors.finish()?;
 
-    match (name, shape, upcasters) {
-        (Some(name), Some(shape), Some(upcasters)) => Ok(EventVariant {
+    match (name, shape, upcasters, downcasters) {
+        (Some(name), Some(shape), Some(upcasters), Some(downcasters)) => Ok(EventVariant {
             ident: variant.ident.clone(),
             name,
             version: current,
             upcasters,
+            write_version: written,
+            downcasters,
             shape,
         }),
         _ => Err(syn::Error::new(
@@ -632,12 +684,73 @@ fn reject_serde_attrs(attrs: &[syn::Attribute], message: &str, errors: &mut Erro
     }
 }
 
-/// Orders the upcasters by the version they start from, and checks they cover `1..current` exactly.
-fn upcast_chain(
+/// Orders the downcasters from the newest version down, and checks they cover `written + 1..=current`
+/// exactly: one per version above the one written, each taking its version to the one before.
+fn downcast_chain(
     span: Span,
     current: u16,
-    entries: Vec<UpcastEntry>,
+    written: u16,
+    entries: Vec<ChainEntry>,
 ) -> syn::Result<Vec<syn::Path>> {
+    let mut errors = Errors::default();
+    let mut chain: BTreeMap<u16, syn::Path> = BTreeMap::new();
+    let expected = || {
+        if written == current {
+            return format!("version {current} is written as it is and has no downcasts");
+        }
+
+        let rest = match current - written {
+            1 => String::new(),
+            2 => format!(", {} => ...", written + 1),
+            _ => format!(", ..., {} => ...", written + 1),
+        };
+        format!(
+            "writing version {written} of version {current} needs downcast({current} => ...{rest})"
+        )
+    };
+
+    for entry in entries {
+        let Some(from) = errors.collect(entry.from.base10_parse::<u16>()) else {
+            continue;
+        };
+
+        if from <= written || from > current {
+            errors.push(syn::Error::new(
+                entry.from.span(),
+                format!("downcast entry {from} is out of range: {}", expected()),
+            ));
+        } else if chain.insert(from, entry.path).is_some() {
+            errors.push(syn::Error::new(
+                entry.from.span(),
+                format!("duplicate downcast entry for version {from}"),
+            ));
+        }
+    }
+
+    let missing: Vec<String> = (written + 1..=current)
+        .rev()
+        .filter(|version| !chain.contains_key(version))
+        .map(|version| version.to_string())
+        .collect();
+    if !missing.is_empty() {
+        let plural = if missing.len() == 1 { "" } else { "s" };
+        errors.push(syn::Error::new(
+            span,
+            format!(
+                "missing downcaster for version{plural} {}: {}",
+                missing.join(", "),
+                expected()
+            ),
+        ));
+    }
+
+    errors.finish()?;
+
+    Ok(chain.into_values().rev().collect())
+}
+
+/// Orders the upcasters by the version they start from, and checks they cover `1..current` exactly.
+fn upcast_chain(span: Span, current: u16, entries: Vec<ChainEntry>) -> syn::Result<Vec<syn::Path>> {
     let mut errors = Errors::default();
     let mut chain: BTreeMap<u16, syn::Path> = BTreeMap::new();
 
@@ -654,7 +767,7 @@ fn upcast_chain(
                     expected_upcasters(current)
                 ),
             ));
-        } else if chain.insert(from, entry.upcaster).is_some() {
+        } else if chain.insert(from, entry.path).is_some() {
             errors.push(syn::Error::new(
                 entry.from.span(),
                 format!("duplicate upcast entry for version {from}"),

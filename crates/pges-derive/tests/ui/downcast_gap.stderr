@@ -1,0 +1,23 @@
+error: downcast entry 1 is out of range: writing version 1 of version 3 needs downcast(3 => ..., 2 => ...)
+  --> tests/ui/downcast_gap.rs:11:29
+   |
+11 |         downcast(3 => cast, 1 => cast)
+   |                             ^
+
+error: missing downcaster for version 2: writing version 1 of version 3 needs downcast(3 => ..., 2 => ...)
+  --> tests/ui/downcast_gap.rs:11:9
+   |
+11 |         downcast(3 => cast, 1 => cast)
+   |         ^^^^^^^^
+
+error: write_version 3 is above the variant's version 2
+  --> tests/ui/downcast_gap.rs:14:84
+   |
+14 |     #[event(name = "job.assigned", version = 2, upcast(1 => cast), write_version = 3)]
+   |                                                                                    ^
+
+error: downcast entry 1 is out of range: version 1 is written as it is and has no downcasts
+  --> tests/ui/downcast_gap.rs:16:43
+   |
+16 |     #[event(name = "job.closed", downcast(1 => cast))]
+   |                                           ^

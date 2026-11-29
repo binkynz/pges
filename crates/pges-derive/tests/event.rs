@@ -641,3 +641,111 @@ fn integers_beyond_64_bits_round_trip() {
         event::Decoded::Event(moved)
     );
 }
+
+mod downcast {
+    use pges_core::event;
+
+    /// Version 1 of `job.created` had no priority.
+    pub fn created_v2(mut value: serde_json::Value) -> Result<serde_json::Value, event::BoxError> {
+        let object = value
+            .as_object_mut()
+            .ok_or("job.created v2 is not an object")?;
+        object
+            .remove("priority")
+            .ok_or("job.created v2 has no priority")?;
+
+        Ok(value)
+    }
+
+    pub fn fails(_: serde_json::Value) -> Result<serde_json::Value, event::BoxError> {
+        Err("cannot write version 1".into())
+    }
+}
+
+/// The release that adds version 2 of `job.created`: it reads both versions and still writes version 1.
+#[derive(Debug, Clone, PartialEq, Event)]
+#[event(category = "jobs")]
+enum RollingOut {
+    #[event(
+        name = "job.created",
+        version = 2,
+        upcast(1 => upcast::created_v1),
+        write_version = 1,
+        downcast(2 => downcast::created_v2)
+    )]
+    Created(Created),
+    #[event(
+        name = "job.renamed",
+        version = 2,
+        upcast(1 => upcast::created_v1),
+        write_version = 1,
+        downcast(2 => downcast::created_v2)
+    )]
+    Renamed {
+        order_id: Uuid,
+        title: String,
+        priority: u8,
+    },
+    #[event(
+        name = "job.assigned",
+        version = 2,
+        upcast(1 => upcast::created_v1),
+        write_version = 1,
+        downcast(2 => downcast::fails)
+    )]
+    Assigned(Assigned),
+}
+
+#[test]
+fn a_write_version_below_the_version_writes_the_downcast_data() {
+    let created = created();
+    let event = RollingOut::Created(created.clone());
+    let renamed = RollingOut::Renamed {
+        order_id: created.order_id,
+        title: created.title.clone(),
+        priority: created.priority,
+    };
+
+    for (event, name) in [(event, "job.created"), (renamed, "job.renamed")] {
+        let data = encode(&event);
+
+        assert_eq!(event::Event::schema_version(&event), v(1));
+        let written: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({ "order_id": created.order_id, "title": "Brakes" })
+        );
+        // A version 1 reader reads it, and so does this release, which upcasts it with priority 0.
+        let old = decode::<JobEvent>(name.replace("renamed", "created").as_str(), 1, &data);
+        assert!(matches!(old, event::Decoded::Event(JobEvent::Created(_))));
+        let upcast = decode::<RollingOut>(name, 1, &data);
+        assert!(matches!(upcast, event::Decoded::Event(_)));
+        // Data a version 2 writer wrote decodes as it is.
+        let current = serde_json::to_vec(&created).unwrap();
+        assert!(matches!(
+            decode::<RollingOut>(name, 2, &current),
+            event::Decoded::Event(_)
+        ));
+    }
+}
+
+#[test]
+fn a_failing_downcaster_fails_the_encode() {
+    let event = RollingOut::Assigned(Assigned {
+        assignee: Uuid::now_v7(),
+    });
+    let mut out = Vec::new();
+
+    let error = event::Event::encode(&event, &mut out).unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            event::CodecError::Encode {
+                type_name: "job.assigned",
+                ..
+            }
+        ),
+        "{error}"
+    );
+}

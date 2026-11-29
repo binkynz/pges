@@ -12,6 +12,12 @@ pub mod json {
     /// An error makes decoding fail with [`event::CodecError::Decode`], naming the stored schema version.
     pub type Upcaster = fn(serde_json::Value) -> Result<serde_json::Value, event::BoxError>;
 
+    /// Turns the JSON of one schema version of an event into the JSON of the version before it, so a writer
+    /// can keep writing the older version until every reader decodes the newer one.
+    ///
+    /// An error makes encoding fail with [`event::CodecError::Encode`].
+    pub type Downcaster = fn(serde_json::Value) -> Result<serde_json::Value, event::BoxError>;
+
     /// Appends `value` as JSON to `out`.
     pub fn encode<T: Serialize>(
         type_name: &'static str,
@@ -22,6 +28,32 @@ pub mod json {
             type_name,
             source: source.into(),
         })
+    }
+
+    /// Appends `value` as JSON to `out` at an older schema version: `downcasters[0]` takes `value`'s version
+    /// to the one before it, and so on; the last one produces the version written. With no downcasters it
+    /// behaves like [`encode`]. Fails with [`event::CodecError::Encode`] when `value` cannot be serialized or a
+    /// downcaster fails. With downcasters the value goes through [`serde_json::Value`], as in
+    /// [`decode_upcast`].
+    pub fn encode_downcast<T: Serialize>(
+        type_name: &'static str,
+        value: &T,
+        downcasters: &[Downcaster],
+        out: &mut Vec<u8>,
+    ) -> Result<(), event::CodecError> {
+        if downcasters.is_empty() {
+            return encode(type_name, value, out);
+        }
+
+        let encode_error =
+            |source: event::BoxError| event::CodecError::Encode { type_name, source };
+        let mut value =
+            serde_json::to_value(value).map_err(|source| encode_error(source.into()))?;
+        for downcaster in downcasters {
+            value = downcaster(value).map_err(encode_error)?;
+        }
+
+        encode(type_name, &value, out)
     }
 
     /// Reads `T` from JSON.
@@ -85,7 +117,7 @@ pub mod json {
 
     #[cfg(test)]
     mod tests {
-        use serde::Deserialize;
+        use serde::{Deserialize, Serialize};
 
         use super::*;
 
@@ -169,6 +201,78 @@ pub mod json {
                 matches!(
                     error,
                     event::CodecError::Decode { schema_version, .. } if schema_version.get() == 2
+                ),
+                "{error}"
+            );
+        }
+
+        #[derive(Serialize)]
+        struct NoteV3 {
+            text: String,
+            pinned: bool,
+        }
+
+        fn drop_pinned(mut value: serde_json::Value) -> Result<serde_json::Value, event::BoxError> {
+            value
+                .as_object_mut()
+                .ok_or("not an object")?
+                .remove("pinned");
+
+            Ok(value)
+        }
+
+        fn rename_text(mut value: serde_json::Value) -> Result<serde_json::Value, event::BoxError> {
+            let object = value.as_object_mut().ok_or("not an object")?;
+            let text = object.remove("text").ok_or("no text")?;
+            object.insert("body".into(), text);
+
+            Ok(value)
+        }
+
+        #[test]
+        fn downcasters_run_in_order_and_upcasting_reads_the_result_back() {
+            let note = NoteV3 {
+                text: "hi".into(),
+                pinned: true,
+            };
+            let mut out = Vec::new();
+
+            encode_downcast("note", &note, &[drop_pinned, rename_text], &mut out).unwrap();
+
+            assert_eq!(out, br#"{"body":"hi"}"#);
+            let read: Note = decode_upcast("note", v(1), &out, &[rename_body, add_pinned]).unwrap();
+            assert_eq!(
+                read,
+                Note {
+                    text: "hi".into(),
+                    pinned: false
+                }
+            );
+        }
+
+        #[test]
+        fn downcaster_errors_fail_the_encode() {
+            let note = NoteV3 {
+                text: "hi".into(),
+                pinned: true,
+            };
+            let mut out = Vec::new();
+
+            let error = encode_downcast(
+                "note",
+                &note,
+                &[drop_pinned, drop_pinned, rename_text, rename_text],
+                &mut out,
+            )
+            .unwrap_err();
+
+            assert!(
+                matches!(
+                    error,
+                    event::CodecError::Encode {
+                        type_name: "note",
+                        ..
+                    }
                 ),
                 "{error}"
             );

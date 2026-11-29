@@ -28,7 +28,7 @@ error: unknown enum attribute; expected `category`, `codec` or `crate`
 28 | #[event(category = "jobs", owner = "me")]
    |                            ^^^^^
 
-error: unknown variant attribute; expected `name`, `version` or `upcast`
+error: unknown variant attribute; expected `name`, `version`, `upcast`, `write_version` or `downcast`
   --> tests/ui/unsupported_shapes.rs:37:35
    |
 37 |     #[event(name = "job.created", since = 2)]
