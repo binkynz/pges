@@ -1,7 +1,7 @@
 //! Category names.
 
 use std::{
-    collections::BTreeMap,
+    collections::BTreeSet,
     fmt,
     str::FromStr,
     sync::{Mutex, PoisonError},
@@ -54,19 +54,19 @@ impl CategoryName {
     /// The first call for a name keeps it for the life of the process; later calls for the same name return
     /// the kept one, so parsing a name repeatedly does not grow memory.
     pub fn parse(name: impl Into<String>) -> Result<Self, CategoryNameError> {
-        static INTERNED: Mutex<BTreeMap<String, CategoryName>> = Mutex::new(BTreeMap::new());
+        static INTERNED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
 
         let name = name.into();
         validate(&name)?;
 
         let mut interned = INTERNED.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(existing) = interned.get(&name) {
-            return Ok(*existing);
+        if let Some(&existing) = interned.get(name.as_str()) {
+            return Ok(Self(existing));
         }
-        let kept = Self(Box::leak(name.clone().into_boxed_str()));
-        interned.insert(name, kept);
+        let kept: &'static str = Box::leak(name.into_boxed_str());
+        interned.insert(kept);
 
-        Ok(kept)
+        Ok(Self(kept))
     }
 
     /// The name.
