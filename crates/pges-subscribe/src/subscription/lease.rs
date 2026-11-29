@@ -6,6 +6,7 @@ use sqlx::postgres::types::PgInterval;
 use tokio::time::Instant;
 
 use pges_core::{category, position};
+use pges_postgres::error::DbResult as _;
 use pges_postgres::migrate;
 
 use crate::{sql, subscription};
@@ -190,7 +191,8 @@ impl ctx::Ctx {
                 outbox_version: migrate::latest_version(migrate::OUTBOX).get(),
             })
             .fetch_one(&self.pool)
-            .await?;
+            .await
+            .db()?;
         if row.incompatible == Some(true) {
             return match self.incompatible().await? {
                 Some(error) => Err(error),
@@ -260,7 +262,7 @@ impl ctx::Ctx {
     pub(super) async fn incompatible(
         &self,
     ) -> Result<Option<subscription::SubscribeError>, subscription::SubscribeError> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.pool.acquire().await.db()?;
         let scopes = migrate::Scopes::OneStore(&self.id.store);
 
         if let Some(too_old) = migrate::crate_too_old(&mut conn, scopes)

@@ -5,6 +5,8 @@ use sqlx::{Connection, PgConnection, Postgres, pool::PoolConnection};
 use crate::{
     append,
     append::{classify, prepare, retry, stream_row},
+    error,
+    error::DbResult as _,
     load,
     sql::statement,
     store,
@@ -27,7 +29,7 @@ pub(super) async fn append_pooled(
     let mut reconnect = retry::Reconnect::new();
 
     loop {
-        let mut conn = store.inner.pool.acquire().await?;
+        let mut conn = store.inner.pool.acquire().await.db()?;
         let result = match snapshot {
             None => append_on(store, &mut conn, prepared).await,
             Some(snapshot) => append_with_snapshot(store, &mut conn, prepared, snapshot).await,
@@ -47,23 +49,23 @@ pub(super) async fn append_with_snapshot(
     prepared: &mut prepare::Prepared,
     snapshot: &prepare::SnapshotWrite,
 ) -> Result<append::AppendResult, append::AppendError> {
-    let mut tx = conn.begin().await?;
+    let mut tx = conn.begin().await.db()?;
     let result = append_in_transaction(store, &mut tx, prepared, Some(snapshot)).await;
 
     match result {
         Ok(result) => {
             fail_point!("append-before-commit");
-            tx.commit().await?;
+            tx.commit().await.db()?;
             Ok(result)
         }
         Err(
             error
             @ (append::AppendError::DuplicateCommit(_) | append::AppendError::CommitIdSkew(_)),
         ) => {
-            tx.rollback().await?;
+            tx.rollback().await.db()?;
             // In autocommit these lead to a lookup: the id may belong to an append that already committed.
             match classify::decide(
-                &stream_row::classify(store, conn, prepared).await?,
+                &stream_row::classify(store, conn, prepared).await.db()?,
                 prepared,
             ) {
                 classify::Decision::Done(last) => {
@@ -131,7 +133,8 @@ async fn write_snapshot(
             min_distance: snapshot.min_distance,
         })
         .execute(conn)
-        .await?;
+        .await
+        .db()?;
 
     Ok(())
 }
@@ -181,7 +184,7 @@ async fn attempt(
             }
         }
 
-        let classified = stream_row::classify(store, conn, prepared).await?;
+        let classified = stream_row::classify(store, conn, prepared).await.db()?;
         match classify::decide(&classified, prepared) {
             classify::Decision::Done(last) => {
                 return Ok(Attempt::Finished(
@@ -222,7 +225,7 @@ async fn append_locked(
     prepared: &mut prepare::Prepared,
 ) -> Result<append::AppendResult, append::AppendError> {
     retry::take_retry(prepared, retry::Retry::NewCommitId, None)?;
-    let mut tx = conn.begin().await?;
+    let mut tx = conn.begin().await.db()?;
     stream_row::lock_for_retry(
         store,
         &mut tx,
@@ -240,7 +243,7 @@ async fn append_locked(
         Err(error) => return Err(error),
     };
     fail_point!("append-before-commit");
-    tx.commit().await?;
+    tx.commit().await.db()?;
 
     Ok(result)
 }
@@ -262,7 +265,7 @@ async fn statement_failed(
             append::AppendError::DuplicateCommit(prepared.commit_id)
         }
         classify::StatementError::LockNotAvailable | classify::StatementError::Other => {
-            return Err(error.into());
+            return Err(error::DbError::from(error).into());
         }
     };
     if mode == Mode::Transaction {
@@ -270,7 +273,7 @@ async fn statement_failed(
     }
 
     match classify::decide(
-        &stream_row::classify(store, conn, prepared).await?,
+        &stream_row::classify(store, conn, prepared).await.db()?,
         prepared,
     ) {
         classify::Decision::Done(last) => Ok(prepared.result(last, append::Outcome::Deduplicated)),

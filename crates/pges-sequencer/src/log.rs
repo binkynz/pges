@@ -7,6 +7,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use pges_core::{category, commit, high_water, lsn, position, store};
+use pges_postgres::error::DbResult as _;
 use pges_postgres::sql::{
     template,
     typed::{self, Query as _},
@@ -29,7 +30,8 @@ impl Logs {
         let rows = statement::log_stores::Query::fixed()
             .bind(statement::log_stores::Params {})
             .fetch_all(&mut *conn)
-            .await?;
+            .await
+            .db()?;
 
         let mut logs = Self {
             stores: BTreeMap::new(),
@@ -65,7 +67,8 @@ impl Logs {
             let row = statement::log_store::Query::fixed()
                 .bind(statement::log_store::Params { store_id: id.get() })
                 .fetch_optional(&mut *conn)
-                .await?;
+                .await
+                .db()?;
             let Some(row) = row else {
                 return Err(sequencer::RunError::UnknownStore(id));
             };
@@ -124,7 +127,8 @@ impl Logs {
                     event_counts: &batch.event_counts,
                 })
                 .execute(&mut *tx)
-                .await?;
+                .await
+                .db()?;
         }
 
         Ok(rows
@@ -234,14 +238,16 @@ impl Logs {
             .newest
             .bind(statement::log_newest::Params {})
             .fetch_optional(&mut *conn)
-            .await?
+            .await
+            .db()?
             .map(|row| row.last_position);
         let mut categories = BTreeMap::new();
         for row in sql
             .category_newest
             .bind(statement::log_category_newest::Params {})
             .fetch_all(&mut *conn)
-            .await?
+            .await
+            .db()?
         {
             let category = category::CategoryId::new(row.category_id);
             categories.insert(category, to_position(id, row.last_position)?);
@@ -258,7 +264,8 @@ impl Logs {
                 .tail
                 .bind(statement::log_tail::Params { limit: tail })
                 .fetch_all(&mut *conn)
-                .await?
+                .await
+                .db()?
                 .into_iter()
                 .map(|row| row.commit_id)
                 .collect();
@@ -269,7 +276,8 @@ impl Logs {
             .above
             .bind(statement::log_above::Params { after: persisted })
             .fetch_all(&mut *conn)
-            .await?
+            .await
+            .db()?
         {
             recent.push(row.commit_id);
             if let Some(commit_id) = commit::CommitId::from_uuid(row.commit_id) {

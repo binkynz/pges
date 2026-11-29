@@ -1,6 +1,7 @@
 //! A subscription's definition: its categories, number of shards and start, created or replaced in its rows.
 
 use pges_core::{category, position};
+use pges_postgres::error::DbResult as _;
 
 use crate::{read, sql, sqlstate, subscription};
 
@@ -84,7 +85,8 @@ impl ctx::Ctx {
                 skip_through: read::to_i64(start.skip_through),
             })
             .execute(&self.pool)
-            .await?;
+            .await
+            .db()?;
 
         Ok(())
     }
@@ -119,7 +121,8 @@ impl ctx::Ctx {
             .skip_through
             .bind(sql::statement::skip_through::Params {})
             .fetch_one(&self.pool)
-            .await?
+            .await
+            .db()?
             .skip_through;
 
         read::to_position(skip_through)
@@ -133,7 +136,8 @@ impl ctx::Ctx {
             .head
             .bind(sql::statement::head::Params {})
             .fetch_one(&self.pool)
-            .await?
+            .await
+            .db()?
             .head;
 
         read::to_position(head)
@@ -206,7 +210,7 @@ pub(super) async fn prepare(
         // Another instance created the subscription at the same moment; the definitions are compared when
         // a lease is taken.
         Err(error) if sqlstate::is(&error, sqlstate::UNIQUE_VIOLATION) => {}
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(pges_postgres::error::DbError::from(error).into()),
     }
 
     Ok((reader, requested))

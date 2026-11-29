@@ -99,6 +99,7 @@ use futures_util::future;
 use sqlx::{Connection, PgPool};
 
 use pges_core::{category, event, frame, interval, non_empty, position, stream};
+use pges_postgres::error::DbResult as _;
 use pges_postgres::store;
 
 use crate::{batch, handler, read, sql, sql::statement, sqlstate, subscription};
@@ -336,7 +337,8 @@ impl Builder<subscription::Listed> {
                     until: read::to_i64(position),
                 })
                 .execute(&pool)
-                .await?;
+                .await
+                .db()?;
             lanes = load(&pool, &backfill_sql, name).await?;
         }
         let until = self.check_definition(&lanes, &requested, &until)?;
@@ -420,7 +422,8 @@ impl Builder<subscription::Listed> {
                         position: read::to_i64(cut),
                     })
                     .execute(&pool)
-                    .await?;
+                    .await
+                    .db()?;
                 for cursor in cursors.iter_mut() {
                     *cursor = (*cursor).max(cut);
                 }
@@ -689,13 +692,7 @@ pub enum BackfillError {
     },
     /// A database error.
     #[error(transparent)]
-    Database(pges_postgres::error::DbError),
-}
-
-impl From<sqlx::Error> for BackfillError {
-    fn from(error: sqlx::Error) -> Self {
-        Self::Database(error.into())
-    }
+    Database(#[from] pges_postgres::error::DbError),
 }
 
 impl BackfillError {
@@ -771,8 +768,8 @@ impl LaneCtx<'_> {
     ) -> Result<(usize, u64), BackfillError> {
         let mut attempt = 1_u32;
         loop {
-            let mut conn = self.pool.acquire().await?;
-            let mut tx = handler::begin(&mut conn, handler.isolation()).await?;
+            let mut conn = self.pool.acquire().await.db()?;
+            let mut tx = handler::begin(&mut conn, handler.isolation()).await.db()?;
             let held = self
                 .sql
                 .hold
@@ -793,15 +790,18 @@ impl LaneCtx<'_> {
                 // to a lane's row (a checkpoint, an advance) moves its cursor, and only another run writes a
                 // lane this run is delivering, so the 40001 always means the lane moved.
                 Err(error) if is_serialization_failure(&error) => None,
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(pges_postgres::error::DbError::from(error).into()),
             };
             let Some(held) = held else {
                 handler::roll_back(tx).await;
                 return Err(BackfillError::Overtaken);
             };
-            let xact = held.xact.ok_or_else(|| {
-                sqlx::Error::Protocol("a held backfill lane had no transaction id".into())
-            })?;
+            let xact = held
+                .xact
+                .ok_or_else(|| {
+                    sqlx::Error::Protocol("a held backfill lane had no transaction id".into())
+                })
+                .db()?;
 
             let error = match handler.handle(&mut tx, &batch).await {
                 // Without this, the checkpoint would move in autocommit and the commit do nothing. The
@@ -838,13 +838,15 @@ impl LaneCtx<'_> {
                             return Err(BackfillError::Overtaken);
                         }
                         Ok((Some(true), Some(true))) => {
-                            tx.commit().await?;
+                            tx.commit().await.db()?;
                             return Ok((lane, u64::try_from(batch.len()).unwrap_or(u64::MAX)));
                         }
                         Ok(_) => {
                             handler::roll_back(tx).await;
-                            return Err(sqlx::Error::Protocol(
-                                "the backfill checkpoint came back with a NULL column".into(),
+                            return Err(pges_postgres::error::DbError::from(
+                                sqlx::Error::Protocol(
+                                    "the backfill checkpoint came back with a NULL column".into(),
+                                ),
                             )
                             .into());
                         }
@@ -854,15 +856,19 @@ impl LaneCtx<'_> {
                             let error = handler::HandlerError::Transient(Box::new(
                                 subscription::deliver::AbortedTransaction,
                             ));
-                            let error = subscription::deliver::unless_ended(&mut tx, error).await?;
+                            let error = subscription::deliver::unless_ended(&mut tx, error)
+                                .await
+                                .db()?;
                             handler::roll_back(tx).await;
                             error
                         }
-                        Err(error) => return Err(error.into()),
+                        Err(error) => return Err(pges_postgres::error::DbError::from(error).into()),
                     }
                 }
                 Err(error) => {
-                    let error = subscription::deliver::unless_ended(&mut tx, error).await?;
+                    let error = subscription::deliver::unless_ended(&mut tx, error)
+                        .await
+                        .db()?;
                     handler::roll_back(tx).await;
                     error
                 }
@@ -914,7 +920,8 @@ async fn head(pool: &PgPool, statements: &sql::Read) -> Result<position::Positio
         .head
         .bind(statement::head::Params {})
         .fetch_one(pool)
-        .await?
+        .await
+        .db()?
         .head;
 
     read::to_position(head).map_err(BackfillError::from_read)
@@ -929,7 +936,8 @@ async fn subscription_position(
         .subscription
         .bind(statement::backfill_subscription::Params { name })
         .fetch_optional(pool)
-        .await?;
+        .await
+        .db()?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -944,7 +952,8 @@ async fn load(pool: &PgPool, sql: &sql::Backfill, name: &str) -> Result<Vec<Lane
         .lanes
         .bind(statement::backfill_lanes::Params { name })
         .fetch_all(pool)
-        .await?;
+        .await
+        .db()?;
     let mut lanes = Vec::with_capacity(rows.len());
     for row in rows {
         let corrupt = |reason| BackfillError::Corrupt {

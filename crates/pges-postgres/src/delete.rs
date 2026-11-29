@@ -6,7 +6,7 @@ use sqlx::Connection;
 
 use pges_core::{category, event, frame, metadata, stream, version};
 
-use crate::{ambient, append, catalog, error, sql::statement, store};
+use crate::{ambient, append, catalog, error, error::DbResult as _, sql::statement, store};
 
 impl store::Store {
     /// Deletes a stream of `E`'s category, if its version is still `expected`: a [`version::Version`], or
@@ -48,12 +48,12 @@ impl store::Store {
         .await
         .map_err(|error| DeleteStreamError::from_append(error, expected))?;
 
-        let mut conn = self.inner.pool.acquire().await?;
-        let mut tx = conn.begin().await?;
+        let mut conn = self.inner.pool.acquire().await.db()?;
+        let mut tx = conn.begin().await.db()?;
         let result = delete_in(self, &mut tx, stream_id, expected, &mut prepared).await;
         match result {
             Ok(result) => {
-                tx.commit().await?;
+                tx.commit().await.db()?;
                 Ok(result)
             }
             Err(error) => {
@@ -133,12 +133,6 @@ pub enum DeleteStreamError {
     /// A database error.
     #[error(transparent)]
     Database(#[from] error::DbError),
-}
-
-impl From<sqlx::Error> for DeleteStreamError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::Database(source.into())
-    }
 }
 
 impl DeleteStreamError {
@@ -239,7 +233,8 @@ async fn delete_in(
             stream_id: stream_id.as_uuid(),
         })
         .fetch_optional(&mut *conn)
-        .await?;
+        .await
+        .db()?;
     if locked.is_none() {
         return Err(DeleteStreamError::NotFound(stream_id));
     }
@@ -259,7 +254,8 @@ async fn delete_in(
             stream_id: stream_id.as_uuid(),
         })
         .fetch_one(&mut *conn)
-        .await?
+        .await
+        .db()?
         .first_commit_id;
     store
         .inner
@@ -273,7 +269,8 @@ async fn delete_in(
             deleted_commit_id: result.commit_id.as_uuid(),
         })
         .execute(&mut *conn)
-        .await?;
+        .await
+        .db()?;
     store
         .inner
         .sql
@@ -283,7 +280,8 @@ async fn delete_in(
             stream_id: stream_id.as_uuid(),
         })
         .execute(&mut *conn)
-        .await?;
+        .await
+        .db()?;
 
     Ok(result)
 }

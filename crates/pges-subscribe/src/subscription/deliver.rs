@@ -227,10 +227,7 @@ pub(super) fn is_refused(error: &sqlx::Error) -> bool {
 /// same batch fails the same way on every attempt.
 pub(super) fn refused(error: sqlx::Error) -> handler::HandlerError {
     let error = pges_postgres::error::DbError::from(error);
-    if error
-        .code()
-        .is_some_and(|code| sqlstate::never_commits(&code))
-    {
+    if error.code().is_some_and(sqlstate::never_commits) {
         handler::HandlerError::Fatal(Box::new(error))
     } else {
         handler::HandlerError::Transient(Box::new(error))

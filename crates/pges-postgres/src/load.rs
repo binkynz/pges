@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use pges_core::{aggregate, category, commit, event, stream, version};
 
-use crate::{append, catalog, error, read, sql::statement, store};
+use crate::{append, catalog, error, error::DbResult as _, read, sql::statement, store};
 
 impl store::Store {
     /// Rebuilds an aggregate by replaying its stream from the start, up to its version when the load began.
@@ -230,9 +230,10 @@ pub enum LoadError {
     },
 }
 
-impl From<sqlx::Error> for LoadError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::Read(source.into())
+/// A database error reading the stream is a [`LoadError::Read`].
+impl From<error::DbError> for LoadError {
+    fn from(error: error::DbError) -> Self {
+        Self::Read(error.into())
     }
 }
 
@@ -363,11 +364,12 @@ async fn read_snapshot<A: aggregate::Snapshotted>(
             stream_id: stream_id.as_uuid(),
         })
         .fetch_optional_row(&store.inner.pool)
-        .await?;
+        .await
+        .db()?;
     let Some(fetched) = fetched else {
         return Ok(StoredSnapshot::Unusable);
     };
-    let row = fetched.row()?;
+    let row = fetched.row().db()?;
 
     let category_id = category::CategoryId::new(row.category_id);
     let state_version = u16::try_from(row.state_version)

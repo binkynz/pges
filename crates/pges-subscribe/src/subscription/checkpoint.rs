@@ -7,6 +7,7 @@ use sqlx::PgConnection;
 use tokio::time::Instant;
 
 use pges_core::position;
+use pges_postgres::error::DbResult as _;
 use pges_postgres::migrate;
 
 use crate::{read, sql, subscription};
@@ -66,7 +67,8 @@ impl ctx::Ctx {
                 fence: term.fence,
             })
             .fetch_optional(&self.pool)
-            .await?;
+            .await
+            .db()?;
         let Some(row) = row else {
             return Ok(None);
         };

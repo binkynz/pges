@@ -4,7 +4,7 @@ use sqlx::{Connection, Executor, PgConnection, Postgres, Transaction};
 
 use pges_core::{event, stream, version};
 
-use crate::{append, error, sql, store};
+use crate::{append, error, error::DbResult as _, sql, store};
 
 /// One transaction holding appends to several streams and any other writes made through
 /// [`UnitOfWork::conn`]. Nothing is visible to others until [`UnitOfWork::commit`]; dropping it without
@@ -107,20 +107,20 @@ impl<'a> UnitOfWork<'a> {
             return Err(error);
         }
 
-        self.work.conn.commit().await?;
+        self.work.conn.commit().await.db()?;
 
         Ok(())
     }
 
     /// Rolls the transaction back.
     pub async fn rollback(self) -> Result<(), TransactionError> {
-        self.work.conn.rollback().await?;
+        self.work.conn.rollback().await.db()?;
 
         Ok(())
     }
 
     pub(crate) async fn begin(store: &'a store::Store) -> Result<Self, TransactionError> {
-        let tx = store.inner.pool.begin().await?;
+        let tx = store.inner.pool.begin().await.db()?;
 
         Ok(Self {
             work: Work {
@@ -208,12 +208,6 @@ pub enum TransactionError {
     /// A database error.
     #[error(transparent)]
     Database(#[from] error::DbError),
-}
-
-impl From<sqlx::Error> for TransactionError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::Database(source.into())
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,7 +339,7 @@ impl<C: std::ops::DerefMut<Target = PgConnection>> Work<'_, C> {
                 self.state = State::Failed;
                 Ok(())
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error::DbError::from(error).into()),
         }
     }
 

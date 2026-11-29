@@ -6,6 +6,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use pges_core::{category, position};
+use pges_postgres::error::DbResult as _;
 
 use crate::{read, sql::statement, subscription};
 
@@ -55,7 +56,8 @@ impl read::Reader {
                 skip_through: read::to_i64(self.skip_through),
             })
             .fetch_all(pool)
-            .await?
+            .await
+            .db()?
             .into_iter()
             .map(fetch::LogRow::from_row)
             .collect::<Result<Vec<_>, _>>()?;

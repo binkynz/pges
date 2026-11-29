@@ -15,7 +15,9 @@ use sqlx::PgConnection;
 use pges_core::{interval, non_empty, store as core_store};
 
 use crate::{
-    admin, error, lock,
+    admin, error,
+    error::DbResult as _,
+    lock,
     sql::{statement, typed::Query as _},
     store,
 };
@@ -144,12 +146,6 @@ pub enum SetWriterLimitsError {
     LockTimeout(lock::LockTimeout),
 }
 
-impl From<sqlx::Error> for SetWriterLimitsError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::Database(source.into())
-    }
-}
-
 /// Checks that every role in `writer_roles` caps its transactions at `max_txn_age`: it has a
 /// `transaction_timeout` other than 0 and at most `max_txn_age`, set with `ALTER ROLE … SET` (optionally
 /// `IN DATABASE`) or `ALTER DATABASE … SET`. Settings are read in PostgreSQL's order of precedence: role in
@@ -167,7 +163,8 @@ pub async fn check_writer_roles(
             statement::writer_timeout::Query::fixed()
                 .bind(statement::writer_timeout::Params { role })
                 .fetch_one(&mut *conn)
-                .await?;
+                .await
+                .db()?;
         if !found {
             return Err(WriterRoleError::UnknownRole(role.to_owned()));
         }
@@ -237,12 +234,6 @@ pub enum WriterRoleError {
     Database(#[from] error::DbError),
 }
 
-impl From<sqlx::Error> for WriterRoleError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::Database(source.into())
-    }
-}
-
 /// Records `limits` unless either is below the recorded value. Runs under the maintenance lock, the only
 /// other writer of these columns being store creation.
 async fn raise_writer_limits(
@@ -259,7 +250,8 @@ async fn raise_writer_limits(
             max_txn_age: txn_age,
         })
         .execute(&mut *conn)
-        .await?;
+        .await
+        .db()?;
     if raised.rows_affected() > 0 {
         return Ok(());
     }
@@ -269,7 +261,8 @@ async fn raise_writer_limits(
             store: store.as_str(),
         })
         .fetch_optional(&mut *conn)
-        .await?;
+        .await
+        .db()?;
     match recorded {
         None => Err(SetWriterLimitsError::StoreNotFound(store.clone())),
         Some(recorded) => Err(SetWriterLimitsError::Lowering {

@@ -9,7 +9,9 @@
 use sqlx::{Executor, PgConnection, SqlStr};
 
 use crate::{
-    admin, error, lock, retention,
+    admin, error,
+    error::DbResult as _,
+    lock, retention,
     sql::{statement, template, typed::Query as _},
 };
 
@@ -46,7 +48,7 @@ impl admin::Admin {
             self.end_session(conn).await;
 
             let partition = retention::PartitionName::of(&candidate.name);
-            match vacuumed? {
+            match vacuumed.db()? {
                 Vacuum::Done => report.frozen.push(FrozenPartition {
                     partition,
                     pages: candidate.pages,
@@ -71,9 +73,9 @@ impl admin::Admin {
     /// It reads the catalog only and does not take the maintenance lock, so it answers while maintenance,
     /// retention or a freeze runs. A store that does not exist has no partitions.
     pub async fn partition_ages(&self) -> Result<Vec<PartitionAge>, PartitionAgesError> {
-        let mut conn = self.pool().acquire().await?;
+        let mut conn = self.pool().acquire().await.db()?;
 
-        Ok(partition_ages(&mut conn, self.store()).await?)
+        Ok(partition_ages(&mut conn, self.store()).await.db()?)
     }
 }
 
@@ -146,18 +148,6 @@ pub enum PartitionAgesError {
     Database(#[from] error::DbError),
 }
 
-impl From<sqlx::Error> for FreezeError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::Database(source.into())
-    }
-}
-
-impl From<sqlx::Error> for PartitionAgesError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::Database(source.into())
-    }
-}
-
 /// A closed partition and how much of it is not frozen.
 struct Candidate {
     name: template::Ident,
@@ -184,7 +174,8 @@ async fn closed_unfrozen(
             store: store.as_str(),
         })
         .fetch_optional(&mut *conn)
-        .await?;
+        .await
+        .db()?;
     let Some(limits) = limits else {
         return Err(FreezeError::StoreNotFound(store.clone()));
     };
@@ -196,13 +187,14 @@ async fn closed_unfrozen(
             max_clock_skew: limits.max_clock_skew,
         })
         .fetch_all(&mut *conn)
-        .await?
+        .await
+        .db()?
         .into_iter()
         .map(|row| row.leaf)
         .collect::<Vec<_>>();
-    closed.extend(retention::full_log_partitions(conn, admin).await?);
+    closed.extend(retention::full_log_partitions(conn, admin).await.db()?);
 
-    let ages = partition_ages(conn, store.as_str()).await?;
+    let ages = partition_ages(conn, store.as_str()).await.db()?;
 
     Ok(closed
         .into_iter()

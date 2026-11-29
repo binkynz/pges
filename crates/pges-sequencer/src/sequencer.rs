@@ -10,7 +10,7 @@ use sqlx::{Connection, PgPool, Postgres, pool::PoolConnection, postgres::types::
 use tokio::time::Instant;
 
 use pges_core::{interval, lsn, store};
-use pges_postgres::migrate;
+use pges_postgres::{error::DbResult as _, migrate};
 
 #[cfg(feature = "watch-notify")]
 use crate::notify;
@@ -439,12 +439,6 @@ impl RunError {
     }
 }
 
-impl From<sqlx::Error> for RunError {
-    fn from(error: sqlx::Error) -> Self {
-        Self::Database(error.into())
-    }
-}
-
 struct Ctx<'a> {
     pool: &'a PgPool,
     config: &'a SequencerConfig,
@@ -525,7 +519,7 @@ async fn standby<S: source::Source>(
         };
         let acquired = match conn {
             Ok(conn) => acquire(ctx, conn).await,
-            Err(error) => Err(error.into()),
+            Err(error) => Err(pges_postgres::error::DbError::from(error).into()),
         };
         match acquired {
             Ok(Some(mut term)) => match lead(ctx, source, &mut term, shutdown.as_mut()).await? {
@@ -556,7 +550,10 @@ async fn acquire(
     mut conn: PoolConnection<Postgres>,
 ) -> Result<Option<Term>, RunError> {
     let sent = Instant::now();
-    let acquired = match lease::acquire(&mut conn, ctx.ttl, ctx.config.leader.as_deref()).await? {
+    let acquired = match lease::acquire(&mut conn, ctx.ttl, ctx.config.leader.as_deref())
+        .await
+        .db()?
+    {
         lease::Acquire::Taken(acquired) => acquired,
         lease::Acquire::Held => return Ok(None),
         lease::Acquire::Incompatible => {
@@ -702,14 +699,17 @@ async fn record_halt(ctx: &Ctx<'_>, term: &mut Term, reason: &str) {
 
 /// Replaces the term's connection and renews the lease on it. `false`: the lease is gone.
 async fn reconnect(ctx: &Ctx<'_>, term: &mut Term) -> Result<bool, RunError> {
-    term.conn = ctx.pool.acquire().await?;
+    term.conn = ctx.pool.acquire().await.db()?;
 
     renew(ctx, term).await
 }
 
 async fn renew(ctx: &Ctx<'_>, term: &mut Term) -> Result<bool, RunError> {
     let sent = Instant::now();
-    if !lease::renew(&mut term.conn, term.fence, ctx.ttl).await? {
+    if !lease::renew(&mut term.conn, term.fence, ctx.ttl)
+        .await
+        .db()?
+    {
         return Ok(false);
     }
 
@@ -803,7 +803,7 @@ async fn sequence<S: source::Source>(
     term: &mut Term,
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<Ended, RunError> {
-    let Some(stored) = lease::stored_token(&mut term.conn, term.fence).await? else {
+    let Some(stored) = lease::stored_token(&mut term.conn, term.fence).await.db()? else {
         return Ok(Ended::LeaseLost);
     };
     let kind = source.kind();
@@ -908,9 +908,9 @@ async fn batch<S: source::Source>(
     term: &mut Term,
     leader: &mut Leader,
 ) -> Result<bool, RunError> {
-    let mut tx = term.conn.begin().await?;
-    if !lease::hold_fence(&mut tx, term.fence).await? {
-        tx.rollback().await?;
+    let mut tx = term.conn.begin().await.db()?;
+    if !lease::hold_fence(&mut tx, term.fence).await.db()? {
+        tx.rollback().await.db()?;
         return Ok(false);
     }
 
@@ -928,10 +928,10 @@ async fn batch<S: source::Source>(
             .token_due
             .persist_due(leader.stored_state(), Instant::now());
         if persist_now && !store_token(kind, fence, &mut tx, leader).await? {
-            tx.rollback().await?;
+            tx.rollback().await.db()?;
             return Ok(None);
         }
-        tx.commit().await?;
+        tx.commit().await.db()?;
 
         Ok(Some((touched, persist_now)))
     };
@@ -961,13 +961,13 @@ async fn persist<S: source::Source>(
 ) -> Result<bool, RunError> {
     let kind = source.kind();
     let fence = term.fence;
-    let mut tx = term.conn.begin().await?;
+    let mut tx = term.conn.begin().await.db()?;
     let write = async {
         if !store_token(kind, fence, &mut tx, leader).await? {
-            tx.rollback().await?;
+            tx.rollback().await.db()?;
             return Ok(false);
         }
-        tx.commit().await?;
+        tx.commit().await.db()?;
 
         Ok(true)
     };
@@ -1001,10 +1001,13 @@ async fn store_token(
     leader: &Leader,
 ) -> Result<bool, RunError> {
     let token = leader.latest.as_deref().unwrap_or_default();
-    if !lease::store_token(tx, fence, kind.as_str(), token).await? {
+    if !lease::store_token(tx, fence, kind.as_str(), token)
+        .await
+        .db()?
+    {
         return Ok(false);
     }
-    leader.logs.persist(tx).await?;
+    leader.logs.persist(tx).await.db()?;
 
     Ok(true)
 }
@@ -1046,7 +1049,8 @@ async fn publish(
     let row = statement::wal_insert_lsn::Query::fixed()
         .bind(statement::wal_insert_lsn::Params {})
         .fetch_one(&mut *term.conn)
-        .await?;
+        .await
+        .db()?;
     let lsn = u64::try_from(row.lsn).ok().map(lsn::Lsn::new);
 
     for id in stores.into_iter().collect::<BTreeSet<_>>() {

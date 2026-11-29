@@ -266,7 +266,7 @@ async fn scenario(
         let migrate::MigrateError::Failed { source, .. } = &error else {
             panic!("{error}");
         };
-        assert_eq!(source.code().as_deref(), Some("42501"), "{error}");
+        assert_eq!(source.code(), Some("42501"), "{error}");
     }
 
     Ok(())

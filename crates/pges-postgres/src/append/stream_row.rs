@@ -9,6 +9,7 @@ use pges_core::category;
 use crate::{
     append,
     append::{classify, commit_id, prepare, retry},
+    error,
     sql::statement,
     store,
 };
@@ -49,7 +50,7 @@ pub(super) async fn lock_for_retry(
         {
             None
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error::DbError::from(error).into()),
     };
 
     if retry == retry::Retry::NewCommitId
@@ -107,7 +108,7 @@ pub(super) async fn category_mismatch(
         },
         // Categories are never deleted, so the id is always found.
         Ok(None) => append::AppendError::UnknownCategory(prepared.category.name),
-        Err(error) => error.into(),
+        Err(error) => error::DbError::from(error).into(),
     }
 }
 

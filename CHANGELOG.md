@@ -68,6 +68,19 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   on `pges.stores` and each store's `categories`, and `UPDATE (fence, lease_until, leader, halted, source,
   source_token)` on `pges.sequencer` (`resequence` also `UPDATE (resequenced_from, resequenced_through)` on
   `categories`), instead of `UPDATE` on the tables. Replace the table-level grants with these.
+- `DbError::code` returns `Option<&str>` instead of `Option<String>`: `error.code().as_deref() == Some("40001")`
+  becomes `error.code() == Some("40001")`.
+### Removed
+
+- The `From<sqlx::Error>` impls of the operation error enums: `AppendError`, `ReadError`, `LoadError`,
+  `TransactionError`, `DeleteStreamError`, `RegisterError`, `RegisterCategoryError`, `ChangeBucketError`,
+  `MaintainError`, `PartitionHeadroomError`, `FreezeError`, `PartitionAgesError`, `SetWriterLimitsError`,
+  `WriterRoleError`, `SetRetentionError`, `SetDefaultRetentionError`, `RetentionError`, `PruneLogError`
+  (`pges-postgres`), `SubscribeError`, `BackfillError` (`pges-subscribe`), `RunError` and `ResequenceError`
+  (`pges-sequencer`). They turned any driver error into an operation's error. Code that built one from a
+  `sqlx::Error` goes through `DbError`: `AppendError::from(DbError::from(error))`; each of these enums
+  has `From<DbError>`. `From<sqlx::Error>` stays on `DbError` and on `HandlerError`, whose handlers run
+  sqlx statements.
 
 ### Fixed
 
