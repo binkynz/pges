@@ -504,10 +504,10 @@ own container. A separate nightly workflow repeats the concurrency tests under c
 
 Two more jobs guard releases:
 
-- `semver` runs `cargo-semver-checks` on every published crate against its newest release on crates.io. A
-  breaking change fails it unless the workspace version has the next minor version. It skips
-  `#[doc(hidden)]` items (`pges_postgres::sql`, the `__private` modules): the crates depend on each other with
-  exact versions, so only crates of one release use them.
+- `semver` runs `cargo-semver-checks` on every published crate, with all its features, against its newest
+  release on crates.io. A breaking change fails it unless the workspace version has the next minor version.
+  It skips `#[doc(hidden)]` items (`pges_postgres::sql`, the `__private` modules): the crates depend on each
+  other with exact versions, so only crates of one release use them.
 - `upgrade` starts `postgres:18` as a service, builds a database with the previous release from crates.io
   (`ci/upgrade`, outside the workspace: a store with the outbox, two commits, sequenced, and a `run_pg`
   subscription that handled them), then runs `crates/pges/tests/upgrade.rs` on it with `--ignored`: it

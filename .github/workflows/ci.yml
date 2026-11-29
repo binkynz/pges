@@ -72,15 +72,17 @@ jobs:
       - uses: actions/checkout@v5
       - uses: EmbarkStudios/cargo-deny-action@v2
 
-  # Compares each published crate with its newest release on crates.io: a breaking change needs a minor
-  # version bump (0.1 to 0.2). It skips #[doc(hidden)] items (pges_postgres::sql, pges_core::__private,
-  # pges_subscribe::__private). Only crates of one release use them: the crates depend on each other with
-  # exact versions.
+  # Compares each published crate, with all its features, with its newest release on crates.io: a breaking
+  # change needs a minor version bump (0.1 to 0.2). It skips #[doc(hidden)] items (pges_postgres::sql,
+  # pges_core::__private, pges_subscribe::__private). Only crates of one release use them: the crates depend
+  # on each other with exact versions.
   semver:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          feature-group: all-features
 
   # Builds a database with the previous release from crates.io (ci/upgrade), then runs this code on it:
   # migrate, read, append, sequence and subscribe (crates/pges/tests/upgrade.rs).
