@@ -292,10 +292,7 @@ impl v1::watch_server::Watch for WatchService {
             sequencer::Status::Abandoned => (v1::SequencerState::Abandoned, None),
         };
 
-        Ok(tonic::Response::new(v1::StatusResponse {
-            state: state.into(),
-            fence,
-        }))
+        Ok(tonic::Response::new(v1::StatusResponse::new(state, fence)))
     }
 }
 

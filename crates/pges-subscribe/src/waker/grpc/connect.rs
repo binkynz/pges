@@ -87,9 +87,7 @@ impl grpc::GrpcWaker {
         })?;
         let mut client = v1::watch_client::WatchClient::new(channel);
         let response = client
-            .watch(v1::WatchRequest {
-                store_id: self.store.get(),
-            })
+            .watch(v1::WatchRequest::new(self.store))
             .await
             .map_err(|status| Failed {
                 reason: chain(&status),

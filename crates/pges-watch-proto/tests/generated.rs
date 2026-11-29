@@ -24,13 +24,15 @@ fn the_checked_in_code_matches_the_proto() {
         .expect("the proto compiles");
     tonic_prost_build::configure()
         .build_transport(false)
+        .message_attribute(".", "#[non_exhaustive]")
+        .enum_attribute(".", "#[non_exhaustive]")
         .client_mod_attribute(".", r#"#[cfg(feature = "client")]"#)
         .server_mod_attribute(".", r#"#[cfg(feature = "server")]"#)
         .out_dir(&out_dir)
         .compile_fds(descriptors)
         .expect("the code generates");
 
-    let generated = fs::read_to_string(out_dir.join(GENERATED)).unwrap();
+    let generated = without_copy(&fs::read_to_string(out_dir.join(GENERATED)).unwrap());
     let checked_in_path = crate_dir.join("src/generated").join(GENERATED);
     let checked_in = fs::read_to_string(&checked_in_path).unwrap_or_default();
     if generated == checked_in {
@@ -47,4 +49,13 @@ fn the_checked_in_code_matches_the_proto() {
          `PGES_REGENERATE=1 cargo test -p pges-watch-proto --test generated`",
         checked_in_path.display()
     );
+}
+
+/// prost derives `Copy` for a message whose fields are all `Copy`, so adding a string or repeated field would
+/// take it away: a breaking change for a wire-compatible one. No message derives it.
+fn without_copy(generated: &str) -> String {
+    generated.replace(
+        "#[derive(Clone, Copy, PartialEq",
+        "#[derive(Clone, PartialEq",
+    )
 }

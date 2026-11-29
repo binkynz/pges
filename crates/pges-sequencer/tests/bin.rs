@@ -330,7 +330,7 @@ async fn the_binary_serves_the_grpc_watch() -> Result<()> {
     let mut client = loop {
         if let Ok(channel) = endpoint.connect().await {
             let mut client = v1::watch_client::WatchClient::new(channel);
-            if let Ok(status) = client.status(v1::StatusRequest {}).await
+            if let Ok(status) = client.status(v1::StatusRequest::default()).await
                 && status.into_inner().state() == v1::SequencerState::Leading
             {
                 break client;
@@ -343,9 +343,7 @@ async fn the_binary_serves_the_grpc_watch() -> Result<()> {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     let mut stream = client
-        .watch(v1::WatchRequest {
-            store_id: f.store_id.get(),
-        })
+        .watch(v1::WatchRequest::new(f.store_id))
         .await?
         .into_inner();
     f.append(Target::Job(stream::StreamId::new_v7()), 2).await?;
@@ -460,7 +458,7 @@ async fn the_binary_serves_the_grpc_watch_over_tls() -> Result<()> {
     loop {
         if let Ok(channel) = endpoint(trusted.clone())?.connect().await {
             let mut client = v1::watch_client::WatchClient::new(channel);
-            if let Ok(status) = client.status(v1::StatusRequest {}).await
+            if let Ok(status) = client.status(v1::StatusRequest::default()).await
                 && status.into_inner().state() == v1::SequencerState::Leading
             {
                 break;
@@ -477,7 +475,7 @@ async fn the_binary_serves_the_grpc_watch_over_tls() -> Result<()> {
     let refused = async {
         let channel = endpoint(anonymous)?.connect().await?;
         v1::watch_client::WatchClient::new(channel)
-            .status(v1::StatusRequest {})
+            .status(v1::StatusRequest::default())
             .await?;
         anyhow::Ok(())
     };

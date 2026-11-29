@@ -61,10 +61,9 @@ impl Server {
 }
 
 async fn watch(client: &mut Client, store_id: i32) -> Result<Stream, tonic::Status> {
-    Ok(client
-        .watch(v1::WatchRequest { store_id })
-        .await?
-        .into_inner())
+    let mut request = v1::WatchRequest::default();
+    request.store_id = store_id;
+    Ok(client.watch(request).await?.into_inner())
 }
 
 async fn next(stream: &mut Stream) -> Result<v1::WatchResponse> {
@@ -102,7 +101,10 @@ async fn ended(stream: &mut Stream) -> Result<tonic::Status> {
 }
 
 async fn state(client: &mut Client) -> Result<(v1::SequencerState, Option<u64>)> {
-    let status = client.status(v1::StatusRequest {}).await?.into_inner();
+    let status = client
+        .status(v1::StatusRequest::default())
+        .await?
+        .into_inner();
     Ok((status.state(), status.fence))
 }
 
