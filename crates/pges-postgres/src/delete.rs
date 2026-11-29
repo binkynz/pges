@@ -128,8 +128,8 @@ pub enum DeleteStreamError {
     UnknownCategory(category::CategoryName),
     /// The `$stream-deleted` commit could not be written for another reason, such as a commit id outside
     /// the clock skew tolerance.
-    #[error("the $stream-deleted commit could not be written: {0}")]
-    Write(append::AppendError),
+    #[error("the $stream-deleted commit could not be written")]
+    Write(#[source] append::AppendError),
     /// A database error.
     #[error(transparent)]
     Database(#[from] error::DbError),

@@ -115,11 +115,11 @@ pub trait Handler: Send {
 pub enum HandlerError {
     /// Worth retrying: a timeout, a deadlock, an unavailable sink. Retried according to the subscription's
     /// [`RetryPolicy`](crate::subscription::RetryPolicy); running out of attempts stops the subscription.
-    #[error("transient handler error: {0}")]
-    Transient(BoxError),
+    #[error("transient handler error")]
+    Transient(#[source] BoxError),
     /// Retrying cannot help. Stops the subscription.
-    #[error("fatal handler error: {0}")]
-    Fatal(BoxError),
+    #[error("fatal handler error")]
+    Fatal(#[source] BoxError),
 }
 
 impl From<batch::DecodeError> for HandlerError {
