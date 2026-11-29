@@ -1,4 +1,6 @@
-//! A minimal PostgreSQL logical replication client: the protocol subset the pges sequencer needs.
+#![doc = include_str!("../README.md")]
+//!
+//! ## Contents
 //!
 //! - [`connection::ReplicationConnection`] opens a `replication=database` connection over TCP or a unix
 //!   socket, optionally with TLS (below), and authenticates with trust, cleartext, MD5, SCRAM-SHA-256, or
@@ -9,8 +11,6 @@
 //! - [`stream::ReplicationStream`] yields XLogData decoded into typed [`pgoutput::Message`]s, answers
 //!   keepalives, and confirms progress to the slot through [`stream::ReplicationStream::confirm`].
 //! - WAL positions are [`pges_core::lsn::Lsn`]s; slot and publication names are validated ([`name`]).
-//!
-//! Message encoding and SCRAM come from the published `postgres-protocol` crate; IO is Tokio.
 //!
 //! ```no_run
 //! use pges_core::lsn;
@@ -49,7 +49,7 @@
 //! # }
 //! ```
 //!
-//! # TLS
+//! ## TLS
 //!
 //! The `tls` feature adds TLS through rustls with the ring crypto provider; no OpenSSL is involved. The
 //! settings and their defaults follow libpq: `sslmode` (default `prefer` with the feature, `disable`
@@ -81,7 +81,7 @@
 //! certificate is an error in every mode that tries TLS (libpq ignores a missing file below `verify-ca`);
 //! client certificates (`sslcert`, `sslkey`) are not supported.
 //!
-//! # Cancellation
+//! ## Cancellation
 //!
 //! Every async method documents whether it is cancel safe. In short: [`stream::ReplicationStream::next`],
 //! [`stream::ReplicationStream::confirm`] and [`stream::ReplicationStream::send_status`] are, so they can sit
@@ -96,10 +96,6 @@ pub mod error;
 pub mod name;
 pub mod pgoutput;
 pub mod stream;
-
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-struct ReadmeDoctests;
 
 mod time;
 #[cfg(feature = "tls")]

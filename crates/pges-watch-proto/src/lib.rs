@@ -1,37 +1,6 @@
-//! The pges sequencer's gRPC watch service, `pges.watch.v1`: the protobuf messages, and the tonic client and
-//! server generated from `proto/pges/watch/v1/watch.proto`.
+#![doc = include_str!("../README.md")]
 //!
-//! The leading sequencer streams each store's high-water mark (the store's newest position, each category's
-//! newest position, and the WAL position replica readers wait for) to subscribers, which read the log when a
-//! watched position has moved. `pges-sequencer` serves it (feature `watch-grpc`), and `pges-subscribe`'s
-//! `GrpcWaker` consumes it (feature `wake-grpc`). Clients in other languages generate their own code from the
-//! proto file, which this crate ships.
-//!
-//! The generated code is checked in, so building this crate needs neither `protoc` nor a build script; a test
-//! generates it again and fails if it differs.
-//!
-//! # Features
-//!
-#![cfg_attr(
-    feature = "client",
-    doc = " - `client`: [`v1::watch_client::WatchClient`]."
-)]
-#![cfg_attr(
-    not(feature = "client"),
-    doc = " - `client`: `v1::watch_client::WatchClient`."
-)]
-#![cfg_attr(
-    feature = "server",
-    doc = " - `server`: [`v1::watch_server::Watch`], the trait a server implements, and [`v1::watch_server::WatchServer`]."
-)]
-#![cfg_attr(
-    not(feature = "server"),
-    doc = " - `server`: `v1::watch_server::Watch`, the trait a server implements, and `v1::watch_server::WatchServer`."
-)]
-//!
-//! Without either, the crate holds the messages only.
-//!
-//! # Compatibility
+//! ## Compatibility
 //!
 //! On the wire, the package is versioned: a shape change is a new package (`pges.watch.v2`), never an edit of
 //! `v1`, and a server may serve both while clients move. Within `v1`:
@@ -114,10 +83,6 @@ pub mod v1 {
         }
     }
 }
-
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-struct ReadmeDoctests;
 
 #[cfg(test)]
 mod tests {

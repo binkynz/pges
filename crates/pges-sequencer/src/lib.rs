@@ -1,5 +1,6 @@
-//! The pges sequencer: it orders committed appends into each store's log, gap-free, so subscribers can
-//! follow a store or a category with a plain integer cursor.
+#![doc = include_str!("../README.md")]
+//!
+//! ## Contents
 //!
 //! - [`sequencer::Sequencer`] runs one [`source::Source`]. Several sequencers can run against one
 //!   database; a lease elects one leader and the others stand by. A leader that lost its lease is fenced in
@@ -16,7 +17,7 @@
 //!   operator, such as a lost replication slot, ends in [`Status::Halted`](sequencer::Status::Halted):
 //!   alert on it.
 //!
-//! # Deploying with the logical source
+//! ## Deploying with the logical source
 //!
 //! A replication slot only delivers commits from its creation on. Create it before the first append: after
 //! the migrations and before any writer starts, run `pges-sequencer bootstrap` (or
@@ -28,24 +29,7 @@
 //! (`logical::LogicalSource::resequence`), then start them again: they resume from a new slot, and the
 //! commits the old one never delivered are sequenced in commit id order.
 //!
-//! # Features
-//!
-//! - `source-logical` (default): the logical replication source, through `pges-replication` with TLS.
-//! - `watch-notify`: `NOTIFY pges_<store>` after each batch (`SequencerConfig::notify`).
-#![cfg_attr(
-    feature = "watch-grpc",
-    doc = "- `watch-grpc`: the gRPC watch server, [`grpc::WatchService`] (`pges.watch.v1.Watch`, tonic). With `bin`, `--grpc-listen <addr>` serves it."
-)]
-#![cfg_attr(
-    not(feature = "watch-grpc"),
-    doc = "- `watch-grpc`: the gRPC watch server, `grpc::WatchService` (`pges.watch.v1.Watch`, tonic). With `bin`, `--grpc-listen <addr>` serves it."
-)]
-//! - `watch-grpc-tls`: `watch-grpc` over TLS, optionally requiring client certificates (`grpc::ServerTls`;
-//!   rustls with ring). With `bin`, `--grpc-tls-cert`, `--grpc-tls-key` and `--grpc-tls-client-ca`.
-//! - `bin`: the `pges-sequencer` binary. It reads its settings from flags or `PGES_*` environment variables
-//!   (`pges-sequencer --help`), logs status changes to stderr, shuts down gracefully on SIGINT or SIGTERM,
-//!   and exits with status 1 when the run stops on an error. `pges-sequencer bootstrap` creates the logical
-//!   source's slot and exits; `pges-sequencer resequence` recovers a halted database and exits.
+//! ## Examples
 //!
 //! ```no_run
 //! # async fn example(
@@ -90,7 +74,7 @@
 //! # }
 //! ```
 //!
-//! # Positions
+//! ## Positions
 //!
 //! Each batch is one transaction: the fence check, the source's reads (for the outbox, the `DELETE` from
 //! `pending`), and one `INSERT` into each store's `log`. Positions continue from the newest log row of the
@@ -100,7 +84,7 @@
 //! outbox orders by `pending.seq`. Both respect causality: if one append could see another's commit, it is
 //! sequenced after it.
 //!
-//! # Coarse token
+//! ## Coarse token
 //!
 //! The source's resume token and the coarse high-water marks (`pges.stores.last_position`,
 //! `categories.last_position`) are written at most once per [`token_interval`], in a batch transaction or
@@ -140,10 +124,6 @@ pub mod source;
 #[doc(hidden)]
 pub mod sql;
 pub mod watch;
-
-#[cfg(all(doctest, feature = "source-logical"))]
-#[doc = include_str!("../README.md")]
-struct ReadmeDoctests;
 
 // Only the logical source pauses between tries so far.
 #[cfg(feature = "source-logical")]

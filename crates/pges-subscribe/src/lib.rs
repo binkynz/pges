@@ -1,5 +1,6 @@
-//! Subscriptions for pges: follow one or several categories of a store, or all of them, in log order, and
-//! keep read models up to date.
+#![doc = include_str!("../README.md")]
+//!
+//! ## Contents
 //!
 //! - [`subscription`] configures and runs a subscription: a named cursor in the store's `subscriptions`
 //!   table, with a lease so one instance runs at a time and others stand by. Names, categories, shard
@@ -14,6 +15,8 @@
 //!   what the waker announced, with an opt-in, capped fallback to the primary.
 //! - [`backfill`] replays some categories up to a position once, with parallel lanes by stream, to fill a
 //!   new read-model field from old events.
+//!
+//! ## Options
 //!
 //! ```no_run
 //! # async fn example(
@@ -56,7 +59,7 @@
 //! # }
 //! ```
 //!
-//! # Leases
+//! ## Leases
 //!
 //! One instance of a subscription holds its lease at a time; the others stand by. The holder renews it once
 //! less than half is left: with a checkpoint where possible, otherwise on another connection of the store's
@@ -70,7 +73,7 @@
 //! [`subscription::SubscribeError::PoolTooSmall`]. That check sees only the one subscription; the pool must
 //! also fit the store's other users ([`subscription::Builder`], Pool size).
 //!
-//! # Order and the merge cut
+//! ## Order and the merge cut
 //!
 //! Positions are gap-free per store, and every category's events have increasing positions. A subscription
 //! over one category reads that category's log rows after its cursor. Over several categories it reads each
@@ -84,14 +87,14 @@
 //! then fetches the commits of each category in the page, so it needs no merge. It also reads categories
 //! registered after it started.
 //!
-//! # Shards
+//! ## Shards
 //!
 //! A sharded subscription ([`subscription::Builder::sharded`]) splits its events by stream into shards, each
 //! with its own cursor and lease. Running instances share the shards fairly and take over those of an
 //! instance that died. Each stream's events stay in order; there is no order between streams of different
 //! shards.
 //!
-//! # Retention
+//! ## Retention
 //!
 //! Each read checks, in the same statement, that the cursor is not behind the category's retention horizon
 //! (for a store-wide subscription, the highest horizon of any category).
@@ -103,43 +106,6 @@
 //! dropped; a later position is not enough, since a kept commit can be positioned below the horizon when it
 //! committed before the dropped leaf's last commit. A backfill does not stop either: it reads each category
 //! from its start position (see [`backfill`]).
-//!
-//! # Features
-//!
-#![cfg_attr(
-    feature = "wake-grpc",
-    doc = " - `wake-grpc` (default): [`waker::grpc::GrpcWaker`], woken by the sequencer's gRPC watch (its `watch-grpc` feature). It adds tonic."
-)]
-#![cfg_attr(
-    not(feature = "wake-grpc"),
-    doc = " - `wake-grpc` (default): `waker::grpc::GrpcWaker`, woken by the sequencer's gRPC watch (its `watch-grpc` feature). It adds tonic."
-)]
-//! - `wake-grpc-tls`: `https` endpoints for the gRPC waker, verified against the system's root
-//!   certificates or a given CA, with an optional client certificate (rustls with ring).
-#![cfg_attr(
-    feature = "wake-poll",
-    doc = " - `wake-poll`: [`waker::poll::PollWaker`]."
-)]
-#![cfg_attr(
-    not(feature = "wake-poll"),
-    doc = " - `wake-poll`: `waker::poll::PollWaker`."
-)]
-#![cfg_attr(
-    feature = "wake-inproc",
-    doc = " - `wake-inproc`: [`waker::inproc::InprocWaker`], for a sequencer running in the same process."
-)]
-#![cfg_attr(
-    not(feature = "wake-inproc"),
-    doc = " - `wake-inproc`: `waker::inproc::InprocWaker`, for a sequencer running in the same process."
-)]
-#![cfg_attr(
-    feature = "wake-notify",
-    doc = " - `wake-notify`: [`waker::notify::NotifyWaker`], woken by the sequencer's `NOTIFY` (its `watch-notify` feature)."
-)]
-#![cfg_attr(
-    not(feature = "wake-notify"),
-    doc = " - `wake-notify`: `waker::notify::NotifyWaker`, woken by the sequencer's `NOTIFY` (its `watch-notify` feature)."
-)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 /// A named point where a test can make this process fail, through the `fail` crate (feature `failpoints`):
@@ -165,10 +131,6 @@ pub mod replica;
 pub mod sql;
 pub mod subscription;
 pub mod waker;
-
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-struct ReadmeDoctests;
 
 /// Support for this crate's macros. Not part of the API.
 #[doc(hidden)]
