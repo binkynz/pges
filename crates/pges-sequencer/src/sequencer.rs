@@ -62,8 +62,14 @@ pub struct Sequencer<S> {
 }
 
 impl<S: source::Source> Sequencer<S> {
-    /// A sequencer reading from `source` and writing through `pool`. The pool needs one connection for the
-    /// leader, plus whatever the source uses. Every [`SequencerConfig`] is valid.
+    /// A sequencer reading from `source` and writing through `pool`. Every [`SequencerConfig`] is valid.
+    ///
+    /// Size `pool` as the sum of:
+    ///
+    /// - one connection for the leader;
+    /// - the connections the source uses through it (the logical source reads the slot, the stores and the
+    ///   publication through it);
+    /// - one for `NOTIFY`, with the `watch-notify` feature and `SequencerConfig::notify` enabled.
     pub fn new(pool: PgPool, source: S, config: SequencerConfig) -> Self {
         Self {
             pool,

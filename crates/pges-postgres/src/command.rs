@@ -7,8 +7,8 @@
 //! conflict; the command then loads the aggregate again and calls `decide` again, up to
 //! [`RetryPolicy::max_attempts`] times.
 //!
-//! `decide` returns `Err` to reject a command; nothing is appended then. The `pges` crate's README has an
-//! example, and `examples/command.rs` in the repository runs one.
+//! `decide` returns `Err` to reject a command; nothing is appended then. The `pges` crate's docs have an
+//! example (Commands), and `examples/command.rs` in the repository runs one.
 //!
 //! # Running a command again
 //!
