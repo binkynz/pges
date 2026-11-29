@@ -76,82 +76,82 @@ use std::fmt;
 
 use sqlx::PgConnection;
 
-use pges::core::{aggregate, event::Event as _, stream};
+use pges::core::{aggregate, event::Event as _, stream, version};
 use pges::postgres::{admin, store};
 use pges::subscribe::{batch, handler, subscription::{self, StoreExt}};
 
 // One enum per category. Each variant is one event type; `name` is what is stored.
 #[derive(Debug, Clone, PartialEq, pges::Event)]
-#[event(category = "accounts")]
-enum AccountEvent {
-    #[event(name = "account.opened")]
-    Opened { owner: String },
-    #[event(name = "account.deposited")]
-    Deposited { amount: u32 },
+#[event(category = "stock")]
+enum StockEvent {
+    #[event(name = "stock.received")]
+    Received { quantity: u32 },
+    #[event(name = "stock.reserved")]
+    Reserved { quantity: u32 },
 }
 
-// The aggregate: state folded from one account's events.
+// The aggregate: state folded from one SKU's events.
 #[derive(Default)]
-struct Account {
-    open: bool,
+struct Stock {
+    available: u32,
 }
 
-impl aggregate::Aggregate for Account {
-    type Event = AccountEvent;
+impl aggregate::Aggregate for Stock {
+    type Event = StockEvent;
 
-    fn apply(&mut self, event: &AccountEvent) {
-        if let AccountEvent::Opened { .. } = event {
-            self.open = true;
+    fn apply(&mut self, event: &StockEvent) {
+        match event {
+            StockEvent::Received { quantity } => self.available += quantity,
+            StockEvent::Reserved { quantity } => self.available -= quantity,
         }
     }
 }
 
 #[derive(Debug)]
-struct ZeroDeposit;
+struct OutOfStock {
+    available: u32,
+}
 
-impl fmt::Display for ZeroDeposit {
+impl fmt::Display for OutOfStock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a deposit must be more than zero")
+        write!(f, "only {} in stock", self.available)
     }
 }
 
-impl std::error::Error for ZeroDeposit {}
+impl std::error::Error for OutOfStock {}
 
-// The command's decision. The first deposit also opens the account.
-fn deposit(account: &Account, owner: &str, amount: u32) -> Result<Vec<AccountEvent>, ZeroDeposit> {
-    if amount == 0 {
-        return Err(ZeroDeposit);
+// The command's decision.
+fn reserve(stock: &Stock, quantity: u32) -> Result<Vec<StockEvent>, OutOfStock> {
+    if stock.available < quantity {
+        return Err(OutOfStock { available: stock.available });
     }
 
-    let mut events = Vec::new();
-    if !account.open {
-        events.push(AccountEvent::Opened { owner: owner.into() });
-    }
-    events.push(AccountEvent::Deposited { amount });
-    Ok(events)
+    Ok(vec![StockEvent::Reserved { quantity }])
 }
 
 // The projection. It writes through `tx`, the transaction that also moves its cursor.
-struct Balances;
+struct StockLevels;
 
-impl handler::PgHandler for Balances {
+impl handler::PgHandler for StockLevels {
     async fn handle(
         &mut self,
         tx: &mut PgConnection,
         batch: &batch::Batch,
     ) -> Result<(), handler::HandlerError> {
-        for event in batch.decode::<AccountEvent>() {
+        for event in batch.decode::<StockEvent>() {
             let event = event?;
-            if let AccountEvent::Deposited { amount } = &event.event {
-                sqlx::query(
-                    "INSERT INTO balances (account_id, balance) VALUES ($1, $2)
-                     ON CONFLICT (account_id) DO UPDATE SET balance = balances.balance + $2",
-                )
-                .bind(event.stream_id.as_uuid())
-                .bind(i64::from(*amount))
-                .execute(&mut *tx)
-                .await?;
-            }
+            let change = match &event.event {
+                StockEvent::Received { quantity } => i64::from(*quantity),
+                StockEvent::Reserved { quantity } => -i64::from(*quantity),
+            };
+            sqlx::query(
+                "INSERT INTO stock_levels (sku_id, available) VALUES ($1, $2)
+                 ON CONFLICT (sku_id) DO UPDATE SET available = stock_levels.available + $2",
+            )
+            .bind(event.stream_id.as_uuid())
+            .bind(change)
+            .execute(&mut *tx)
+            .await?;
         }
         Ok(())
     }
@@ -161,39 +161,39 @@ impl handler::PgHandler for Balances {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool = sqlx::PgPool::connect("postgres://app@localhost/app").await?;
     sqlx::query(
-        "CREATE TABLE IF NOT EXISTS balances (account_id uuid PRIMARY KEY, balance int8 NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS stock_levels (sku_id uuid PRIMARY KEY, available int8 NOT NULL)",
     )
     .execute(&pool)
     .await?;
 
     // Open the store, creating it if needed, and register the category.
-    let mut config = store::StoreConfig::new(pges::core::store_name!("bank"));
+    let mut config = store::StoreConfig::new(pges::core::store_name!("shop"));
     config.migrate = store::AutoMigrate::CreateOrMigrate(store::StoreDefinition::default());
     let store = store::Store::open(pool, config).await?;
     let admin = store.admin();
-    admin
-        .register_category(AccountEvent::CATEGORY, admin::CategoryConfig::default())
-        .await?;
+    admin.register_category(StockEvent::CATEGORY, admin::CategoryConfig::default()).await?;
     // Creates partitions ahead of time. Run it on a schedule too, for example hourly.
     admin.maintain().await?;
 
     // The projection sees events once the sequencer has logged them. Without a `.waker(..)`, it rechecks
     // the log on a timer.
-    let balances = store
-        .subscription(pges::subscribe::subscription_name!("balances.v1"))
-        .category::<AccountEvent>()
+    let levels = store
+        .subscription(pges::subscribe::subscription_name!("stock-levels.v1"))
+        .category::<StockEvent>()
         .start(subscription::Start::Beginning)
-        .run_pg(Balances)
+        .run_pg(StockLevels)
         .spawn();
 
-    // The command: load the account, decide, and append. A conflict loads and decides again.
-    let account = stream::StreamId::new_v7();
-    store
-        .handle(account, |state: &Account| deposit(state, "ana", 100))
-        .await?;
+    // One stream per SKU: its id derives from the SKU. Receiving stock needs no expected version.
+    let sku = stream::StreamRef::from_key(StockEvent::CATEGORY, "brake-pad");
+    let received = [StockEvent::Received { quantity: 10 }];
+    store.append(sku.clone(), version::ExpectedVersion::Any, &received).await?;
+
+    // The command: load the stock, decide, and append. A conflict loads and decides again.
+    store.handle(sku.id, |stock: &Stock| reserve(stock, 3)).await?;
 
     // ... until the application stops:
-    balances.shutdown().await?;
+    levels.shutdown().await?;
     Ok(())
 }
 ```
@@ -287,9 +287,21 @@ With the `otel` feature, an append with no trace from its metadata or scope reco
 
 ## Examples
 
-[`examples/`](examples) has runnable programs: `quickstart`, `command`, `unit_of_work`, `subscription`,
-`multi_category`, `sharded`, `backfill`, `sequencer_logical`, `outbox`, `grpc_watch` and `metadata`. Run one
-with:
+[`examples/`](examples) has runnable programs, all on one small shop of customers, orders and stock:
+
+| Example | Shows |
+|---|---|
+| `quickstart` | The quick start above: an aggregate, a command and a projection. |
+| `commands` | `Store::handle`: retries after a conflict, rejections, and a commit id that makes a rerun safe. |
+| `uniqueness` | A natural-key stream, and a reservation table for email addresses in a unit of work. |
+| `unit_of_work` | Several streams and your own tables in one transaction, and `delete_stream` with them. |
+| `projections` | `run_pg`, exactly once, and `run`, at least once, for a sink outside the database. |
+| `sharded` | A subscription split into shards, shared by two instances. |
+| `backfill` | A live projection from `Start::Now`, and a backfill of the history before it. |
+| `sequencer` | The sequencer set up by hand, with the logical and the outbox source, and its gRPC watch. |
+| `metadata` | An ambient scope, follow-up metadata and trace context. |
+
+Run one with:
 
 ```sh
 cargo run -p pges-examples --example quickstart

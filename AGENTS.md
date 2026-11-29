@@ -364,7 +364,8 @@ crates/
                      primary with a streaming replica (replica::Pair), cancellation harness (cancel), TLS
                      test certificates (tls::Pki, feature tls)
 examples/            pges-examples (publish = false): runnable examples
-                     (cargo run -p pges-examples --example <name>), run by cargo test through tests/run.rs
+                     (cargo run -p pges-examples --example <name>), run by cargo test through tests/run.rs; its own
+                     rustfmt.toml keeps short expressions on one line, as the README's code is
 bench/               pges-bench (publish = false): benchmarks (see bench/README.md)
                      (cargo run -p pges-bench --release --
                      <append|sequencer|outbox-notify|read|partitions|wake|command|run-pg|retention-load|

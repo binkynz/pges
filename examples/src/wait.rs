@@ -11,9 +11,25 @@ use pges::subscribe::subscription;
 /// How long the examples wait for anything.
 pub const LIMIT: Duration = Duration::from_secs(30);
 
+/// How often [`until`] checks. Short, as the examples' waits are.
+pub const POLL: Duration = Duration::from_millis(20);
+
 /// `n` events into a store's log, as a position. Fails above [`position::Position::MAX`].
 pub fn position(n: u64) -> Result<position::Position> {
     position::Position::new(n).context("past the largest position")
+}
+
+/// Waits until `done` returns true, checking every [`POLL`]. Fails after [`LIMIT`], naming `what`.
+pub async fn until(what: &str, mut done: impl FnMut() -> bool) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    while !done() {
+        if tokio::time::Instant::now() > deadline {
+            bail!("{what} did not happen within {LIMIT:?}");
+        }
+        tokio::time::sleep(POLL).await;
+    }
+
+    Ok(())
 }
 
 /// Waits until the sequencer leads. Fails if its run ends, or after [`LIMIT`].
@@ -50,11 +66,9 @@ pub async fn high_water(
     receiver: &mut tokio::sync::watch::Receiver<high_water::HighWater>,
     position: position::Position,
 ) -> Result<high_water::HighWater> {
-    let waited = tokio::time::timeout(
-        LIMIT,
-        receiver.wait_for(|high_water| high_water.store() >= position),
-    )
-    .await;
+    let waited =
+        tokio::time::timeout(LIMIT, receiver.wait_for(|high_water| high_water.store() >= position))
+            .await;
 
     match waited {
         Ok(Ok(high_water)) => Ok(high_water.clone()),

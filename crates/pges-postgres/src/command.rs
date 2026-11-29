@@ -8,7 +8,7 @@
 //! [`RetryPolicy::max_attempts`] times.
 //!
 //! `decide` returns `Err` to reject a command; nothing is appended then. The `pges` crate's docs have an
-//! example (Commands), and `examples/command.rs` in the repository runs one.
+//! example (Commands), and `examples/examples/commands.rs` in the repository runs one.
 //!
 //! # Running a command again
 //!

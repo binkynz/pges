@@ -7,32 +7,26 @@
 #[path = "../examples/backfill.rs"]
 mod backfill;
 #[allow(dead_code)]
-#[path = "../examples/command.rs"]
-mod command;
-#[allow(dead_code)]
-#[path = "../examples/grpc_watch.rs"]
-mod grpc_watch;
+#[path = "../examples/commands.rs"]
+mod commands;
 #[allow(dead_code)]
 #[path = "../examples/metadata.rs"]
 mod metadata;
 #[allow(dead_code)]
-#[path = "../examples/multi_category.rs"]
-mod multi_category;
-#[allow(dead_code)]
-#[path = "../examples/outbox.rs"]
-mod outbox;
+#[path = "../examples/projections.rs"]
+mod projections;
 #[allow(dead_code)]
 #[path = "../examples/quickstart.rs"]
 mod quickstart;
 #[allow(dead_code)]
-#[path = "../examples/sequencer_logical.rs"]
-mod sequencer_logical;
+#[path = "../examples/sequencer.rs"]
+mod sequencer;
 #[allow(dead_code)]
 #[path = "../examples/sharded.rs"]
 mod sharded;
 #[allow(dead_code)]
-#[path = "../examples/subscription.rs"]
-mod subscription;
+#[path = "../examples/uniqueness.rs"]
+mod uniqueness;
 #[allow(dead_code)]
 #[path = "../examples/unit_of_work.rs"]
 mod unit_of_work;
@@ -43,8 +37,13 @@ async fn quickstart_runs() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn command_runs() -> anyhow::Result<()> {
-    command::run().await
+async fn commands_runs() -> anyhow::Result<()> {
+    commands::run().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uniqueness_runs() -> anyhow::Result<()> {
+    uniqueness::run().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -53,13 +52,8 @@ async fn unit_of_work_runs() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn subscription_runs() -> anyhow::Result<()> {
-    subscription::run().await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn multi_category_runs() -> anyhow::Result<()> {
-    multi_category::run().await
+async fn projections_runs() -> anyhow::Result<()> {
+    projections::run().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -68,23 +62,13 @@ async fn sharded_runs() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn sequencer_logical_runs() -> anyhow::Result<()> {
-    sequencer_logical::run().await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn outbox_runs() -> anyhow::Result<()> {
-    outbox::run().await
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn backfill_runs() -> anyhow::Result<()> {
     backfill::run().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn grpc_watch_runs() -> anyhow::Result<()> {
-    grpc_watch::run().await
+async fn sequencer_runs() -> anyhow::Result<()> {
+    sequencer::run().await
 }
 
 #[tokio::test(flavor = "multi_thread")]
