@@ -22,6 +22,7 @@ jobs:
           toolchain: 1.97.1
           components: rustfmt, clippy
       - run: cargo fmt --all --check
+      - run: bash ci/literals.sh
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo doc --workspace --no-deps --all-features
         env:
