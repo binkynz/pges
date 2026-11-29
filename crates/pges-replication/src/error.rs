@@ -26,8 +26,8 @@ pub enum ConnectError {
     #[error("unsupported authentication method: {0}")]
     UnsupportedAuthentication(String),
     /// SCRAM-SHA-256 failed on the client side, e.g. the server's signature did not verify.
-    #[error("SCRAM-SHA-256 authentication failed: {0}")]
-    Scram(io::Error),
+    #[error("SCRAM-SHA-256 authentication failed")]
+    Scram(#[source] io::Error),
     /// The server sent something the handshake does not expect.
     #[error("protocol violation during the handshake: {0}")]
     Protocol(String),
@@ -222,4 +222,22 @@ pub(crate) fn server_error(body: &backend::ErrorResponseBody) -> io::Result<Serv
         }
     }
     Ok(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use super::*;
+
+    #[test]
+    fn a_scram_failure_names_its_cause_once() {
+        let error = ConnectError::Scram(io::Error::other("invalid server signature"));
+
+        assert_eq!(error.to_string(), "SCRAM-SHA-256 authentication failed");
+        assert_eq!(
+            error.source().map(ToString::to_string).as_deref(),
+            Some("invalid server signature")
+        );
+    }
 }

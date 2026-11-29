@@ -524,8 +524,8 @@ pub enum ResequenceError {
     WriterRole(pges_postgres::limit::WriterRoleError),
     /// The commit of the last step failed, so it may or may not have committed. If
     /// `pges.sequencer.halted` is clear, it did; otherwise run resequence again.
-    #[error("the resequence commit may have failed: {0}")]
-    CommitUnknown(pges_postgres::error::DbError),
+    #[error("the resequence commit may have failed")]
+    CommitUnknown(#[source] pges_postgres::error::DbError),
     /// Reading the database, or replacing the slot, failed. Nothing was written.
     #[error(transparent)]
     Source(#[from] source::SourceError),
@@ -677,4 +677,22 @@ fn transient(error: impl std::error::Error + Send + Sync + 'static) -> source::S
 
 fn transient_message(message: &str) -> source::SourceError {
     source::SourceError::Transient(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use super::*;
+
+    #[test]
+    fn an_unknown_commit_carries_its_database_error_as_its_source() {
+        let error = ResequenceError::CommitUnknown(sqlx::Error::PoolTimedOut.into());
+
+        assert_eq!(error.to_string(), "the resequence commit may have failed");
+        assert_eq!(
+            error.source().map(ToString::to_string).as_deref(),
+            Some("database error")
+        );
+    }
 }

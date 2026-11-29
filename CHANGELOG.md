@@ -99,6 +99,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   10 s handshake timeout cut attempts short when `connect_timeout` was longer.
 - `pges-sequencer` logs errors with their source chain, so a database error's log line shows the server's
   message again, not only its SQLSTATE.
+- `ResequenceError::CommitUnknown` and `ConnectError::Scram` return their cause from `Error::source` and no
+  longer repeat it in their message, so a reporter that walks the chain prints it once.
 
 ## [0.1.0] - 2026-11-28
 
