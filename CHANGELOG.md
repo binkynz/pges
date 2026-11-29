@@ -14,6 +14,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   and decides again, up to `RetryPolicy::max_attempts` times. `.commit_id(id)` makes it safe to run again
   after an unknown outcome: a run that finds its commit id in the stream returns that commit as
   `Deduplicated` without deciding. Errors are `HandleError::{Rejected, Conflict, Load, Append}`.
+- `RunError::is_retried`: whether the sequencer retries after an error, as `SubscribeError::is_retried` does
+  for a subscription.
 - `pges-testing`: `replica::Pair::start_synchronous`, a production-like primary with a synchronous standby.
 - `pges-testing`: `toxiproxy::ToxicProxy`, a Toxiproxy proxy (a Docker container) between a test and the
   server, with latency, reset, cut-after-bytes, timeout and bandwidth toxics.
