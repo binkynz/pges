@@ -6,6 +6,8 @@ use std::{
     time::SystemTime,
 };
 
+use bytes::Bytes;
+
 use pges_core::{category, commit, event, metadata, position, stream, version};
 
 /// Events in store position order, from one or more categories.
@@ -208,8 +210,9 @@ pub struct RawEvent {
     pub type_name: Arc<str>,
     /// The stored schema version.
     pub schema_version: event::SchemaVersion,
-    /// The codec output.
-    pub data: Vec<u8>,
+    /// The codec output. It shares the commit's payload with the other events of the commit, so cloning it
+    /// or the event copies no data.
+    pub data: Bytes,
 }
 
 impl RawEvent {

@@ -2129,6 +2129,7 @@ name = "pges-subscribe"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "fail",
  "futures-util",
  "opentelemetry",

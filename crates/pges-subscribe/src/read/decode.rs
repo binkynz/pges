@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use uuid::Uuid;
 
 use pges_core::{category, commit, event, frame, position, stream, version};
@@ -31,7 +32,8 @@ impl read::Reader {
                 source,
             }
         })?;
-        let frame = frame::decode(format, &row.payload, event_count).map_err(|source| {
+        let payload = Bytes::from(row.payload);
+        let frame = frame::decode(format, &payload, event_count).map_err(|source| {
             subscription::SubscribeError::Frame {
                 position: at,
                 source,
@@ -86,7 +88,7 @@ impl read::Reader {
                 metadata: metadata.clone(),
                 type_name: type_name.clone(),
                 schema_version: stored.schema_version,
-                data: stored.data.to_vec(),
+                data: payload.slice_ref(stored.data),
             }));
         }
 
