@@ -266,7 +266,7 @@ async fn vacuum(conn: &mut PgConnection, statement: SqlStr) -> Result<Vacuum, sq
     loop {
         match conn.execute(statement.clone()).await {
             Ok(_) => return Ok(Vacuum::Done),
-            Err(e) if error::sqlstate(&e).as_deref() == Some(admin::LOCK_NOT_AVAILABLE) => {
+            Err(e) if admin::is_lock_not_available(error::sqlstate(&e).as_deref()) => {
                 if !retry.can_retry() {
                     return Ok(Vacuum::Busy);
                 }

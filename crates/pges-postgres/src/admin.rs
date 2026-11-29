@@ -510,6 +510,18 @@ pub(crate) const DDL_ATTEMPTS: u32 = 8;
 /// SQLSTATE 55P03: `lock_timeout` expired.
 pub(crate) const LOCK_NOT_AVAILABLE: &str = "55P03";
 
+/// The pause before the second attempt of DDL that timed out waiting for a lock: short, so a lock held only
+/// briefly costs little more than the timeout itself.
+const FIRST_LOCK_PAUSE: Duration = Duration::from_millis(50);
+
+/// The longest pause between attempts, so a long holder is tried again at least this often.
+const MAX_LOCK_PAUSE: Duration = Duration::from_secs(2);
+
+/// Whether a SQLSTATE is [`LOCK_NOT_AVAILABLE`].
+pub(crate) fn is_lock_not_available(sqlstate: Option<&str>) -> bool {
+    sqlstate == Some(LOCK_NOT_AVAILABLE)
+}
+
 /// What DDL does when it times out waiting for a lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OnLockTimeout {
@@ -583,7 +595,7 @@ async fn register_category(
                 return Ok(());
             }
             Err(RegisterCategoryError::Database(error))
-                if error.code().as_deref() == Some(LOCK_NOT_AVAILABLE) && retry.can_retry() =>
+                if retry.retries(error.code().as_deref()) =>
             {
                 // A failed rollback leaves the connection unusable: report why the attempt failed, not
                 // why the rollback did. The session closes the connection when it is dropped.
@@ -1151,8 +1163,7 @@ pub(crate) async fn ddl(
             Ok(_) => return Ok(()),
             Err(e)
                 if on_timeout == OnLockTimeout::RetryStatement
-                    && error::sqlstate(&e).as_deref() == Some(LOCK_NOT_AVAILABLE)
-                    && retry.can_retry() =>
+                    && retry.retries(error::sqlstate(&e).as_deref()) =>
             {
                 retry.pause().await;
             }
@@ -1162,8 +1173,8 @@ pub(crate) async fn ddl(
 }
 
 /// The attempts of DDL, or of a transaction, that timed out waiting for a lock (SQLSTATE 55P03): at most
-/// [`DDL_ATTEMPTS`], with a pause of 50 ms before the second, doubling up to 2 s. With a `lock_timeout` of
-/// one second, an operation gives up after about 13 seconds.
+/// [`DDL_ATTEMPTS`], with a pause of [`FIRST_LOCK_PAUSE`] before the second, doubling up to
+/// [`MAX_LOCK_PAUSE`]. With a `lock_timeout` of one second, an operation gives up after about 13 seconds.
 #[derive(Debug)]
 pub(crate) struct LockRetry {
     attempt: u32,
@@ -1174,7 +1185,7 @@ impl LockRetry {
     pub(crate) fn new() -> Self {
         Self {
             attempt: 1,
-            backoff: Duration::from_millis(50),
+            backoff: FIRST_LOCK_PAUSE,
         }
     }
 
@@ -1183,10 +1194,55 @@ impl LockRetry {
         self.attempt < DDL_ATTEMPTS
     }
 
+    /// Whether an attempt that failed with `sqlstate` may be followed by another: it timed out waiting for a
+    /// lock, and attempts are left.
+    pub(crate) fn retries(&self, sqlstate: Option<&str>) -> bool {
+        is_lock_not_available(sqlstate) && self.can_retry()
+    }
+
     /// Waits before the next attempt.
     pub(crate) async fn pause(&mut self) {
-        tokio::time::sleep(self.backoff).await;
-        self.backoff = (self.backoff * 2).min(Duration::from_secs(2));
+        tokio::time::sleep(self.next_pause()).await;
+    }
+
+    /// Counts the next attempt and returns the pause before it.
+    fn next_pause(&mut self) -> Duration {
+        let pause = self.backoff;
+        self.backoff = (self.backoff * 2).min(MAX_LOCK_PAUSE);
         self.attempt += 1;
+
+        pause
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pauses double from 50 ms to at most 2 s, and the last of [`DDL_ATTEMPTS`] attempts is not retried.
+    /// With a one-second `lock_timeout` an operation gives up after about 13 seconds.
+    #[test]
+    fn lock_retries_back_off_and_stop() {
+        let mut retry = LockRetry::new();
+        let mut pauses = Vec::new();
+        while retry.retries(Some(LOCK_NOT_AVAILABLE)) {
+            pauses.push(retry.next_pause());
+        }
+
+        let millis: Vec<u128> = pauses.iter().map(Duration::as_millis).collect();
+        assert_eq!(millis, [50, 100, 200, 400, 800, 1600, 2000]);
+        assert_eq!(pauses.len() + 1, DDL_ATTEMPTS as usize);
+        let waited = pauses.iter().sum::<Duration>() + Duration::from_secs(u64::from(DDL_ATTEMPTS));
+        assert_eq!(waited.as_secs(), 13);
+    }
+
+    #[test]
+    fn only_lock_timeouts_are_retried() {
+        let retry = LockRetry::new();
+
+        assert!(retry.retries(Some("55P03")));
+        assert!(!retry.retries(Some("40P01")));
+        assert!(!retry.retries(Some("57014")));
+        assert!(!retry.retries(None));
     }
 }
