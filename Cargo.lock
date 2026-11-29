@@ -2165,6 +2165,7 @@ dependencies = [
  "pges-core",
  "pges-postgres",
  "rcgen",
+ "serde_json",
  "sqlx",
  "sqlx-postgres",
  "testcontainers",

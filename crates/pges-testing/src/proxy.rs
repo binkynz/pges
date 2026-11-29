@@ -129,30 +129,7 @@ impl Proxy {
 
     /// A URL for `db` through the proxy, with the user of the server URL.
     pub fn url(&self, db: &TestDb) -> Result<String> {
-        let parts = crate::url_parts(&db.url)?;
-        let Some((_, authority)) = parts.prefix.split_once("://") else {
-            bail!("not a postgres URL: {}", db.url)
-        };
-        let user = authority
-            .rsplit_once('@')
-            .map(|(user, _)| format!("{user}@"))
-            .unwrap_or_default();
-        let query: Vec<&str> = parts
-            .query
-            .trim_start_matches('?')
-            .split('&')
-            .filter(|p| !p.is_empty() && !p.starts_with("host=") && !p.starts_with("port="))
-            .collect();
-        let query = if query.is_empty() {
-            String::new()
-        } else {
-            format!("?{}", query.join("&"))
-        };
-
-        Ok(format!(
-            "postgres://{user}{}{}{query}",
-            self.addr, parts.path
-        ))
+        url_through(self.addr, db)
     }
 
     /// Closes every connection open through the proxy now, without a PostgreSQL goodbye. Bytes held for them
@@ -370,6 +347,31 @@ async fn dropped(control: &mut watch::Receiver<Control>, generation: u64) {
             return;
         }
     }
+}
+
+/// A URL for `db` that connects to `addr` over TCP instead, with the user of the server URL.
+pub(crate) fn url_through(addr: SocketAddr, db: &TestDb) -> Result<String> {
+    let parts = crate::url_parts(&db.url)?;
+    let Some((_, authority)) = parts.prefix.split_once("://") else {
+        bail!("not a postgres URL: {}", db.url)
+    };
+    let user = authority
+        .rsplit_once('@')
+        .map(|(user, _)| format!("{user}@"))
+        .unwrap_or_default();
+    let query: Vec<&str> = parts
+        .query
+        .trim_start_matches('?')
+        .split('&')
+        .filter(|p| !p.is_empty() && !p.starts_with("host=") && !p.starts_with("port="))
+        .collect();
+    let query = if query.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", query.join("&"))
+    };
+
+    Ok(format!("postgres://{user}{addr}{}{query}", parts.path))
 }
 
 fn percent_decode(value: &str) -> String {
