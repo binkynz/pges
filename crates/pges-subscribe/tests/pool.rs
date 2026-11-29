@@ -38,6 +38,7 @@ async fn store_on(f: &Fixture, max_connections: u32) -> Result<(PgPool, store::S
     Ok((pool, store))
 }
 
+#[cfg(feature = "wake-notify")]
 async fn too_small(
     subscription: subscription::Subscription,
     max_connections: u32,
