@@ -6,6 +6,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
 ### Added
 
 - `Store::handle`, `UnitOfWork::handle` and `WrappedUnitOfWork::handle` (module `command`) load an aggregate, decide, append, and retry on a version conflict; `.commit_id(id)` makes a rerun after an unknown outcome return `Deduplicated`.
@@ -123,5 +125,6 @@ Crates: `pges`, `pges-core`, `pges-derive`, `pges-postgres`, `pges-subscribe`, `
   in the API are listed in [the README](README.md#stability). Experimental: the gRPC watch and waker, the
   outbox source, sharded subscriptions, replica reads, backfills, `otel` and `pges-testing`.
 
-[Unreleased]: https://github.com/binkynz/pges/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/binkynz/pges/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/binkynz/pges/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/binkynz/pges/releases/tag/v0.1.0
