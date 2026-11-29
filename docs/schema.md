@@ -73,6 +73,8 @@ This removes padding, and Postgres can cache the byte offset of every column up 
 variable-width one, which speeds up decoding on hot paths. The saving per row is a few bytes; what matters
 is billions of rows on `commits`, `log` and `streams`.
 
+`crates/pges-postgres/tests/column_order.rs` checks every table against these rules.
+
 | Table | Fixed part | Row size before variable columns |
 |---|---|---|
 | `commits` | `last_version` 8, `commit_id` 16, `stream_id` 16, `category_id` 4, `event_count` 2, `format` 2 | 24 + 48 = 72 bytes, then `payload` |
