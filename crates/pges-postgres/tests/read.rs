@@ -545,7 +545,7 @@ async fn deleted_and_truncated_streams_are_reported() -> Result<()> {
 #[tokio::test]
 async fn orders_round_trip_through_their_own_partition() -> Result<()> {
     let f = Fixture::new().await?;
-    let id = stream::StreamId::from_key(common::ORDERS, "ORDER-1");
+    let id = stream::StreamRef::from_key(common::ORDERS, "ORDER-1");
     f.store
         .append(
             id.clone(),

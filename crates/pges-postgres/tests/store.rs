@@ -519,7 +519,7 @@ async fn a_failed_rollback_keeps_the_registration_error() -> Result<()> {
 
     let error = register.await?.unwrap_err();
     assert!(
-        matches!(&error, admin::RegisterCategoryError::Database(db) if db.code().as_deref() == Some("57P01")),
+        matches!(&error, admin::RegisterCategoryError::Database(db) if db.code() == Some("57P01")),
         "{error:?}"
     );
 
@@ -533,7 +533,7 @@ async fn a_failed_rollback_keeps_the_registration_error() -> Result<()> {
 #[tokio::test]
 async fn leaf_names_fit_for_the_longest_category() -> Result<()> {
     let f = Fixture::new().await?;
-    let longest = category::CategoryName::leak("c".repeat(40)).unwrap();
+    let longest = category::CategoryName::parse("c".repeat(40)).unwrap();
     let mut daily = admin::CategoryConfig::default();
     daily.bucket = admin::Bucket::Day;
     f.store.admin().register_category(longest, daily).await?;

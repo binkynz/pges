@@ -87,7 +87,7 @@ async fn unit_of_work(db: &database::Database) -> Result<()> {
     store.register::<OrderEvent>().await?;
     store.register::<StockEvent>().await?;
 
-    let sku = stream::StreamId::from_key(StockEvent::CATEGORY, "brake-pad");
+    let sku = stream::StreamRef::from_key(StockEvent::CATEGORY, "brake-pad");
     store
         .append(
             sku.clone(),

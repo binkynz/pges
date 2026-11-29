@@ -17,7 +17,7 @@ async fn job_with_snapshot(
     f: &Fixture,
     key: &str,
 ) -> Result<(stream::StreamId, append::AppendResult)> {
-    let stream = stream::StreamId::from_key(common::JOBS, key);
+    let stream = stream::StreamRef::from_key(common::JOBS, key);
     let id = stream.id;
     f.store
         .append(

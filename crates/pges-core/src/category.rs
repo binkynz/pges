@@ -1,6 +1,11 @@
 //! Category names.
 
-use std::fmt;
+use std::{
+    collections::BTreeMap,
+    fmt,
+    str::FromStr,
+    sync::{Mutex, PoisonError},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -8,16 +13,25 @@ use serde::{Deserialize, Serialize};
 ///
 /// Names match `^[a-z][a-z0-9_]{0,39}$` and do not contain `__`, because they become part of partition names,
 /// where `__` separates the category from the rest of the name. Write a literal name
-/// with [`category!`](crate::category!), which checks it at compile time. Names read at run time go through
-/// [`CategoryName::leak`].
+/// with [`category!`](crate::category!), which checks it at compile time. Parse a name read at run time with
+/// [`CategoryName::parse`] (or `str::parse`, `TryFrom<String>`).
+///
+/// A name is a `&'static str`, so the type is `Copy`: a name parsed at run time is kept for the life of the
+/// process, once per distinct name however often it is parsed.
 ///
 /// ```
 /// use pges_core::category;
 ///
 /// const JOBS: category::CategoryName = category!("jobs");
+/// let configured: category::CategoryName = "orders".parse()?;
 ///
 /// assert_eq!(JOBS.as_str(), "jobs");
-/// assert_eq!(category!("orders").as_str(), "orders");
+/// assert_eq!(configured.as_str(), "orders");
+/// assert_eq!(
+///     category::CategoryName::parse("Orders"),
+///     Err(category::CategoryNameError::InvalidStart)
+/// );
+/// # Ok::<(), category::CategoryNameError>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CategoryName(&'static str);
@@ -26,21 +40,33 @@ impl CategoryName {
     /// Longest allowed name, in bytes.
     pub const MAX_LEN: usize = 40;
 
-    /// Validates a static name.
-    pub const fn new(name: &'static str) -> Result<Self, CategoryError> {
+    /// Validates a static name. It is a `const fn`; for a literal, [`category!`](crate::category!) turns an
+    /// invalid name into a compile error instead.
+    pub const fn new(name: &'static str) -> Result<Self, CategoryNameError> {
         match validate(name) {
             Ok(()) => Ok(Self(name)),
             Err(error) => Err(error),
         }
     }
 
-    /// Validates a name read at run time and leaks it, so it can be used as a `CategoryName`.
+    /// Validates a name read at run time, such as from configuration or the catalog.
     ///
-    /// Call it once per category (the store caches the result); every call leaks a new allocation.
-    pub fn leak(name: String) -> Result<Self, CategoryError> {
+    /// The first call for a name keeps it for the life of the process; later calls for the same name return
+    /// the kept one, so parsing a name repeatedly does not grow memory.
+    pub fn parse(name: impl Into<String>) -> Result<Self, CategoryNameError> {
+        static INTERNED: Mutex<BTreeMap<String, CategoryName>> = Mutex::new(BTreeMap::new());
+
+        let name = name.into();
         validate(&name)?;
 
-        Ok(Self(Box::leak(name.into_boxed_str())))
+        let mut interned = INTERNED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = interned.get(&name) {
+            return Ok(*existing);
+        }
+        let kept = Self(Box::leak(name.clone().into_boxed_str()));
+        interned.insert(name, kept);
+
+        Ok(kept)
     }
 
     /// The name.
@@ -52,6 +78,28 @@ impl CategoryName {
 impl fmt::Display for CategoryName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0)
+    }
+}
+
+impl AsRef<str> for CategoryName {
+    fn as_ref(&self) -> &str {
+        self.0
+    }
+}
+
+impl FromStr for CategoryName {
+    type Err = CategoryNameError;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::parse(name)
+    }
+}
+
+impl TryFrom<String> for CategoryName {
+    type Error = CategoryNameError;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        Self::parse(name)
     }
 }
 
@@ -85,7 +133,7 @@ impl fmt::Display for CategoryId {
 /// Why a category name is invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
-pub enum CategoryError {
+pub enum CategoryNameError {
     /// The name is empty.
     #[error("category name is empty")]
     Empty,
@@ -141,23 +189,23 @@ macro_rules! category {
 }
 
 /// `^[a-z][a-z0-9_]{0,39}$`: the rule category and store names share.
-pub(crate) const fn validate_identifier(name: &str) -> Result<(), CategoryError> {
+pub(crate) const fn validate_identifier(name: &str) -> Result<(), CategoryNameError> {
     let bytes = name.as_bytes();
     if bytes.is_empty() {
-        return Err(CategoryError::Empty);
+        return Err(CategoryNameError::Empty);
     }
     if bytes.len() > CategoryName::MAX_LEN {
-        return Err(CategoryError::TooLong);
+        return Err(CategoryNameError::TooLong);
     }
     if !bytes[0].is_ascii_lowercase() {
-        return Err(CategoryError::InvalidStart);
+        return Err(CategoryNameError::InvalidStart);
     }
 
     let mut i = 1;
     while i < bytes.len() {
         let byte = bytes[i];
         if !(byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_') {
-            return Err(CategoryError::InvalidCharacter);
+            return Err(CategoryNameError::InvalidCharacter);
         }
         i += 1;
     }
@@ -165,7 +213,7 @@ pub(crate) const fn validate_identifier(name: &str) -> Result<(), CategoryError>
     Ok(())
 }
 
-pub(crate) const fn validate(name: &str) -> Result<(), CategoryError> {
+pub(crate) const fn validate(name: &str) -> Result<(), CategoryNameError> {
     if let Err(error) = validate_identifier(name) {
         return Err(error);
     }
@@ -174,7 +222,7 @@ pub(crate) const fn validate(name: &str) -> Result<(), CategoryError> {
     let mut i = 1;
     while i < bytes.len() {
         if bytes[i] == b'_' && bytes[i - 1] == b'_' {
-            return Err(CategoryError::DoubleUnderscore);
+            return Err(CategoryNameError::DoubleUnderscore);
         }
         i += 1;
     }
@@ -197,27 +245,33 @@ mod tests {
     fn validates_names() {
         assert!(CategoryName::new("jobs").is_ok());
         assert!(CategoryName::new("job_items_2").is_ok());
-        assert_eq!(CategoryName::new(""), Err(CategoryError::Empty));
-        assert_eq!(CategoryName::new("Jobs"), Err(CategoryError::InvalidStart));
-        assert_eq!(CategoryName::new("2jobs"), Err(CategoryError::InvalidStart));
+        assert_eq!(CategoryName::new(""), Err(CategoryNameError::Empty));
+        assert_eq!(
+            CategoryName::new("Jobs"),
+            Err(CategoryNameError::InvalidStart)
+        );
+        assert_eq!(
+            CategoryName::new("2jobs"),
+            Err(CategoryNameError::InvalidStart)
+        );
         assert_eq!(
             CategoryName::new("jobs-x"),
-            Err(CategoryError::InvalidCharacter)
+            Err(CategoryNameError::InvalidCharacter)
         );
         assert_eq!(
             CategoryName::new("a".repeat(41).leak()),
-            Err(CategoryError::TooLong)
+            Err(CategoryNameError::TooLong)
         );
         assert!(CategoryName::new("a".repeat(40).leak()).is_ok());
         assert!(CategoryName::new("a_202611").is_ok());
         assert!(CategoryName::new("jobs_").is_ok());
         assert_eq!(
             CategoryName::new("jobs__202611"),
-            Err(CategoryError::DoubleUnderscore)
+            Err(CategoryNameError::DoubleUnderscore)
         );
         assert_eq!(
             CategoryName::new("jobs__"),
-            Err(CategoryError::DoubleUnderscore)
+            Err(CategoryNameError::DoubleUnderscore)
         );
     }
 
@@ -230,10 +284,21 @@ mod tests {
     }
 
     #[test]
-    fn leaks_runtime_names() {
-        let name = CategoryName::leak("orders".to_string()).unwrap();
+    fn parses_runtime_names_once_each() {
+        let name = CategoryName::parse("parsed_orders").unwrap();
+        let again: CategoryName = "parsed_orders".parse().unwrap();
+        let owned = CategoryName::try_from(String::from("parsed_orders")).unwrap();
 
-        assert_eq!(name.as_str(), "orders");
-        assert!(CategoryName::leak("Orders".to_string()).is_err());
+        assert_eq!(name.as_str(), "parsed_orders");
+        assert!(std::ptr::eq(name.as_str(), again.as_str()));
+        assert!(std::ptr::eq(name.as_str(), owned.as_str()));
+        assert_eq!(
+            CategoryName::parse("Orders"),
+            Err(CategoryNameError::InvalidStart)
+        );
+        assert_eq!(
+            "a__b".parse::<CategoryName>(),
+            Err(CategoryNameError::DoubleUnderscore)
+        );
     }
 }

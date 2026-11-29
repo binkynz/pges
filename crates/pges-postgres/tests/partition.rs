@@ -28,7 +28,7 @@ async fn a_category_named_like_a_leaf_registered_first_leaves_no_hole() -> Resul
     .await?;
     let pool = db.pool().await?;
     let admin = admin::Admin::new(pool.clone(), STORE_NAME);
-    let like_a_leaf = category::CategoryName::leak(format!("jobs_{}", this_month(&pool).await?))?;
+    let like_a_leaf = category::CategoryName::parse(format!("jobs_{}", this_month(&pool).await?))?;
 
     admin
         .register_category(like_a_leaf, admin::CategoryConfig::default())
@@ -71,7 +71,7 @@ async fn a_category_named_like_a_leaf_registered_after_gets_its_own_partition() 
     ];
 
     for name in names.clone() {
-        let category = category::CategoryName::leak(name)?;
+        let category = category::CategoryName::parse(name)?;
         admin
             .register_category(category, admin::CategoryConfig::default())
             .await?;
@@ -552,7 +552,7 @@ async fn day_leaves_and_bucket_changes_do_not_collide() -> Result<()> {
         .await?;
     let mut daily = admin::CategoryConfig::default();
     daily.bucket = admin::Bucket::Day;
-    let like_a_leaf = category::CategoryName::leak(format!("parts_{today}"))?;
+    let like_a_leaf = category::CategoryName::parse(format!("parts_{today}"))?;
     admin.register_category(like_a_leaf, daily.clone()).await?;
     admin.register_category(category!("parts"), daily).await?;
     admin.maintain().await?;

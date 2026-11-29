@@ -27,18 +27,6 @@ impl StreamId {
         Self(id)
     }
 
-    /// The id for a natural key, such as an order number: a UUIDv5 of the key in a namespace derived from
-    /// the category, so the same key in two categories gives two ids. The key is kept and stored in
-    /// `streams.stream_key` when the stream is created.
-    pub fn from_key(category: category::CategoryName, key: &str) -> StreamRef {
-        let namespace = Uuid::new_v5(&KEY_NAMESPACE, category.as_str().as_bytes());
-
-        StreamRef {
-            id: Self(Uuid::new_v5(&namespace, key.as_bytes())),
-            key: Some(Arc::from(key)),
-        }
-    }
-
     /// The underlying id.
     pub const fn as_uuid(&self) -> Uuid {
         self.0
@@ -79,8 +67,22 @@ impl str::FromStr for StreamId {
 pub struct StreamRef {
     /// The stream.
     pub id: StreamId,
-    /// The natural key, if the id came from [`StreamId::from_key`].
+    /// The natural key, if the id came from [`StreamRef::from_key`].
     pub key: Option<Arc<str>>,
+}
+
+impl StreamRef {
+    /// The stream of a natural key, such as an order number: its id is a UUIDv5 of the key in a namespace
+    /// derived from the category, so the same key in two categories gives two ids. The key is kept and
+    /// stored in `streams.stream_key` when the stream is created.
+    pub fn from_key(category: category::CategoryName, key: &str) -> Self {
+        let namespace = Uuid::new_v5(&KEY_NAMESPACE, category.as_str().as_bytes());
+
+        Self {
+            id: StreamId(Uuid::new_v5(&namespace, key.as_bytes())),
+            key: Some(Arc::from(key)),
+        }
+    }
 }
 
 impl From<StreamId> for StreamRef {
@@ -146,7 +148,7 @@ impl<E> StreamEvent<E> {
     }
 }
 
-/// Namespace for [`StreamId::from_key`]. Fixed forever: changing it changes every key-derived stream id.
+/// Namespace for [`StreamRef::from_key`]. Fixed forever: changing it changes every key-derived stream id.
 const KEY_NAMESPACE: Uuid = Uuid::from_u128(0x6f1c_29d4_5b7e_4a83_9e2d_0c41_7a55_b3e8);
 
 #[cfg(test)]
@@ -171,9 +173,9 @@ mod tests {
 
     #[test]
     fn key_derived_ids_are_stable_and_scoped_by_category() {
-        let a = StreamId::from_key(JOBS, "JOB-1");
-        let b = StreamId::from_key(JOBS, "JOB-1");
-        let other_category = StreamId::from_key(ORDERS, "JOB-1");
+        let a = StreamRef::from_key(JOBS, "JOB-1");
+        let b = StreamRef::from_key(JOBS, "JOB-1");
+        let other_category = StreamRef::from_key(ORDERS, "JOB-1");
 
         assert_eq!(a, b);
         assert_ne!(a.id, other_category.id);

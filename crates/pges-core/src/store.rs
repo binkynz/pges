@@ -94,6 +94,14 @@ impl FromStr for StoreName {
     }
 }
 
+impl TryFrom<String> for StoreName {
+    type Error = StoreNameError;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        Self::parse(name)
+    }
+}
+
 /// Why a store name is invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -289,12 +297,13 @@ const KEYWORDS: [&str; 101] = [
 pub(crate) const fn validate(name: &str) -> Result<(), StoreNameError> {
     match category::validate_identifier(name) {
         Ok(()) => {}
-        Err(category::CategoryError::Empty) => return Err(StoreNameError::Empty),
-        Err(category::CategoryError::TooLong) => return Err(StoreNameError::TooLong),
-        Err(category::CategoryError::InvalidStart) => return Err(StoreNameError::InvalidStart),
+        Err(category::CategoryNameError::Empty) => return Err(StoreNameError::Empty),
+        Err(category::CategoryNameError::TooLong) => return Err(StoreNameError::TooLong),
+        Err(category::CategoryNameError::InvalidStart) => return Err(StoreNameError::InvalidStart),
         // Not returned: a store name may contain __, since it never becomes part of a partition's name.
         Err(
-            category::CategoryError::InvalidCharacter | category::CategoryError::DoubleUnderscore,
+            category::CategoryNameError::InvalidCharacter
+            | category::CategoryNameError::DoubleUnderscore,
         ) => {
             return Err(StoreNameError::InvalidCharacter);
         }
@@ -368,6 +377,14 @@ mod tests {
         assert_eq!(StoreId::new(-3).get(), -3);
         assert_eq!(StoreId::new(42).to_string(), "42");
         assert_eq!(StoreName::parse("orders").unwrap().as_ref(), "orders");
+        assert_eq!(
+            StoreName::try_from(String::from("orders")),
+            StoreName::new("orders")
+        );
+        assert_eq!(
+            StoreName::try_from(String::from("pg_x")),
+            Err(StoreNameError::Reserved)
+        );
     }
 
     #[test]
