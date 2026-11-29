@@ -66,6 +66,7 @@ pub(crate) enum Command {
     /// Migrates the database: the shared schema pges, then every store. Run it as the owner of the schema
     /// pges before a release that needs the new schema starts. With --status, only reports where each
     /// migration scope stands.
+    #[command(mut_arg("database_url", |arg| arg.help("The database to migrate")))]
     Migrate(migrate::Migrate),
     /// Creates the logical source's publication and replication slot if they are missing, then exits. Run it
     /// after the migrations and before writers start, so the slot exists before the first append.
