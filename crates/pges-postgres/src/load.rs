@@ -17,24 +17,7 @@ impl store::Store {
         &self,
         stream_id: stream::StreamId,
     ) -> Result<Loaded<A>, LoadError> {
-        let Some((category, head)) = read::open_stream::<A::Event>(self, stream_id).await? else {
-            return Ok(Loaded::new(stream_id));
-        };
-        if head.floor_version > 0 {
-            return Err(read::truncated(stream_id, head.floor_version).into());
-        }
-
-        let start = Replay {
-            state: A::default(),
-            origin: Origin::FirstVersion,
-            from: version::Version::FIRST,
-            commits: head.commits(),
-            last_version: head.version,
-            version: None,
-            commit_id: None,
-        };
-
-        Ok(replay(self, category, stream_id, start).await?)
+        replayed(self, read::On::Pool, stream_id).await
     }
 
     /// Loads an aggregate from its snapshot, then replays the events after it.
@@ -55,31 +38,7 @@ impl store::Store {
         &self,
         stream_id: stream::StreamId,
     ) -> Result<Loaded<A>, LoadError> {
-        let mut retries = 0;
-        let (loaded, origin) = loop {
-            let Some((category, start)) = start::<A>(self, stream_id, &mut retries).await? else {
-                return Ok(Loaded::new(stream_id));
-            };
-            let origin = start.origin;
-            match replay(self, category, stream_id, start).await {
-                // The start was at or above the floor, so retention raised the floor above it and dropped the
-                // versions after the start during the replay. It raises a floor only under a snapshot at or
-                // above it, and a stored snapshot's version never goes down: the next start finds that
-                // snapshot, or one newer.
-                Err(read::ReadError::Truncated { .. }) if retries < RETRIES => retries += 1,
-                result => break (result?, origin),
-            }
-        };
-
-        if let aggregate::SnapshotPolicy::EveryN(n) = A::policy()
-            && (loaded.replayed >= u64::from(n.get()) || origin == Origin::UpcastSnapshot)
-        {
-            self.save_snapshot(&loaded)
-                .await
-                .map_err(LoadError::SnapshotSave)?;
-        }
-
-        Ok(loaded)
+        snapshotted(self, read::On::Pool, stream_id).await
     }
 
     /// Saves a snapshot of a loaded aggregate, unless the stored one is as new. Does nothing for a stream
@@ -255,6 +214,68 @@ pub enum SnapshotError {
 /// `snapshots.format` for state encoded as JSON.
 pub(crate) const SNAPSHOT_FORMAT_JSON: i16 = 1;
 
+/// [`store::Store::load`], reading on `on`.
+pub(crate) async fn replayed<A: aggregate::Aggregate>(
+    store: &store::Store,
+    mut on: read::On<'_>,
+    stream_id: stream::StreamId,
+) -> Result<Loaded<A>, LoadError> {
+    let Some((category, head)) = read::open_stream::<A::Event>(store, &mut on, stream_id).await?
+    else {
+        return Ok(Loaded::new(stream_id));
+    };
+    if head.floor_version > 0 {
+        return Err(read::truncated(stream_id, head.floor_version).into());
+    }
+
+    let start = Replay {
+        state: A::default(),
+        origin: Origin::FirstVersion,
+        from: version::Version::FIRST,
+        commits: head.commits(),
+        last_version: head.version,
+        version: None,
+        commit_id: None,
+    };
+
+    Ok(replay(store, &mut on, category, stream_id, start).await?)
+}
+
+/// [`store::Store::load_snapshotted`], reading on `on`.
+pub(crate) async fn snapshotted<A: aggregate::Snapshotted>(
+    store: &store::Store,
+    mut on: read::On<'_>,
+    stream_id: stream::StreamId,
+) -> Result<Loaded<A>, LoadError> {
+    let mut retries = 0;
+    let (loaded, origin) = loop {
+        let Some((category, start)) = start::<A>(store, &mut on, stream_id, &mut retries).await?
+        else {
+            return Ok(Loaded::new(stream_id));
+        };
+        let origin = start.origin;
+        match replay(store, &mut on, category, stream_id, start).await {
+            // The start was at or above the floor, so retention raised the floor above it and dropped the
+            // versions after the start during the replay. It raises a floor only under a snapshot at or
+            // above it, and a stored snapshot's version never goes down: the next start finds that
+            // snapshot, or one newer.
+            Err(read::ReadError::Truncated { .. }) if retries < RETRIES => retries += 1,
+            result => break (result?, origin),
+        }
+    };
+
+    if let aggregate::SnapshotPolicy::EveryN(n) = A::policy()
+        && (loaded.replayed >= u64::from(n.get()) || origin == Origin::UpcastSnapshot)
+    {
+        store
+            .save_snapshot(&loaded)
+            .await
+            .map_err(LoadError::SnapshotSave)?;
+    }
+
+    Ok(loaded)
+}
+
 struct Replay<A> {
     state: A,
     origin: Origin,
@@ -297,22 +318,24 @@ enum StoredSnapshot<A> {
 /// stream is truncated and its snapshot is not usable.
 async fn start<A: aggregate::Snapshotted>(
     store: &store::Store,
+    on: &mut read::On<'_>,
     stream_id: stream::StreamId,
     retries: &mut u32,
 ) -> Result<Option<(catalog::Category, Replay<A>)>, LoadError> {
     loop {
-        let Some((category, head)) = read::open_stream::<A::Event>(store, stream_id).await? else {
+        let Some((category, head)) = read::open_stream::<A::Event>(store, on, stream_id).await?
+        else {
             return Ok(None);
         };
 
-        match read_snapshot::<A>(store, stream_id, &category, &head).await? {
+        match read_snapshot::<A>(store, on, stream_id, &category, &head).await? {
             StoredSnapshot::Usable(start) => return Ok(Some((category, start))),
             // Saved after the head was read. Its version is committed, so the head read again is at or above
             // it. Ignoring it would replay from the start, which retention may have truncated because this
             // snapshot covers it.
             StoredSnapshot::AheadOfHead if *retries < RETRIES => *retries += 1,
             StoredSnapshot::OtherStateVersion(stored) if head.floor_version > 0 => {
-                return match read::open_stream::<A::Event>(store, stream_id).await? {
+                return match read::open_stream::<A::Event>(store, on, stream_id).await? {
                     Some(_) => Err(LoadError::SnapshotStateVersion {
                         stream_id,
                         stored,
@@ -324,7 +347,7 @@ async fn start<A: aggregate::Snapshotted>(
             // delete_stream deletes the snapshot in the transaction that marks the stream deleted: a deletion
             // committed after the head read leaves none. The head read again fails with StreamDeleted then.
             StoredSnapshot::AheadOfHead | StoredSnapshot::Unusable if head.floor_version > 0 => {
-                return match read::open_stream::<A::Event>(store, stream_id).await? {
+                return match read::open_stream::<A::Event>(store, on, stream_id).await? {
                     Some((_, head)) => Err(read::truncated(stream_id, head.floor_version).into()),
                     None => Ok(None),
                 };
@@ -351,6 +374,7 @@ async fn start<A: aggregate::Snapshotted>(
 /// the aggregate upcasts, and lies between the stream's retention floor and the head's version.
 async fn read_snapshot<A: aggregate::Snapshotted>(
     store: &store::Store,
+    on: &mut read::On<'_>,
     stream_id: stream::StreamId,
     category: &catalog::Category,
     head: &read::Head,
@@ -363,7 +387,7 @@ async fn read_snapshot<A: aggregate::Snapshotted>(
         .bind(statement::snapshot_read::Params {
             stream_id: stream_id.as_uuid(),
         })
-        .fetch_optional_row(&store.inner.pool)
+        .fetch_optional_row(&mut *on.acquire(store).await.db()?)
         .await
         .db()?;
     let Some(fetched) = fetched else {
@@ -428,6 +452,7 @@ async fn read_snapshot<A: aggregate::Snapshotted>(
 
 async fn replay<A: aggregate::Aggregate>(
     store: &store::Store,
+    on: &mut read::On<'_>,
     category: catalog::Category,
     stream_id: stream::StreamId,
     start: Replay<A>,
@@ -456,7 +481,7 @@ async fn replay<A: aggregate::Aggregate>(
     let mut replayed = 0;
 
     while !pager.is_finished() {
-        pager.next_page(&mut buffer).await?;
+        pager.next_page(on, &mut buffer).await?;
         for event in buffer.drain(..) {
             aggregate::Aggregate::apply(&mut state, &event.event);
             version = Some(event.version);
