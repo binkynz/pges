@@ -556,3 +556,132 @@ async fn appends_whose_backend_is_terminated_are_retried() -> Result<()> {
 
     f.finish().await
 }
+
+/// An append whose transaction outlives `transaction_timeout` while it waits for a stream's row lock: the
+/// server ends the session with a FATAL 25P04, so nothing was written. The crate retries on a new connection,
+/// as after a termination, and the retry appends; both a single append and a batch.
+#[tokio::test]
+async fn appends_ended_by_a_session_timeout_are_retried() -> Result<()> {
+    let f = Fixture::new().await?;
+    let options: sqlx::postgres::PgConnectOptions = f.db.url().parse()?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options.options([("transaction_timeout", "500ms")]))
+        .await?;
+    let s = store::Store::open(pool.clone(), store::StoreConfig::new(common::STORE_NAME)).await?;
+    s.register::<JobEvent>().await?;
+    let single = stream::StreamId::new_v7();
+    let batch = stream::StreamId::new_v7();
+    for id in [single, batch] {
+        s.append(
+            id,
+            version::ExpectedVersion::NoStream,
+            &[JobEvent::created("a")],
+        )
+        .await?;
+    }
+
+    for id in [single, batch] {
+        let mut holder = f.db.connect().await?;
+        let mut tx = holder.begin().await?;
+        sqlx::query("SELECT 1 FROM es.streams WHERE stream_id = $1 FOR UPDATE")
+            .bind(id.as_uuid())
+            .execute(&mut *tx)
+            .await?;
+        let appending = tokio::spawn({
+            let s = s.clone();
+            async move {
+                let events = [JobEvent::assigned()];
+                let expected = version::ExpectedVersion::Exact(v(1));
+                if id == single {
+                    s.append(id, expected, &events).await
+                } else {
+                    let mut results = s
+                        .append_many([append::AppendEntry::new(id, expected, &events)])
+                        .await?;
+                    Ok(results.remove(0))
+                }
+            }
+        });
+
+        // The lock is released once the timeout ended the first attempt's session, before the retry's own
+        // timeout can end it too.
+        let pid = lock_waiter(&f.pool).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let alive: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)")
+                    .bind(pid)
+                    .fetch_one(&f.pool)
+                    .await?;
+            if !alive {
+                break;
+            }
+            if tokio::time::Instant::now() > deadline {
+                bail!("transaction_timeout never ended the append's session");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tx.rollback().await?;
+
+        let result = appending.await??;
+        assert_eq!(result.outcome, append::Outcome::Appended);
+        assert_eq!(result.versions, v(2)..=v(2));
+        assert_eq!(commits_of(&f.pool, id).await?, 2);
+        holder.close().await?;
+    }
+
+    pool.close().await;
+    f.finish().await
+}
+
+/// Each FATAL error that ends a session on a timeout is a database error whose outcome is unknown, as for a
+/// lost connection: `idle_session_timeout` (57P05), `idle_in_transaction_session_timeout` (25P03) and
+/// `transaction_timeout` (25P04).
+#[tokio::test]
+async fn session_timeouts_leave_the_outcome_unknown() -> Result<()> {
+    let f = Fixture::new().await?;
+    let idle = Duration::from_millis(300);
+
+    let mut conn = f.db.connect().await?;
+    sqlx::raw_sql("SET idle_session_timeout = '100ms'")
+        .execute(&mut conn)
+        .await?;
+    tokio::time::sleep(idle).await;
+    let idle_session = sqlx::raw_sql("SELECT 1")
+        .execute(&mut conn)
+        .await
+        .unwrap_err();
+
+    let mut conn = f.db.connect().await?;
+    sqlx::raw_sql("BEGIN; SET LOCAL idle_in_transaction_session_timeout = '100ms'")
+        .execute(&mut conn)
+        .await?;
+    tokio::time::sleep(idle).await;
+    let idle_in_transaction = sqlx::raw_sql("SELECT 1")
+        .execute(&mut conn)
+        .await
+        .unwrap_err();
+
+    let mut conn = f.db.connect().await?;
+    sqlx::raw_sql("SET transaction_timeout = '100ms'")
+        .execute(&mut conn)
+        .await?;
+    let transaction = sqlx::raw_sql("SELECT pg_sleep(5)")
+        .execute(&mut conn)
+        .await
+        .unwrap_err();
+
+    for (error, code) in [
+        (idle_session, "57P05"),
+        (idle_in_transaction, "25P03"),
+        (transaction, "25P04"),
+    ] {
+        let error = pges_postgres::error::DbError::from(error);
+        assert_eq!(error.code().as_deref(), Some(code), "{error:?}");
+        assert!(error.outcome_unknown(), "{code}");
+        assert!(error.is_retryable(), "{code}");
+    }
+
+    f.finish().await
+}

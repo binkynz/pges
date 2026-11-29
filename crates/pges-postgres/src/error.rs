@@ -27,7 +27,9 @@ impl DbError {
 
     /// Whether the operation may have taken effect although it failed: the connection ended while it ran.
     /// It was lost, or the server closed it with a FATAL error: a shutdown or termination (57P01, 57P02,
-    /// 57P03) or a connection exception (class 08).
+    /// 57P03), a session or transaction timeout (`idle_session_timeout` 57P05,
+    /// `idle_in_transaction_session_timeout` 25P03, `transaction_timeout` 25P04) or a connection exception
+    /// (class 08).
     ///
     /// [`crate::store::Store::append`] and [`crate::store::Store::append_many`] retry once after such an
     /// error, with the same commit ids. To retry an append yourself, give it a commit id with
@@ -123,13 +125,41 @@ pub(crate) fn is_connection_loss(error: &sqlx::Error) -> bool {
         | sqlx::Error::Tls(_)
         | sqlx::Error::Protocol(_)
         | sqlx::Error::WorkerCrashed => true,
-        _ => sqlstate(error).is_some_and(|code| {
-            matches!(code.as_str(), "57P01" | "57P02" | "57P03") || code.starts_with("08")
-        }),
+        _ => sqlstate(error).is_some_and(|code| ends_the_session(&code)),
     }
 }
+
+/// Whether the server reports `code` with a FATAL error that closes the connection.
+fn ends_the_session(code: &str) -> bool {
+    SESSION_ENDING.contains(&code) || code.starts_with(CONNECTION_EXCEPTION_CLASS)
+}
+
+/// The SQLSTATEs other than class 08 with which the server ends a session: a shutdown or termination
+/// (57P01 `admin_shutdown`, 57P02 `crash_shutdown`, 57P03 `cannot_connect_now`), or a timeout of the session
+/// (57P05 `idle_session_timeout`) or of its transaction (25P03 `idle_in_transaction_session_timeout`, 25P04
+/// `transaction_timeout`). The connection is gone after each, so the operation can only be retried on a new
+/// one, as after a lost connection.
+const SESSION_ENDING: [&str; 6] = ["57P01", "57P02", "57P03", "57P05", "25P03", "25P04"];
+
+/// SQLSTATE class 08, connection exception.
+const CONNECTION_EXCEPTION_CLASS: &str = "08";
 
 /// The name of the constraint a database error names, if any.
 pub(crate) fn constraint(error: &sqlx::Error) -> Option<&str> {
     error.as_database_error().and_then(|e| e.constraint())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fatal_session_ends_are_connection_losses() {
+        for code in ["57P01", "57P02", "57P03", "57P05", "25P03", "25P04", "08006", "08P01"] {
+            assert!(ends_the_session(code), "{code}");
+        }
+        for code in ["57P04", "57014", "25P02", "40001", "23505", "55P03"] {
+            assert!(!ends_the_session(code), "{code}");
+        }
+    }
 }
