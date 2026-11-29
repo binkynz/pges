@@ -6,8 +6,8 @@
 //! row of a read-model table, one statement per event, in the batch's transaction.
 //!
 //! - Drain: for each `--batch-sizes`, a new subscription reads the backlog from the beginning into an empty
-//!   read model; its rate is events over the time from its start, which includes taking its lease, until
-//!   its checkpoint reaches the backlog's last position.
+//!   read model; its rate is events over the time from when it starts reading, its lease taken, until its
+//!   checkpoint reaches the backlog's last position.
 //!   With `--shards` above 1, a sharded subscription with that many shards and as many instances drains it
 //!   again, the instances trying to take shards every 50 ms; it is done when the read model holds every
 //!   event, and its time includes the instances sharing out the shards.
@@ -334,7 +334,6 @@ async fn drain(setup: &Setup, batch_size: u32, args: &Args) -> Result<Drained> {
         .context("a subscription name")?;
     let recovering = Arc::new(AtomicU64::new(0));
 
-    let started = Instant::now();
     let handle = setup
         .subscriber_store
         .subscription(name)
@@ -347,12 +346,18 @@ async fn drain(setup: &Setup, batch_size: u32, args: &Args) -> Result<Drained> {
         .run_pg(Projection::new(None))
         .spawn();
     wake::count_recovering(handle.status_changes(), recovering.clone());
-    let reached =
-        wake::every_subscription_reaches(std::slice::from_ref(&handle), args.events, args.limit)
-            .await;
-    let elapsed = started.elapsed();
+    // The clock starts once the subscription holds its lease and is about to read its first batch.
+    let reached = match wait_running(&handle, args.limit).await {
+        Ok(()) => {
+            let started = Instant::now();
+            wake::every_subscription_reaches(std::slice::from_ref(&handle), args.events, args.limit)
+                .await
+                .map(|()| started.elapsed())
+        }
+        Err(error) => Err(error),
+    };
     handle.shutdown().await?;
-    reached?;
+    let elapsed = reached?;
 
     let projected = projected(pool).await?;
     ensure!(
