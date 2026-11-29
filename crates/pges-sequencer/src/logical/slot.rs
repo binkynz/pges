@@ -14,11 +14,11 @@ use crate::{logical, source, sql::statement};
 
 use super::{progress, route};
 
-/// The first pause before `START_REPLICATION` is tried again while a previous walsender still holds the
-/// slot: terminating it takes a few milliseconds.
 /// The output plugin every slot of the source uses.
 pub(super) const PLUGIN: &str = "pgoutput";
 
+/// The first pause before `START_REPLICATION` is tried again while a previous walsender still holds the
+/// slot: terminating it takes a few milliseconds.
 const START_RETRY_MIN: Duration = Duration::from_millis(10);
 /// The longest pause between those tries.
 const START_RETRY_MAX: Duration = Duration::from_secs(1);
