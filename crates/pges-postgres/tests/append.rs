@@ -2177,3 +2177,67 @@ async fn the_commit_id_check_refuses_ids_that_are_not_uuidv7() -> Result<()> {
     assert_eq!(checked, v7);
     f.finish().await
 }
+
+/// One caller transaction, wrapped once per store, commits appends to two stores together or not at all.
+#[tokio::test]
+async fn one_transaction_spans_two_stores() -> Result<()> {
+    let fx = Fixture::new().await?;
+    let other_name = pges_core::store_name!("es_other");
+    let mut setup = fx.db.connect().await?;
+    pges_testing::create_store(
+        &mut setup,
+        &other_name,
+        &pges_testing::definition(store::Outbox::Disabled),
+    )
+    .await?;
+    setup.close().await?;
+    pges_postgres::admin::Admin::new(fx.pool.clone(), other_name.clone())
+        .register_category(
+            common::JOBS,
+            pges_postgres::admin::CategoryConfig::default(),
+        )
+        .await?;
+    let other = store::Store::open(fx.pool.clone(), store::StoreConfig::new(other_name)).await?;
+    let events = [JobEvent::created("both")];
+    let counts = || async {
+        let here: i64 = sqlx::query_scalar("SELECT count(*) FROM es.commits")
+            .fetch_one(&fx.pool)
+            .await?;
+        let there: i64 = sqlx::query_scalar("SELECT count(*) FROM es_other.commits")
+            .fetch_one(&fx.pool)
+            .await?;
+        anyhow::Ok((here, there))
+    };
+
+    let mut conn = fx.pool.acquire().await?;
+    for commit in [false, true] {
+        let mut tx = conn.begin().await?;
+        let mut here = unit_of_work::UnitOfWork::wrap(&fx.store, &mut tx);
+        here.append(
+            stream::StreamId::new_v7(),
+            version::ExpectedVersion::NoStream,
+            &events,
+        )
+        .await?;
+        here.finish().await?;
+        let mut there = unit_of_work::UnitOfWork::wrap(&other, &mut tx);
+        there
+            .append(
+                stream::StreamId::new_v7(),
+                version::ExpectedVersion::NoStream,
+                &events,
+            )
+            .await?;
+        there.finish().await?;
+        if commit {
+            tx.commit().await?;
+            assert_eq!(counts().await?, (1, 1));
+        } else {
+            tx.rollback().await?;
+            assert_eq!(counts().await?, (0, 0));
+        }
+    }
+
+    drop(conn);
+    fx.finish().await
+}
