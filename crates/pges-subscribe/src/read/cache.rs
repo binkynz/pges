@@ -33,10 +33,80 @@ impl Watched {
     }
 }
 
+/// The categories a reader watches, in the order it reads them, each with the event type names loaded so
+/// far.
+#[derive(Debug, Clone)]
+pub(super) struct Categories(Vec<Watched>);
+
+impl Categories {
+    pub(super) fn new(watched: Vec<Watched>) -> Self {
+        Self(watched)
+    }
+
+    pub(super) fn iter(&self) -> std::slice::Iter<'_, Watched> {
+        self.0.iter()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The ids, as the statements bind them.
+    pub(super) fn ids(&self) -> Vec<i32> {
+        self.0.iter().map(|c| c.id.get()).collect()
+    }
+
+    /// The ids among `ids` that are not watched yet, as the statements bind them.
+    pub(super) fn unwatched(&self, ids: impl Iterator<Item = category::CategoryId>) -> Vec<i32> {
+        ids.filter(|id| !self.0.iter().any(|c| c.id == *id))
+            .map(|id| id.get())
+            .collect()
+    }
+
+    pub(super) fn add(&mut self, watched: Watched) {
+        self.0.push(watched);
+    }
+
+    /// Records the name of a watched category's event type. Rows of other categories, and type ids that
+    /// cannot be a frame's, are ignored.
+    pub(super) fn add_type(&mut self, category_id: i32, event_type_id: i32, name: String) {
+        let Ok(type_id) = u32::try_from(event_type_id) else {
+            return;
+        };
+        if let Some(watched) = self.0.iter_mut().find(|c| c.id.get() == category_id) {
+            watched.types.insert(type_id, name.into());
+        }
+    }
+
+    /// The index of the watched category `id`, or [`Corrupt`](subscription::SubscribeError::Corrupt) at
+    /// `position` for a log row of a category the reader does not know.
+    pub(super) fn index_of(
+        &self,
+        id: category::CategoryId,
+        position: position::Position,
+    ) -> Result<usize, subscription::SubscribeError> {
+        self.0
+            .iter()
+            .position(|c| c.id == id)
+            .ok_or(subscription::SubscribeError::Corrupt {
+                position,
+                reason: "a log row of an unknown category",
+            })
+    }
+}
+
+impl std::ops::Index<usize> for Categories {
+    type Output = Watched;
+
+    fn index(&self, index: usize) -> &Watched {
+        &self.0[index]
+    }
+}
+
 impl read::Reader {
     /// Loads every event type name of the watched categories.
     pub(crate) async fn load_types(&mut self) -> Result<(), subscription::SubscribeError> {
-        let ids: Vec<i32> = self.categories.iter().map(|c| c.id.get()).collect();
+        let ids = self.categories.ids();
         let rows = self
             .sql
             .types
@@ -44,16 +114,8 @@ impl read::Reader {
             .fetch_all(&self.pool)
             .await?;
         for row in rows {
-            let Ok(type_id) = u32::try_from(row.event_type_id) else {
-                continue;
-            };
-            if let Some(watched) = self
-                .categories
-                .iter_mut()
-                .find(|c| c.id.get() == row.category_id)
-            {
-                watched.types.insert(type_id, row.name.into());
-            }
+            self.categories
+                .add_type(row.category_id, row.event_type_id, row.name);
         }
 
         Ok(())
@@ -65,10 +127,7 @@ impl read::Reader {
         &mut self,
         ids: impl Iterator<Item = category::CategoryId>,
     ) -> Result<(), subscription::SubscribeError> {
-        let missing: Vec<i32> = ids
-            .filter(|id| !self.categories.iter().any(|c| c.id == *id))
-            .map(|id| id.get())
-            .collect();
+        let missing = self.categories.unwatched(ids);
         if missing.is_empty() {
             return Ok(());
         }
@@ -84,7 +143,7 @@ impl read::Reader {
         for row in rows {
             let id = category::CategoryId::new(row.category_id);
             let interned = ident::intern(&row.name).ok_or(INVALID_CATEGORY_NAME)?;
-            self.categories.push(Watched::new(
+            self.categories.add(Watched::new(
                 &self.store,
                 id,
                 interned,
@@ -93,19 +152,6 @@ impl read::Reader {
         }
 
         self.load_types().await
-    }
-
-    pub(super) fn index_of(
-        &self,
-        id: category::CategoryId,
-        position: position::Position,
-    ) -> Result<usize, subscription::SubscribeError> {
-        self.categories.iter().position(|c| c.id == id).ok_or(
-            subscription::SubscribeError::Corrupt {
-                position,
-                reason: "a log row of an unknown category",
-            },
-        )
     }
 }
 
@@ -124,10 +170,26 @@ pub(crate) async fn resolve(
         .bind(statement::categories::Params { names: &bound })
         .fetch_all(pool)
         .await?;
-    let mut found: Vec<(category::CategoryId, String)> = rows
+    let found = rows
         .into_iter()
         .map(|row| (category::CategoryId::new(row.category_id), row.name))
         .collect();
+
+    registered(names, found)?
+        .into_iter()
+        .map(|(id, name)| {
+            let interned = ident::intern(&name).ok_or(INVALID_CATEGORY_NAME)?;
+            Ok(Watched::new(store, id, interned, sharding))
+        })
+        .collect()
+}
+
+/// The categories `found` registered under `names`, sorted by id and without duplicates, or
+/// [`UnknownCategory`](subscription::SubscribeError::UnknownCategory) for the first name not found.
+fn registered(
+    names: &[category::CategoryName],
+    mut found: Vec<(category::CategoryId, String)>,
+) -> Result<Vec<(category::CategoryId, String)>, subscription::SubscribeError> {
     if let Some(missing) = names
         .iter()
         .find(|name| !found.iter().any(|(_, found)| found == name.as_str()))
@@ -137,13 +199,7 @@ pub(crate) async fn resolve(
     found.sort_unstable();
     found.dedup();
 
-    found
-        .into_iter()
-        .map(|(id, name)| {
-            let interned = ident::intern(&name).ok_or(INVALID_CATEGORY_NAME)?;
-            Ok(Watched::new(store, id, interned, sharding))
-        })
-        .collect()
+    Ok(found)
 }
 
 /// A category name read from the database breaks the naming rule, which the `categories` CHECK makes
@@ -153,3 +209,97 @@ pub(super) const INVALID_CATEGORY_NAME: subscription::SubscribeError =
         position: position::Position::BEGINNING,
         reason: "a stored category name breaks the naming rule",
     };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(n: i32) -> category::CategoryId {
+        category::CategoryId::new(n)
+    }
+
+    fn categories(names: &[(i32, category::CategoryName)]) -> Categories {
+        let store = pges_core::store_name!("cache_test");
+        Categories::new(
+            names
+                .iter()
+                .map(|(n, name)| Watched::new(&store, id(*n), *name, sql::Sharding::Whole))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn only_unwatched_ids_are_loaded() {
+        let watched = categories(&[(1, pges_core::category!("jobs"))]);
+
+        assert_eq!(watched.unwatched([id(1), id(2), id(3)].into_iter()), [2, 3]);
+        assert!(watched.unwatched([id(1)].into_iter()).is_empty());
+    }
+
+    #[test]
+    fn types_are_recorded_for_watched_categories_only() {
+        let mut watched = categories(&[
+            (1, pges_core::category!("jobs")),
+            (2, pges_core::category!("orders")),
+        ]);
+
+        watched.add_type(2, 7, "OrderPlaced".to_owned());
+        watched.add_type(3, 7, "Elsewhere".to_owned());
+        watched.add_type(1, -1, "Negative".to_owned());
+
+        assert_eq!(watched[1].types.get(&7).map(|n| &**n), Some("OrderPlaced"));
+        assert!(watched[0].types.is_empty());
+    }
+
+    #[test]
+    fn a_row_of_an_unknown_category_is_corrupt() {
+        let watched = categories(&[
+            (4, pges_core::category!("jobs")),
+            (9, pges_core::category!("orders")),
+        ]);
+
+        assert_eq!(
+            watched
+                .index_of(id(9), position::Position::BEGINNING)
+                .unwrap(),
+            1
+        );
+        assert!(matches!(
+            watched.index_of(id(5), position::Position::BEGINNING),
+            Err(subscription::SubscribeError::Corrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn registered_categories_are_sorted_by_id_without_duplicates() {
+        let names = [pges_core::category!("orders"), pges_core::category!("jobs")];
+        let found = vec![
+            (id(9), "orders".to_owned()),
+            (id(4), "jobs".to_owned()),
+            (id(9), "orders".to_owned()),
+        ];
+
+        let registered = registered(&names, found).unwrap();
+
+        assert_eq!(
+            registered,
+            [(id(4), "jobs".to_owned()), (id(9), "orders".to_owned())]
+        );
+    }
+
+    #[test]
+    fn the_first_unregistered_name_is_reported() {
+        let names = [
+            pges_core::category!("jobs"),
+            pges_core::category!("orders"),
+            pges_core::category!("users"),
+        ];
+
+        let registered = registered(&names, vec![(id(4), "jobs".to_owned())]);
+
+        assert!(matches!(
+            registered,
+            Err(subscription::SubscribeError::UnknownCategory(name)) if name.as_str() == "orders"
+        ));
+    }
+}
