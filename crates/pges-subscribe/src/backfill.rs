@@ -266,7 +266,7 @@ impl Builder<subscription::Listed> {
         let store = pges_postgres::sql::store_name(&self.store);
         let statements = Arc::new(sql::Statements::new(store));
         let backfill_sql = sql::Backfill::new(store);
-        let watched = read::resolve(
+        let watched = read::cache::resolve(
             &pool,
             &statements,
             store,

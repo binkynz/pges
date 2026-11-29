@@ -113,7 +113,7 @@ pub(super) async fn prepare(
     let store = pges_postgres::sql::store_name(&setup.store);
     let watched = match setup.scope {
         read::Scope::Listed => {
-            read::resolve(
+            read::cache::resolve(
                 &ctx.pool,
                 &ctx.sql,
                 store,
