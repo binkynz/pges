@@ -172,6 +172,12 @@ Exactly-once effect: on restart the source resumes after the durable token, the 
 transactions whose commit LSN is below it, and anything replayed between the token and the log tail is
 deduplicated by commit id against `log`.
 
+A source delivers a commit only once it is visible on the primary, so a subscriber that reads a log row
+finds its commit. Logical decoding can send a commit before that: the writer's rows become visible only
+after its wait for synchronous standbys. The logical source therefore waits until the transaction has left
+the running set (schema.md, Logical source). The outbox source reads committed `pending` rows, so it never
+sees a commit before it is visible.
+
 Long-running transactions do not delay the built-in sources: a commit is delivered when it commits. They do
 pin the slot's `restart_lsn` and so retained WAL; `max_txn_age` caps them.
 
@@ -225,6 +231,8 @@ pin the slot's `restart_lsn` and so retained WAL; `max_txn_age` caps them.
 - Loop: read `log ⋈ commits WHERE last_position > cursor ORDER BY last_position LIMIT k`; when caught up,
   wait on the watch value. Filter by category with the `(category_id, last_position)` index.
 - Treat the watch as a hint only. On reconnect or sequencer failover, catch up from the database first.
+- A log row whose commit is missing for no known reason is never skipped: the page ends below it and is read
+  again until the commit is visible (schema.md, Missing commits).
 - Replica reads (built): every watch message carries the LSN the sequencer read after its batch commit. A
   replica reader waits until `pg_last_wal_replay_lsn()` reaches it; falling back to the primary is opt-in per
   subscription (`Replica::fallback(after, limit)`), with a cap the caller shares, so lag does not send every
