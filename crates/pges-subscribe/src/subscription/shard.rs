@@ -32,7 +32,7 @@ pub(super) async fn run(
     status: watch::Sender<subscription::Status>,
     shutdown: &mut runner::Shutdown,
 ) -> Result<(), subscription::SubscribeError> {
-    let ctx = ctx::Ctx::new(&setup);
+    let ctx = ctx::Ctx::new(&setup.target, setup.leasing.lease);
     let board = Arc::new(Mutex::new(Board {
         status,
         shards: BTreeMap::new(),
@@ -44,7 +44,7 @@ pub(super) async fn run(
             Ok(prepared) => break prepared,
             Err(error) if error.is_retried() => {
                 lock(&board).set_phase(Phase::Recovering(Arc::new(error)));
-                if runner::sleep_or_shutdown(setup.retry_interval, shutdown).await
+                if runner::sleep_or_shutdown(setup.pacing.retry_interval, shutdown).await
                     == runner::Wait::Shutdown
                 {
                     return Ok(());
@@ -56,28 +56,34 @@ pub(super) async fn run(
 
     let (wakes, woken) = watch::channel(Wake::default());
     let (waiting, waiters) = watch::channel(Waiting::new());
-    let fan_out = fan_out(waker, waiters, wakes, setup.retry_interval);
+    let fan_out = fan_out(waker, waiters, wakes, setup.pacing.retry_interval);
     tokio::pin!(fan_out);
 
     let mut coordinator = Coordinator {
         ctx,
-        tick: setup.acquire_interval.min(setup.lease / 2),
-        setup: Arc::new(setup),
-        requested: Arc::new(requested),
-        reader,
-        delivery: delivery.into_shared(),
-        woken,
-        waiting,
+        tick: setup.leasing.acquire_interval.min(setup.leasing.lease / 2),
+        shards: setup.target.shards,
+        lead: Lead {
+            pacing: setup.pacing,
+            connections: setup.connections,
+            redefine: setup.starting.redefine,
+            requested: Arc::new(requested),
+            reader,
+            delivery: delivery.into_shared(),
+            wakes: Wakes { woken, waiting },
+        },
         board,
-        tasks: JoinSet::new(),
-        held: BTreeMap::new(),
+        running: Running {
+            tasks: JoinSet::new(),
+            held: BTreeMap::new(),
+        },
     };
 
     let mut next_tick = Instant::now();
     let stopped = loop {
         tokio::select! {
             () = shutdown.as_mut() => break Ok(()),
-            Some(joined) = coordinator.tasks.join_next(), if !coordinator.tasks.is_empty() => {
+            Some(joined) = coordinator.running.tasks.join_next(), if !coordinator.running.tasks.is_empty() => {
                 match joined {
                     Ok((shard, fence, ended)) => {
                         coordinator.ended(shard, fence);
@@ -97,7 +103,7 @@ pub(super) async fn run(
                     Err(error) if !error.is_retried() => break Err(error),
                     Err(error) => {
                         lock(&coordinator.board).set_phase(Phase::Recovering(Arc::new(error)));
-                        next_tick = Instant::now() + coordinator.setup.retry_interval;
+                        next_tick = Instant::now() + coordinator.lead.pacing.retry_interval;
                     }
                 }
             }
@@ -117,14 +123,45 @@ type Joined = (
 
 struct Coordinator {
     ctx: ctx::Ctx,
+    /// How often the instance records itself and rebalances.
     tick: std::time::Duration,
-    setup: Arc<setup::Setup>,
+    shards: subscription::Shards,
+    lead: Lead,
+    board: Arc<Mutex<Board>>,
+    running: Running,
+}
+
+/// What every shard's term starts from.
+struct Lead {
+    pacing: setup::Pacing,
+    connections: setup::Connections,
+    redefine: Option<subscription::Start>,
     requested: Arc<Vec<category::CategoryId>>,
     reader: read::Reader,
     delivery: setup::Shared,
+    wakes: Wakes,
+}
+
+/// The shards' side of [`fan_out`]: the wakes it sends, and the shards waiting for one.
+struct Wakes {
     woken: watch::Receiver<Wake>,
     waiting: watch::Sender<Waiting>,
-    board: Arc<Mutex<Board>>,
+}
+
+impl Wakes {
+    /// The waker of the shard whose term is `term` (shard, fence).
+    fn waker(&self, term: (i16, i64)) -> Fanned {
+        Fanned {
+            seen: self.woken.borrow().generation,
+            woken: self.woken.clone(),
+            waiting: self.waiting.clone(),
+            term,
+        }
+    }
+}
+
+/// The shards this instance leads, and their tasks.
+struct Running {
     tasks: JoinSet<Joined>,
     held: BTreeMap<i16, Holding>,
 }
@@ -146,19 +183,21 @@ impl Coordinator {
         let members = self
             .ctx
             .sql
+            .members
             .heartbeat
             .bind(statement::heartbeat::Params {
-                name: &self.ctx.name,
-                owner: self.ctx.owner,
-                lease: self.ctx.interval,
+                name: &self.ctx.id.name,
+                owner: self.ctx.id.owner,
+                lease: self.ctx.lease.interval,
             })
             .fetch_one(&self.ctx.pool)
             .await?
             .members;
         let members = u16::try_from(members.max(1)).unwrap_or(u16::MAX);
-        let share = usize::from(self.setup.shards.get().div_ceil(members));
+        let share = usize::from(self.shards.get().div_ceil(members));
 
         let leading: Vec<i16> = self
+            .running
             .held
             .iter()
             .filter(|(_, holding)| holding.stop.is_some())
@@ -170,6 +209,7 @@ impl Coordinator {
             .take(leading.len().saturating_sub(share))
         {
             if let Some(stop) = self
+                .running
                 .held
                 .get_mut(shard)
                 .and_then(|holding| holding.stop.take())
@@ -204,18 +244,11 @@ impl Coordinator {
 
         let runner = runner::Runner {
             ctx: self.ctx.clone(),
-            delivery: setup::Delivery::Shared(self.delivery.clone()),
-            waker: Box::new(Fanned {
-                seen: self.woken.borrow().generation,
-                woken: self.woken.clone(),
-                waiting: self.waiting.clone(),
-                term: (shard, fence),
-            }),
+            delivery: setup::Delivery::Shared(self.lead.delivery.clone()),
+            waker: Box::new(self.lead.wakes.waker((shard, fence))),
             status,
-            retry: self.setup.retry,
-            retry_interval: self.setup.retry_interval,
-            max_idle: self.setup.max_idle,
-            replica: self.setup.replica(),
+            pacing: self.lead.pacing,
+            replica: self.lead.connections.replica(),
         };
         let shutdown: runner::Shutdown = Box::pin(
             async move {
@@ -223,19 +256,19 @@ impl Coordinator {
             }
             .fuse(),
         );
-        self.held.insert(
+        self.running.held.insert(
             shard,
             Holding {
                 fence,
                 stop: Some(stop),
             },
         );
-        self.tasks.spawn(lead(
-            self.setup.clone(),
+        self.running.tasks.spawn(lead(
+            self.lead.redefine,
             runner,
             term,
-            self.reader.for_shard(shard),
-            self.requested.clone(),
+            self.lead.reader.for_shard(shard),
+            self.lead.requested.clone(),
             shutdown,
             self.board.clone(),
         ));
@@ -244,11 +277,12 @@ impl Coordinator {
     /// Forgets a shard whose term ended, unless it was taken again since.
     fn ended(&mut self, shard: i16, fence: i64) {
         if self
+            .running
             .held
             .get(&shard)
             .is_some_and(|holding| holding.fence == fence)
         {
-            self.held.remove(&shard);
+            self.running.held.remove(&shard);
             lock(&self.board).remove(shard);
         }
     }
@@ -259,14 +293,14 @@ impl Coordinator {
         mut self,
         stopped: Result<(), subscription::SubscribeError>,
     ) -> Result<(), subscription::SubscribeError> {
-        for holding in self.held.values_mut() {
+        for holding in self.running.held.values_mut() {
             if let Some(stop) = holding.stop.take() {
                 let _ = stop.send(());
             }
         }
 
         let mut result = stopped;
-        while let Some(joined) = self.tasks.join_next().await {
+        while let Some(joined) = self.running.tasks.join_next().await {
             let error = match joined {
                 Ok((_, _, Err(error))) => error,
                 Ok(_) => continue,
@@ -281,10 +315,11 @@ impl Coordinator {
         let _ = self
             .ctx
             .sql
+            .members
             .leave
             .bind(statement::leave::Params {
-                name: &self.ctx.name,
-                owner: self.ctx.owner,
+                name: &self.ctx.id.name,
+                owner: self.ctx.id.owner,
             })
             .execute(&self.ctx.pool)
             .await;
@@ -298,7 +333,7 @@ impl Coordinator {
 
 /// Leads one shard's term, forwarding its status to the board.
 async fn lead(
-    setup: Arc<setup::Setup>,
+    redefine: Option<subscription::Start>,
     mut runner: runner::Runner,
     mut term: lease::Term,
     mut reader: read::Reader,
@@ -309,7 +344,7 @@ async fn lead(
     let (shard, fence) = (term.shard, term.fence);
     let mut statuses = runner.status.subscribe();
 
-    let lead = runner.lead(&setup, &mut term, &mut reader, &requested, &mut shutdown);
+    let lead = runner.lead(redefine, &mut term, &mut reader, &requested, &mut shutdown);
     tokio::pin!(lead);
     let ended = loop {
         tokio::select! {

@@ -74,11 +74,12 @@ impl ctx::Ctx {
         let start = self.start_position(start).await?;
         let ids: Vec<i32> = requested.iter().map(|id| id.get()).collect();
         self.sql
+            .definition
             .redefine
             .bind(sql::statement::redefine::Params {
-                name: &self.name,
+                name: &self.id.name,
                 position: read::to_i64(start.cursor),
-                shards: self.shards,
+                shards: self.id.shards,
                 category_ids: &ids,
                 skip_through: read::to_i64(start.skip_through),
             })
@@ -114,6 +115,7 @@ impl ctx::Ctx {
     ) -> Result<position::Position, subscription::SubscribeError> {
         let skip_through = self
             .sql
+            .definition
             .skip_through
             .bind(sql::statement::skip_through::Params {})
             .fetch_one(&self.pool)
@@ -127,6 +129,7 @@ impl ctx::Ctx {
     pub(super) async fn head(&self) -> Result<position::Position, subscription::SubscribeError> {
         let head = self
             .sql
+            .read
             .head
             .bind(sql::statement::head::Params {})
             .fetch_one(&self.pool)
@@ -144,28 +147,28 @@ pub(super) async fn prepare(
     setup: &setup::Setup,
 ) -> Result<(read::Reader, Vec<category::CategoryId>), subscription::SubscribeError> {
     let max_connections = ctx.pool.options().get_max_connections();
-    if max_connections < setup.pool_needs {
+    if max_connections < setup.connections.pool_needs {
         return Err(subscription::SubscribeError::PoolTooSmall {
             max_connections,
-            needed: setup.pool_needs,
+            needed: setup.connections.pool_needs,
         });
     }
 
     let reading = read::Reading {
-        scope: setup.scope,
-        limit: setup.batch_size,
-        on_unknown: setup.on_unknown,
-        shards: ctx.shards,
-        missing_commit_timeout: setup.missing_commit_timeout,
+        scope: setup.target.scope,
+        limit: setup.paging.batch_size,
+        on_unknown: setup.paging.on_unknown,
+        shards: ctx.id.shards,
+        missing_commit_timeout: setup.paging.missing_commit_timeout,
     };
-    let store = pges_postgres::sql::store_name(&setup.store);
-    let watched = match setup.scope {
+    let store = pges_postgres::sql::store_name(&setup.target.store);
+    let watched = match setup.target.scope {
         read::Scope::Listed => {
             read::cache::resolve(
                 &ctx.pool,
-                &ctx.sql,
+                &ctx.sql.read,
                 store,
-                &setup.categories,
+                &setup.target.categories,
                 reading.sharding(),
             )
             .await?
@@ -174,18 +177,25 @@ pub(super) async fn prepare(
     };
     let requested: Vec<category::CategoryId> = watched.iter().map(|watched| watched.id).collect();
 
-    let mut reader = read::Reader::new(ctx.pool.clone(), ctx.sql.clone(), store, watched, reading);
+    let mut reader = read::Reader::new(
+        ctx.pool.clone(),
+        ctx.sql.read.clone(),
+        store,
+        watched,
+        reading,
+    );
     reader.load_types().await?;
 
-    let start = ctx.start_position(setup.start).await?;
+    let start = ctx.start_position(setup.starting.start).await?;
     let ids: Vec<i32> = requested.iter().map(|id| id.get()).collect();
     let created = ctx
         .sql
+        .definition
         .create
         .bind(sql::statement::create::Params {
             position: read::to_i64(start.cursor),
-            name: &ctx.name,
-            shards: ctx.shards,
+            name: &ctx.id.name,
+            shards: ctx.id.shards,
             category_ids: &ids,
             skip_through: read::to_i64(start.skip_through),
         })

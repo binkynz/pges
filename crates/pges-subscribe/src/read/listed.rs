@@ -130,7 +130,7 @@ impl read::Reader {
         head: position::Position,
     ) -> Result<Vec<fetch::LogRow>, subscription::SubscribeError> {
         self.sql
-            .read_category_log
+            .category_log
             .bind(statement::read_category_log::Params {
                 category_id: category.id.get(),
                 after: read::to_i64(floor),

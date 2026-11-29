@@ -24,19 +24,17 @@ pub(super) async fn run(
         waker,
         status,
     } = configured;
-    if setup.shards > subscription::Shards::ONE {
+    if setup.target.shards > subscription::Shards::ONE {
         return shard::run(setup, delivery, waker, status, shutdown).await;
     }
 
     let mut runner = Runner {
-        ctx: ctx::Ctx::new(&setup),
+        ctx: ctx::Ctx::new(&setup.target, setup.leasing.lease),
         delivery,
         waker,
         status,
-        retry: setup.retry,
-        retry_interval: setup.retry_interval,
-        max_idle: setup.max_idle,
-        replica: setup.replica(),
+        pacing: setup.pacing,
+        replica: setup.connections.replica(),
     };
 
     let (mut reader, requested) = loop {
@@ -44,7 +42,8 @@ pub(super) async fn run(
             Ok(prepared) => break prepared,
             Err(error) if error.is_retried() => {
                 runner.recovering(error);
-                if sleep_or_shutdown(setup.retry_interval, shutdown).await == Wait::Shutdown {
+                if sleep_or_shutdown(setup.pacing.retry_interval, shutdown).await == Wait::Shutdown
+                {
                     return Ok(());
                 }
             }
@@ -57,14 +56,17 @@ pub(super) async fn run(
             Ok(Some(term)) => term,
             Ok(None) => {
                 runner.set_state(subscription::State::Standby);
-                if sleep_or_shutdown(setup.acquire_interval, shutdown).await == Wait::Shutdown {
+                if sleep_or_shutdown(setup.leasing.acquire_interval, shutdown).await
+                    == Wait::Shutdown
+                {
                     return Ok(());
                 }
                 continue;
             }
             Err(error) if error.is_retried() => {
                 runner.recovering(error);
-                if sleep_or_shutdown(setup.retry_interval, shutdown).await == Wait::Shutdown {
+                if sleep_or_shutdown(setup.pacing.retry_interval, shutdown).await == Wait::Shutdown
+                {
                     return Ok(());
                 }
                 continue;
@@ -73,7 +75,13 @@ pub(super) async fn run(
         };
 
         match runner
-            .lead(&setup, &mut term, &mut reader, &requested, shutdown)
+            .lead(
+                setup.starting.redefine,
+                &mut term,
+                &mut reader,
+                &requested,
+                shutdown,
+            )
             .await?
         {
             Ended::Shutdown => return Ok(()),
@@ -118,9 +126,7 @@ pub(super) struct Runner {
     pub(super) delivery: setup::Delivery,
     pub(super) waker: Box<dyn waker::DynWaker>,
     pub(super) status: watch::Sender<subscription::Status>,
-    pub(super) retry: subscription::RetryPolicy,
-    pub(super) retry_interval: Duration,
-    pub(super) max_idle: Duration,
+    pub(super) pacing: setup::Pacing,
     pub(super) replica: Option<replica::Reader>,
 }
 
@@ -128,7 +134,7 @@ impl Runner {
     /// Leads one term: reads, delivers and checkpoints until shutdown, a lost lease or a fatal error.
     pub(super) async fn lead(
         &mut self,
-        setup: &setup::Setup,
+        redefine: Option<subscription::Start>,
         term: &mut lease::Term,
         reader: &mut read::Reader,
         requested: &[category::CategoryId],
@@ -138,7 +144,7 @@ impl Runner {
             categories: &term.stored,
             shards: term.stored_shards,
         };
-        match definition::compare(stored, requested, self.ctx.shards, setup.redefine) {
+        match definition::compare(stored, requested, self.ctx.id.shards, redefine) {
             definition::Compared::Same => {}
             definition::Compared::Redefine(start) => {
                 match self.ctx.redefine(start, requested).await {
@@ -146,7 +152,8 @@ impl Runner {
                     Err(error) if error.is_retried() => {
                         self.ctx.release(term).await;
                         self.recovering(error);
-                        if sleep_or_shutdown(self.retry_interval, shutdown).await == Wait::Shutdown
+                        if sleep_or_shutdown(self.pacing.retry_interval, shutdown).await
+                            == Wait::Shutdown
                         {
                             return Ok(Ended::Shutdown);
                         }
@@ -200,7 +207,9 @@ impl Runner {
                         replica.reset();
                     }
                     self.recovering(error);
-                    if sleep_or_shutdown(self.retry_interval, shutdown).await == Wait::Shutdown {
+                    if sleep_or_shutdown(self.pacing.retry_interval, shutdown).await
+                        == Wait::Shutdown
+                    {
                         self.ctx.release(term).await;
                         return Ok(Ended::Shutdown);
                     }
@@ -368,10 +377,10 @@ impl Runner {
                     return Err(subscription::SubscribeError::Database(error));
                 }
                 Err(deliver::Failure::Handler(handler::HandlerError::Transient(source)))
-                    if attempt < self.retry.max_attempts.get() =>
+                    if attempt < self.pacing.retry.max_attempts.get() =>
                 {
                     drop(source);
-                    let backoff = sleep_or_shutdown(self.retry.wait(attempt), shutdown);
+                    let backoff = sleep_or_shutdown(self.pacing.retry.wait(attempt), shutdown);
                     // Shutdown first: the shutdown future is fused, so a resolved one never fires again.
                     match lease::renewing(&self.ctx, term, backoff).await {
                         (Wait::Shutdown, _) => return Ok(deliver::Delivered::Shutdown),
@@ -403,7 +412,7 @@ impl Runner {
         known: &high_water::HighWater,
         shutdown: &mut Shutdown,
     ) -> Result<Waited, subscription::SubscribeError> {
-        let idle_until = Instant::now() + self.max_idle;
+        let idle_until = Instant::now() + self.pacing.max_idle;
 
         loop {
             let renew_at = self.ctx.renew_at(term);

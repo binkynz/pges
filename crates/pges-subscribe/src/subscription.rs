@@ -638,23 +638,35 @@ impl<S: Scope> Builder<S> {
 
         Subscription {
             setup: setup::Setup {
-                store: self.store,
-                name: self.name,
-                categories: self.listed,
-                scope: self.scope,
-                shards: self.shards,
-                start: self.start,
-                redefine: self.redefine,
-                lease: self.lease.get(),
-                batch_size: self.batch_size.get(),
-                on_unknown: self.on_unknown,
-                retry: self.retry,
-                acquire_interval: self.acquire_interval.get(),
-                retry_interval: self.retry_interval.get(),
-                max_idle: self.max_idle.get(),
-                missing_commit_timeout: self.missing_commit_timeout.get(),
-                pool_needs,
-                replica: self.replica,
+                target: setup::Target {
+                    store: self.store,
+                    name: self.name,
+                    categories: self.listed,
+                    scope: self.scope,
+                    shards: self.shards,
+                },
+                starting: setup::Starting {
+                    start: self.start,
+                    redefine: self.redefine,
+                },
+                paging: setup::Paging {
+                    batch_size: self.batch_size.get(),
+                    on_unknown: self.on_unknown,
+                    missing_commit_timeout: self.missing_commit_timeout.get(),
+                },
+                leasing: setup::Leasing {
+                    lease: self.lease.get(),
+                    acquire_interval: self.acquire_interval.get(),
+                },
+                pacing: setup::Pacing {
+                    retry: self.retry,
+                    retry_interval: self.retry_interval.get(),
+                    max_idle: self.max_idle.get(),
+                },
+                connections: setup::Connections {
+                    pool_needs,
+                    replica: self.replica,
+                },
             },
             delivery,
             waker,
@@ -732,8 +744,8 @@ impl Subscription {
 impl fmt::Debug for Subscription {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Subscription")
-            .field("name", &self.setup.name)
-            .field("categories", &self.setup.categories)
+            .field("name", &self.setup.target.name)
+            .field("categories", &self.setup.target.categories)
             .finish_non_exhaustive()
     }
 }

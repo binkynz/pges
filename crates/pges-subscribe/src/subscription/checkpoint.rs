@@ -58,9 +58,10 @@ impl ctx::Ctx {
     ) -> Result<Option<position::Position>, subscription::SubscribeError> {
         let row = self
             .sql
+            .checkpoint
             .cursor
             .bind(sql::statement::cursor::Params {
-                name: &self.name,
+                name: &self.id.name,
                 shard: term.shard,
                 fence: term.fence,
             })
@@ -80,18 +81,19 @@ impl ctx::Ctx {
         term: &lease::Term,
         to: position::Position,
     ) -> Result<Checkpoint, sqlx::Error> {
-        let renewal = renewal(term.deadline, Instant::now(), self.lease);
+        let renewal = renewal(term.deadline, Instant::now(), self.lease.length);
         let updated = if renewal.is_some() {
             self.sql
-                .checkpoint_renew
+                .checkpoint
+                .move_and_renew
                 .bind(sql::statement::checkpoint_renew::Params {
-                    name: &self.name,
+                    name: &self.id.name,
                     shard: term.shard,
                     position: read::to_i64(to),
                     fence: term.fence,
-                    lease: self.interval,
+                    lease: self.lease.interval,
                     shared_version: migrate::latest_version(migrate::SHARED).get(),
-                    store: self.store.as_str(),
+                    store: self.id.store.as_str(),
                     store_version: migrate::latest_version(migrate::STORE).get(),
                     outbox_version: migrate::latest_version(migrate::OUTBOX).get(),
                     from: read::to_i64(term.cursor),
@@ -101,8 +103,9 @@ impl ctx::Ctx {
         } else {
             self.sql
                 .checkpoint
+                .move_cursor
                 .bind(sql::statement::checkpoint::Params {
-                    name: &self.name,
+                    name: &self.id.name,
                     shard: term.shard,
                     position: read::to_i64(to),
                     fence: term.fence,
@@ -127,18 +130,19 @@ impl ctx::Ctx {
     ) -> Result<Held, sqlx::Error> {
         let held = self
             .sql
+            .checkpoint
             .hold
             .bind(sql::statement::hold::Params {
-                name: &self.name,
+                name: &self.id.name,
                 shard: term.shard,
                 fence: term.fence,
                 shared_version: migrate::latest_version(migrate::SHARED).get(),
-                store: self.store.as_str(),
+                store: self.id.store.as_str(),
                 store_version: migrate::latest_version(migrate::STORE).get(),
                 outbox_version: migrate::latest_version(migrate::OUTBOX).get(),
-                keepalives_idle: self.keepalive.idle,
-                keepalives_interval: self.keepalive.interval,
-                keepalives_count: self.keepalive.count,
+                keepalives_idle: self.lease.keepalive.idle,
+                keepalives_interval: self.lease.keepalive.interval,
+                keepalives_count: self.lease.keepalive.count,
             })
             .fetch_optional(&mut *tx)
             .await?;
@@ -165,14 +169,15 @@ impl ctx::Ctx {
         let sent = Instant::now();
         let row = self
             .sql
-            .checkpoint_held
+            .checkpoint
+            .move_held
             .bind(sql::statement::checkpoint_held::Params {
-                name: &self.name,
+                name: &self.id.name,
                 shard: term.shard,
                 position: read::to_i64(to),
                 fence: term.fence,
                 xact,
-                lease: self.interval,
+                lease: self.lease.interval,
                 from: read::to_i64(term.cursor),
             })
             .fetch_one(&mut *tx)
@@ -183,7 +188,11 @@ impl ctx::Ctx {
             ));
         };
 
-        Ok(HeldCheckpoint::of(in_batch, moved, sent + self.lease))
+        Ok(HeldCheckpoint::of(
+            in_batch,
+            moved,
+            sent + self.lease.length,
+        ))
     }
 }
 
