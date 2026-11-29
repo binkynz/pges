@@ -24,7 +24,7 @@ client = ["dep:tonic", "dep:tonic-prost"]
 server = ["dep:tonic", "dep:tonic-prost"]
 
 [dependencies]
-pges-core = { path = "../pges-core", version = "=0.1.0", default-features = false }
+pges-core = { path = "../pges-core", version = "=0.2.0", default-features = false }
 prost = "0.14"
 tonic = { version = "0.14.2", default-features = false, features = ["codegen"], optional = true }
 tonic-prost = { version = "0.14.2", optional = true }

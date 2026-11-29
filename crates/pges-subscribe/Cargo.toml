@@ -40,9 +40,9 @@ otel = ["dep:opentelemetry", "pges-core/otel", "pges-postgres/otel"]
 fail = { version = "0.5.1", optional = true }
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"], optional = true }
-pges-core = { path = "../pges-core", version = "=0.1.0" }
-pges-postgres = { path = "../pges-postgres", version = "=0.1.0" }
-pges-watch-proto = { path = "../pges-watch-proto", version = "=0.1.0", features = ["client"], optional = true }
+pges-core = { path = "../pges-core", version = "=0.2.0" }
+pges-postgres = { path = "../pges-postgres", version = "=0.2.0" }
+pges-watch-proto = { path = "../pges-watch-proto", version = "=0.2.0", features = ["client"], optional = true }
 rustls = { version = "0.23.46", default-features = false, features = ["std"], optional = true }
 rustls-pki-types = { version = "1.16", features = ["std"], optional = true }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid"] }

@@ -282,7 +282,7 @@ as `deliver_pg` and `unit_of_work::Work` do.
 - The crates' metadata (repository, keywords, categories, `include`, docs.rs) lives in each `Cargo.toml`;
   path dependencies carry `version` too, and a version bump changes the workspace version and every one of
   them.
-- A published crate depends on another workspace crate with an exact version (`version = "=0.1.0"`): they
+- A published crate depends on another workspace crate with an exact version (`version = "=0.2.0"`): they
   share `#[doc(hidden)]` internals (`pges_postgres::sql`, `pges_core::__private`), so only crates of one
   release work together. All crates are released together, with one version.
 - MSRV policy: the MSRV follows sqlx (currently 1.94); raising it is a minor-version change, with a
