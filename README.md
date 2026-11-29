@@ -177,7 +177,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Creates partitions ahead of time. Run it on a schedule too, for example hourly.
     admin.maintain().await?;
 
-    // The projection sees events once the sequencer has logged them.
+    // The projection sees events once the sequencer has logged them. Without a `.waker(..)`, it rechecks
+    // the log on a timer.
     let balances = store
         .subscription(pges::subscribe::subscription_name!("balances.v1"))
         .category::<AccountEvent>()
@@ -242,7 +243,8 @@ in the same process.
 Each commit carries metadata: a correlation id, a causation id, an actor, a W3C trace context and string
 pairs. Set it once where a request enters with `ambient::scope`. Every append inside fills the fields it
 leaves unset from the scope. A handler gives the commits an event causes the event's `follow_up()`: the
-same correlation and trace, the event's commit as the cause, and no actor.
+same correlation and trace, the event's commit as the cause, and no actor. A cause without a correlation id
+lends its commit id instead.
 
 ```rust,no_run
 use pges::core::{metadata, stream, version};
@@ -317,7 +319,7 @@ dependencies appear in the API, so their major upgrades are breaking pges releas
 uuid 1, serde 1, serde_json 1, tokio 1, bytes 1, prost 0.14, tonic 0.14, and opentelemetry 0.33 with `otel`.
 
 The schema, stored payloads and the watch protocol are versioned on their own.
-[Upgrading](docs/operations.md#upgrading) has the rules. 0.1.x databases have no upgrade path to 0.2.
+[Upgrading](docs/operations.md#upgrading) has the rules, and what to do with a 0.1.x database.
 
 These parts are experimental. They are tested, but have seen less use, and may change more in a minor
 version:

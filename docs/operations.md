@@ -75,8 +75,8 @@ waits too. The sequencer logs a warning every 10 seconds while it waits. The wai
 does.
 
 Promote only a standby listed in both `synchronous_standby_names` and `synchronized_standby_slots`. With a
-quorum (`ANY k`), promote one of the standbys that confirmed. Promoting an asynchronous standby can halt the
-sequencer with `SlotLost::Ahead` ([Standby promoted](#standby-promoted)).
+quorum such as `ANY k`, promote one of the standbys that confirmed. Promoting an asynchronous standby can
+halt the sequencer with `SlotLost::Ahead` ([Standby promoted](#standby-promoted)).
 
 ## Roles and grants
 
@@ -477,9 +477,16 @@ them.
 |---|---|
 | Sequencer | One for the leader, plus what the source uses, plus one for `NOTIFY` with `watch-notify`. The binary defaults to 4. |
 | `resequence`, `bootstrap` | 3 and 2. The replication connection is extra. |
-| Subscription | `run_pg` holds 2, `run` holds 1, and a `NotifyWaker` on the store's pool 1 more. A smaller pool fails with `PoolTooSmall`. |
+| Subscription | 1 for `run_pg` or `run`, 1 more for a `NotifyWaker` on the store's pool, and 1 more per shard a sharded instance may hold. Below the first two, it fails at start with `PoolTooSmall`. |
+| Backfill | 1 per lane. A smaller pool fails with `PoolTooSmall`. |
 
 A shared pool needs room for all its users together.
+
+### gRPC watch streams
+
+Each running instance of a subscription with a gRPC waker holds one watch stream. Set `--grpc-max-streams`
+above the total. A stream past the limit is refused with `RESOURCE_EXHAUSTED`, and the
+waker retries.
 
 ### Throughput
 
@@ -493,8 +500,7 @@ A shared pool needs room for all its users together.
 
 ### Versioning
 
-The crates are released together, with one version, and depend on each other with exact versions. Before
-1.0 a minor version may break the API ([Stability](../README.md#stability)).
+[Stability](../README.md#stability) covers crate versions.
 
 The database is versioned per scope: the shared schema `pges`, each store, and each store's outbox scope
 `<store>.outbox`. `pges.scopes` records each scope's `schema_version` and `min_compatible`.

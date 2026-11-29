@@ -194,7 +194,8 @@ and reads of the stream fail. The deletion does not reach replicas' history or b
 Each event type has a fixed **type name**, which is stored, and a **schema version**. Rename a variant
 freely, but never its type name. Raise the schema version for any change other than a new field with a
 default. Old events are never rewritten. An **upcaster** turns each older version into the current one when
-it is decoded. A type or version the code does not know decodes as unknown, not as an error. The
+it is decoded. A type or version the code does not know decodes as unknown. Loading an aggregate fails on
+it by default, so write a new type or version only once every reader knows it. The
 [`pges::Event`](https://docs.rs/pges/latest/pges/derive.Event.html) derive has the attributes, and
 [ADR 0013](decisions/0013-payload-frame-and-upcasting.md) the reasons.
 

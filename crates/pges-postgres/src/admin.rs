@@ -52,9 +52,9 @@ impl Admin {
     /// session holds it, instead of [`lock::DEFAULT_WAIT`] (60 s). An operation whose wait runs out fails
     /// with its error's `LockTimeout` variant, naming the holder, and changes nothing.
     ///
-    /// Every operation but [`Admin::partition_headroom`] takes the lock, and holds it while it runs, so one
-    /// waits for another for up to `wait`: give a scheduled [`Admin::maintain`] a wait longer than the
-    /// longest operation it may overlap.
+    /// Every operation but [`Admin::partition_headroom`] and [`Admin::partition_ages`] takes the lock, and
+    /// holds it while it runs, so one waits for another for up to `wait`: give a scheduled
+    /// [`Admin::maintain`] a wait longer than the longest operation it may overlap.
     #[must_use]
     pub fn with_lock_wait(mut self, wait: interval::Interval) -> Self {
         self.lock_wait = wait;
