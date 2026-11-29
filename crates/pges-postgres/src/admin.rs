@@ -573,8 +573,7 @@ async fn register_category(
     name: category::CategoryName,
     config: CategoryConfig,
 ) -> Result<(), RegisterCategoryError> {
-    let mut backoff = Duration::from_millis(50);
-    let mut attempt = 1;
+    let mut retry = LockRetry::new();
 
     loop {
         let mut tx = conn.begin().await?;
@@ -584,17 +583,14 @@ async fn register_category(
                 return Ok(());
             }
             Err(RegisterCategoryError::Database(error))
-                if attempt < DDL_ATTEMPTS
-                    && error.code().as_deref() == Some(LOCK_NOT_AVAILABLE) =>
+                if error.code().as_deref() == Some(LOCK_NOT_AVAILABLE) && retry.can_retry() =>
             {
                 // A failed rollback leaves the connection unusable: report why the attempt failed, not
                 // why the rollback did. The session closes the connection when it is dropped.
                 if tx.rollback().await.is_err() {
                     return Err(RegisterCategoryError::Database(error));
                 }
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(2));
-                attempt += 1;
+                retry.pause().await;
             }
             Err(error) => {
                 let _rolled_back = tx.rollback().await;
@@ -718,7 +714,7 @@ async fn try_maintain_lock(conn: &mut PgConnection, store: &str) -> Result<bool,
         .pg_try_advisory_lock)
 }
 
-async fn maintain_lock_holder(
+pub(crate) async fn maintain_lock_holder(
     conn: &mut PgConnection,
     store: &str,
 ) -> Result<Option<lock::LockHolder>, sqlx::Error> {
@@ -1148,22 +1144,49 @@ pub(crate) async fn ddl(
     statement: SqlStr,
     on_timeout: OnLockTimeout,
 ) -> Result<(), sqlx::Error> {
-    let mut backoff = Duration::from_millis(50);
-    let mut attempt = 1;
+    let mut retry = LockRetry::new();
 
     loop {
         match conn.execute(statement.clone()).await {
             Ok(_) => return Ok(()),
             Err(e)
                 if on_timeout == OnLockTimeout::RetryStatement
-                    && attempt < DDL_ATTEMPTS
-                    && error::sqlstate(&e).as_deref() == Some(LOCK_NOT_AVAILABLE) =>
+                    && error::sqlstate(&e).as_deref() == Some(LOCK_NOT_AVAILABLE)
+                    && retry.can_retry() =>
             {
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(2));
-                attempt += 1;
+                retry.pause().await;
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+/// The attempts of DDL, or of a transaction, that timed out waiting for a lock (SQLSTATE 55P03): at most
+/// [`DDL_ATTEMPTS`], with a pause of 50 ms before the second, doubling up to 2 s. With a `lock_timeout` of
+/// one second, an operation gives up after about 13 seconds.
+#[derive(Debug)]
+pub(crate) struct LockRetry {
+    attempt: u32,
+    backoff: Duration,
+}
+
+impl LockRetry {
+    pub(crate) fn new() -> Self {
+        Self {
+            attempt: 1,
+            backoff: Duration::from_millis(50),
+        }
+    }
+
+    /// Whether an attempt that timed out may be followed by another.
+    pub(crate) fn can_retry(&self) -> bool {
+        self.attempt < DDL_ATTEMPTS
+    }
+
+    /// Waits before the next attempt.
+    pub(crate) async fn pause(&mut self) {
+        tokio::time::sleep(self.backoff).await;
+        self.backoff = (self.backoff * 2).min(Duration::from_secs(2));
+        self.attempt += 1;
     }
 }
