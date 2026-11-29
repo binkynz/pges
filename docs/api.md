@@ -1218,7 +1218,7 @@ The first `.categories(..)` takes a `NonEmpty<CategoryName>`, later ones any ite
 | Error | Variants |
 |---|---|
 | `subscription::SubscribeError` | `PoolTooSmall { max_connections, needed }`, `UnknownCategory(CategoryName)`, `DefinitionChanged { stored, requested }`, `ShardsChanged { stored, requested }`, `CursorBeforeHorizon { category, cursor, horizon }`, `HandlerFailed { first, last, source }`, `UnknownEventType { position, category, type_id }`, `Frame { position, source }`, `Corrupt { position, reason }`, `CrateTooOld { scope, min_compatible, crate_version }`, `SchemaBehind { scope, database, required }`, `Wake(WakeError)`, `Database(DbError)`, `Aborted` |
-| `waker::WakeError` | `Closed`, `Database(DbError)`, `Other(BoxError)`, `Corrupt { reason }` |
+| `waker::WakeError` | `Closed`, `Database(DbError)`, `Other(BoxError)`, `Corrupt { reason }` (the subscription stops on `Corrupt` and retries the others: `is_retried`) |
 | `pges_core::tls::TlsError` | `NoCertificate`, `UnreadableCertificate { reason }`, `InvalidCertificate { reason }`, `NoPrivateKey`, `UnreadablePrivateKey { reason }`, `MultiplePrivateKeys { count }`, `KeyMismatch`, `NoCaCertificate`, `UnreadableCaCertificate { reason }`, `InvalidCaCertificate { reason }`, `Rejected { reason }` (Core types) |
 | `backfill::BackfillError` | `PoolTooSmall { max_connections, needed }`, `UnknownCategory(CategoryName)`, `UnknownSubscription(SubscriptionName)`, `DefinitionChanged { stored, requested: Definition }`, `UntilAhead { until, head }`, `Overtaken`, `HandlerFailed { first, last, source }`, `UnknownEventType { position, category, type_id }`, `Frame { position, source }`, `Corrupt { position, reason }`, `Database(DbError)` |
 
