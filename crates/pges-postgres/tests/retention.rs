@@ -1129,6 +1129,92 @@ async fn a_commit_deleted_before_it_was_sequenced_leaves_no_record() -> Result<(
     f.finish().await
 }
 
+/// Inside the range `resequence` wrote, log rows are in commit id order, so a later leaf's commit can sit
+/// past the rows of the leaf retention drops. A stream deleted there keeps its record until its own leaf
+/// goes, and `prune_log` never removes its row first.
+#[tokio::test]
+async fn a_stream_deleted_in_the_resequenced_range_leaves_no_record() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    f.window(7 * DAY).await?;
+    let mut appended = Vec::new();
+    for (months_back, day) in [(2, 2), (3, 4), (3, 5), (2, 3)] {
+        let at = f.id_at(months_back, day).await?;
+        let stream = stream::StreamId::new_v7();
+        let result = f
+            .job(
+                stream,
+                version::ExpectedVersion::NoStream,
+                at,
+                JobEvent::created("job"),
+            )
+            .await?;
+        appended.push((stream, result));
+    }
+    // Position 1 is sequenced as usual; `resequence` wrote 2 to 4 in commit id order, so the older leaf's
+    // commits come after a newer leaf's, and the newer leaf's deleted commit comes last.
+    let commits: Vec<Uuid> = appended
+        .iter()
+        .map(|(_, result)| result.commit_id.as_uuid())
+        .collect();
+    sqlx::query(
+        "INSERT INTO es.log (last_position, commit_id, category_id, event_count)
+         SELECT p.position, p.commit_id, c.category_id, 1
+         FROM unnest($1::uuid[]) WITH ORDINALITY AS p(commit_id, position)
+         JOIN es.categories c ON c.name = 'jobs'",
+    )
+    .bind(&commits)
+    .execute(&f.pool)
+    .await?;
+    sqlx::query(
+        "UPDATE es.categories SET resequenced_from = 2, resequenced_through = 4 WHERE name = 'jobs'",
+    )
+    .execute(&f.pool)
+    .await?;
+    f.sequence().await?;
+    let (older_deleted, newer_deleted) = (&appended[2], &appended[3]);
+    for (stream, result) in [older_deleted, newer_deleted] {
+        f.store
+            .delete_stream::<JobEvent>(*stream, result.last_version())
+            .await?;
+    }
+    // Unsequenced: keeps the newer leaf.
+    let at = f.id_at(2, 4).await?;
+    f.job(
+        stream::StreamId::new_v7(),
+        version::ExpectedVersion::NoStream,
+        at,
+        JobEvent::created("unsequenced"),
+    )
+    .await?;
+
+    let report = f.apply().await?;
+    assert_eq!(dropped(&report), [f.leaf(3).await?.as_str()], "{report:?}");
+    assert_eq!(f.horizon("jobs").await?, (3, 0));
+    assert_eq!(
+        deleted_commits(&f.pool).await?,
+        [newer_deleted.1.commit_id.as_uuid()]
+    );
+    assert_eq!(f.admin.prune_log(common::JOBS).await?.rows, 0);
+
+    let at = f.id_now();
+    f.job(
+        stream::StreamId::new_v7(),
+        version::ExpectedVersion::NoStream,
+        at,
+        JobEvent::created("now"),
+    )
+    .await?;
+    f.sequence().await?;
+    let report = f.apply().await?;
+    assert_eq!(dropped(&report)[0], f.leaf(2).await?.as_str(), "{report:?}");
+    assert!(deleted_commits(&f.pool).await?.is_empty());
+    f.admin.prune_log(common::JOBS).await?;
+    let leaked = leaked_deleted_commits(&f.pool).await?;
+    assert!(leaked.is_empty(), "records without a log row: {leaked:?}");
+
+    f.finish().await
+}
+
 /// The `deleted_commits` rows whose log row is gone. Nothing can match them any more.
 async fn leaked_deleted_commits(pool: &PgPool) -> Result<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
