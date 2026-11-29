@@ -36,7 +36,7 @@ impl store::Store {
         let expected = expected.into();
         let tombstone = Tombstone::<E>(PhantomData);
         let metadata = ambient::resolve(metadata::Metadata::default());
-        let mut prepared = append::prepare(
+        let mut prepared = append::prepare::prepare(
             self,
             append::PoolLease::Unknown,
             &tombstone,
@@ -176,7 +176,7 @@ const TOMBSTONE_DATA: &[u8] = b"{}";
 /// registers the type name in each.
 struct Tombstone<E>(PhantomData<fn() -> E>);
 
-impl<E: event::Event> append::EventBatch for Tombstone<E> {
+impl<E: event::Event> append::prepare::EventBatch for Tombstone<E> {
     fn type_key(&self) -> TypeId {
         TypeId::of::<Tombstone<E>>()
     }
@@ -227,7 +227,7 @@ async fn delete_in(
     conn: &mut sqlx::PgConnection,
     stream_id: stream::StreamId,
     expected: DeleteExpected,
-    prepared: &mut append::Prepared,
+    prepared: &mut append::prepare::Prepared,
 ) -> Result<append::AppendResult, DeleteStreamError> {
     // Locked first, so an `Any` expectation cannot create the stream.
     let locked = store
@@ -243,9 +243,11 @@ async fn delete_in(
         return Err(DeleteStreamError::NotFound(stream_id));
     }
 
-    let result = append::append_in_transaction(store, conn, prepared, None)
+    let result = append::single::append_in_transaction(store, conn, prepared, None)
         .await
-        .map_err(|error| append::no_partition(error, store, std::slice::from_ref(prepared)))
+        .map_err(|error| {
+            append::classify::no_partition(error, store, std::slice::from_ref(prepared))
+        })
         .map_err(|error| DeleteStreamError::from_append(error, expected))?;
     let first_commit_id = store
         .inner
