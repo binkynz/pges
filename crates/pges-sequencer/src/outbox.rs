@@ -1,21 +1,17 @@
 //! The outbox source: commits queued in each outbox store's `pending` table.
 
-use std::{fmt, num::NonZeroUsize, time::Duration};
+use std::num::NonZeroUsize;
 
-use futures_util::future::BoxFuture;
-use sqlx::{
-    PgConnection, PgPool,
-    postgres::{PgConnectOptions, PgListener, PgNotification, PgPoolOptions},
-};
+use sqlx::{PgConnection, PgPool, postgres::PgNotification};
 use tokio::time::Instant;
 
-use pges_core::{category, commit, interval, store};
-use pges_postgres::sql::{
-    template,
-    typed::{self, Query as _},
-};
+use pges_core::interval;
 
-use crate::{log, source, source_kind, sql::statement};
+use crate::{source, source_kind};
+
+mod listener;
+mod store;
+mod wake;
 
 /// The channel outbox stores notify on: `pges__outbox`, shared by all outbox stores of a database.
 ///
@@ -70,15 +66,9 @@ pub const CHANNEL: &str = "pges__outbox";
 pub struct OutboxSource {
     pool: PgPool,
     config: OutboxConfig,
-    stores: Vec<OutboxStore>,
-    probe: typed::Rendered<statement::outbox_probe::Query>,
-    refreshed_at: Option<Instant>,
-    first_store: usize,
-    backlog: Backlog,
-    listener: Option<Listener>,
-    recheck_at: Option<Instant>,
-    recheck_answer_by: Option<Instant>,
-    connecting: Option<Connecting>,
+    stores: store::Stores,
+    schedule: wake::Schedule,
+    listening: listener::Listening,
 }
 
 impl OutboxSource {
@@ -88,106 +78,39 @@ impl OutboxSource {
         Self {
             pool,
             config,
-            stores: Vec::new(),
-            probe: probe_sql(&[]),
-            refreshed_at: None,
-            first_store: 0,
-            backlog: Backlog::Drained,
-            listener: None,
-            recheck_at: None,
-            recheck_answer_by: None,
-            connecting: None,
+            stores: store::Stores::new(),
+            schedule: wake::Schedule::new(),
+            listening: listener::Listening::default(),
         }
     }
 
     async fn refresh_stores(&mut self) -> Result<(), source::SourceError> {
-        let rows = statement::outbox_stores::Query::fixed()
-            .bind(statement::outbox_stores::Params {})
-            .fetch_all(&self.pool)
-            .await?;
-
-        let mut stores = Vec::with_capacity(rows.len());
-        for statement::outbox_stores::Row {
-            store_id: id,
-            schema_name: name,
-        } in rows
-        {
-            let Ok(schema) = store::StoreName::parse(name.as_str()) else {
-                return Err(source::SourceError::Invalid(format!(
-                    "store {id} has an invalid schema name {name:?}"
-                )));
-            };
-            stores.push(OutboxStore::new(store::StoreId::new(id), schema));
+        if self.stores.refresh(&self.pool).await? == store::Refreshed::NewStore {
+            self.schedule.missed();
         }
-
-        // A store new to this source may hold commits whose notifications it never saw.
-        let known = |outbox: &OutboxStore| self.stores.iter().any(|old| old.id == outbox.id);
-        if !stores.iter().all(known) {
-            self.backlog = Backlog::Unknown;
-        }
-        self.probe = probe_sql(&stores);
-        self.stores = stores;
-        self.refreshed_at = Some(Instant::now());
 
         Ok(())
     }
 
-    fn refresh_due(&self) -> bool {
-        self.refreshed_at
-            .is_none_or(|at| at.elapsed() >= self.config.store_refresh.get())
-    }
-
     /// Probes the queue heads through the listening connection, which also shows that it still answers.
-    async fn recheck(&mut self) -> Recheck {
-        let Some(listener) = self.listener.as_mut() else {
-            return Recheck::ListenerLost;
+    async fn recheck(&mut self) -> listener::Recheck {
+        let Some(connection) = self.listening.listener_mut() else {
+            return listener::Recheck::ListenerLost;
         };
-        let probe = &self.probe;
-        // Kept across calls: the sequencer drops `ready` to renew its lease, more often than this deadline
-        // may be, and the recheck that follows must not start the clock again.
-        let answer_by = *self.recheck_answer_by.get_or_insert_with(|| {
-            Instant::now() + self.config.recheck_interval.get().max(MIN_PROBE_TIMEOUT)
-        });
+        let answer_by = self
+            .schedule
+            .answer_by(self.config.recheck_interval.get(), Instant::now());
 
-        let probed = tokio::time::timeout_at(
-            answer_by,
-            probe
-                .bind(statement::outbox_probe::Params {})
-                .fetch_optional(&mut listener.listener),
-        )
-        .await;
-        self.recheck_answer_by = None;
-        match probed {
-            Ok(Ok(Some(_))) => Recheck::Pending,
-            Ok(Ok(None)) => Recheck::Empty,
-            // A real problem with the queues shows again in the drain that follows a new listener.
-            Ok(Err(error)) => {
-                tracing::debug!(%error, "the outbox source's recheck failed");
-                Recheck::ListenerLost
-            }
-            Err(_) => {
-                tracing::debug!(
-                    "the outbox source's listening connection did not answer its recheck"
-                );
-                Recheck::ListenerLost
-            }
-        }
-    }
-
-    fn connect_options(&self) -> PgConnectOptions {
-        (*self.pool.connect_options()).clone()
+        let recheck = connection.probe(self.stores.probe(), answer_by).await;
+        self.schedule.answered();
+        recheck
     }
 
     /// Records a notification. Its payload names the store; an unknown one reads the store list again.
     fn notified(&mut self, notification: &PgNotification) {
-        self.backlog = Backlog::Unknown;
-        let store = notification.payload();
-        if !self
-            .stores
-            .iter()
-            .any(|outbox| outbox.schema.as_str() == store)
-        {
-            self.refreshed_at = None;
+        self.schedule.missed();
+        if !self.stores.knows(notification.payload()) {
+            self.stores.refresh_soon();
         }
     }
 }
@@ -198,64 +121,43 @@ impl source::Source for OutboxSource {
     }
 
     async fn open(&mut self, _token: Option<&[u8]>) -> Result<(), source::SourceError> {
-        self.backlog = Backlog::Unknown;
-        self.recheck_at = None;
-        self.recheck_answer_by = None;
-        if let Some(listener) = self.listener.take() {
-            listener.close().await;
-        }
+        self.schedule = wake::Schedule::new();
 
         // Before the first drain: a commit after this point is notified, one before it is drained.
-        self.connecting = None;
-        self.listener = Some(listen(self.connect_options()).await?);
+        self.listening.restart(&self.pool).await?;
         self.refresh_stores().await
     }
 
     async fn ready(&mut self) -> Result<(), source::SourceError> {
         // Cancel safety: each await's outcome is stored before the next await, and repeating one is harmless.
         loop {
-            if self.listener.is_none() {
-                // Kept across calls: the sequencer drops `ready` to renew its lease, perhaps more often than
-                // connecting takes.
-                let options = self.connect_options();
-                let connecting = self
-                    .connecting
-                    .get_or_insert_with(|| Connecting(Box::pin(listen(options))));
-                let connected = (&mut connecting.0).await;
-                self.connecting = None;
-                let listener = connected?;
-                // Commits made while nobody listened notified no one.
-                self.backlog = Backlog::Unknown;
-                self.listener = Some(listener);
+            if self.listening.ensure(&self.pool).await? == listener::Connected::New {
+                self.schedule.missed();
             }
-            if self.refresh_due() {
+            if self.stores.refresh_due(self.config.store_refresh.get()) {
                 self.refresh_stores().await?;
             }
-            if self.backlog != Backlog::Drained {
-                self.recheck_at = None;
-                self.recheck_answer_by = None;
+            if self.schedule.drain_now() {
                 return Ok(());
             }
 
             let now = Instant::now();
-            let recheck_at = *self
-                .recheck_at
-                .get_or_insert(now + self.config.recheck_interval.get());
-            let refresh_at = self
-                .refreshed_at
-                .map_or(now, |at| at + self.config.store_refresh.get());
-            let Some(listener) = self.listener.as_mut() else {
+            let recheck_at = self
+                .schedule
+                .recheck_at(self.config.recheck_interval.get(), now);
+            let refresh_at = self.stores.refresh_at(self.config.store_refresh.get(), now);
+            let Some(connection) = self.listening.listener_mut() else {
                 continue;
             };
 
             let woke = tokio::select! {
-                received = listener.listener.try_recv() => Woke::Received(received),
+                received = connection.recv() => Woke::Received(received),
                 () = tokio::time::sleep_until(recheck_at.min(refresh_at)) => Woke::Timer,
             };
             match woke {
                 Woke::Received(Ok(Some(notification))) => {
                     let mut notifications = vec![notification];
-                    notifications.extend(std::iter::from_fn(|| listener.listener.next_buffered()));
+                    notifications.extend(std::iter::from_fn(|| connection.buffered()));
                     for notification in &notifications {
                         self.notified(notification);
                     }
@@ -264,17 +166,17 @@ impl source::Source for OutboxSource {
                 // lost. Either way notifications may have been missed: listen on a new one, then drain.
                 Woke::Received(Ok(None) | Err(_)) => {
                     tracing::debug!("the outbox source lost its listening connection");
-                    self.listener = None;
+                    self.listening.lost();
                 }
-                Woke::Timer if Instant::now() >= recheck_at => {
+                Woke::Timer if self.schedule.recheck_due(Instant::now()) => {
                     match self.recheck().await {
-                        Recheck::Empty => {}
-                        Recheck::Pending => self.backlog = Backlog::Unknown,
+                        listener::Recheck::Empty => {}
+                        listener::Recheck::Pending => self.schedule.missed(),
                         // A connection that died silently (no reset reaches us) delivers nothing, and only
                         // a query on it shows that. The next turn listens again and drains.
-                        Recheck::ListenerLost => self.listener = None,
+                        listener::Recheck::ListenerLost => self.listening.lost(),
                     }
-                    self.recheck_at = None;
+                    self.schedule.rechecked();
                 }
                 // The store list is due; it is read at the top of the loop.
                 Woke::Timer => {}
@@ -287,27 +189,8 @@ impl source::Source for OutboxSource {
         tx: &mut PgConnection,
         limit: NonZeroUsize,
     ) -> Result<source::SourceBatch, source::SourceError> {
-        let mut commits = Vec::new();
-        let mut backlog = Backlog::Drained;
-
-        let count = self.stores.len();
-        for offset in 0..count {
-            let Some(budget) = NonZeroUsize::new(limit.get().saturating_sub(commits.len())) else {
-                backlog = Backlog::Unknown;
-                break;
-            };
-            let outbox = &self.stores[(self.first_store + offset) % count];
-
-            let drained = drain(tx, outbox, budget).await?;
-            if drained.len() == budget.get() {
-                backlog = Backlog::Unknown;
-            }
-            commits.extend(drained);
-        }
-
-        // Start the next drain at another store, so one busy store cannot starve the others.
-        self.first_store = (self.first_store + 1) % count.max(1);
-        self.backlog = backlog;
+        let (commits, backlog) = self.stores.drain(tx, limit).await?;
+        self.schedule.drained(backlog);
 
         Ok(source::SourceBatch::new(commits, Vec::new()))
     }
@@ -318,10 +201,7 @@ impl source::Source for OutboxSource {
 
     /// Stops listening, so a standby holds no connection and buffers no notifications.
     async fn close(&mut self) {
-        self.connecting = None;
-        if let Some(listener) = self.listener.take() {
-            listener.close().await;
-        }
+        self.listening.close().await;
     }
 }
 
@@ -348,176 +228,7 @@ impl Default for OutboxConfig {
     }
 }
 
-/// The least time the listening connection gets to answer a recheck; it gets the recheck interval if that
-/// is longer.
-const MIN_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// The connection listening on [`CHANNEL`], with the one-connection pool it came from.
-#[derive(Debug)]
-struct Listener {
-    pool: PgPool,
-    listener: PgListener,
-}
-
-impl Listener {
-    /// Closes the connection, waiting at most [`source::CLOSE_TIMEOUT`].
-    async fn close(self) {
-        let Self { pool, listener } = self;
-        let closing = pool.close();
-        // Dropping the listener runs `UNLISTEN *` and hands the connection back to the closed pool, which
-        // closes it.
-        drop(listener);
-        let _ = tokio::time::timeout(source::CLOSE_TIMEOUT, closing).await;
-    }
-}
-
-/// A connection being made by [`listen`], in flight while [`source::Source::ready`] is dropped and called
-/// again.
-struct Connecting(BoxFuture<'static, Result<Listener, sqlx::Error>>);
-
-impl fmt::Debug for Connecting {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Connecting")
-    }
-}
-
 enum Woke {
     Received(Result<Option<PgNotification>, sqlx::Error>),
     Timer,
-}
-
-/// What a recheck found.
-enum Recheck {
-    /// No outbox store has a pending commit.
-    Empty,
-    /// Some outbox store has a pending commit: a notification was lost.
-    Pending,
-    /// The listening connection failed or did not answer in time.
-    ListenerLost,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Backlog {
-    /// The last drain took everything it saw.
-    Drained,
-    /// More rows may be waiting: the last drain was full, or the source was just opened.
-    Unknown,
-}
-
-#[derive(Debug)]
-struct OutboxStore {
-    id: store::StoreId,
-    schema: store::StoreName,
-    drain: typed::Rendered<statement::outbox_drain::Query>,
-}
-
-impl OutboxStore {
-    fn new(id: store::StoreId, schema: store::StoreName) -> Self {
-        let drain = statement::outbox_drain::Query::render(&template::Values::new().store(&schema));
-
-        Self { id, schema, drain }
-    }
-}
-
-async fn drain(
-    tx: &mut PgConnection,
-    outbox: &OutboxStore,
-    limit: NonZeroUsize,
-) -> Result<Vec<source::CommitRef>, source::SourceError> {
-    let limit = i64::try_from(limit.get()).unwrap_or(i64::MAX);
-    let rows = outbox
-        .drain
-        .bind(statement::outbox_drain::Params { limit })
-        .fetch_all(&mut *tx)
-        .await?;
-
-    rows.into_iter()
-        .map(|row| {
-            let statement::outbox_drain::Row {
-                commit_id,
-                category_id,
-                event_count,
-            } = row;
-
-            let commit_id = commit::CommitId::from_uuid(commit_id).ok_or_else(|| {
-                source::SourceError::Invalid(format!("commit id {commit_id} is not a UUIDv7"))
-            })?;
-            let event_count = log::event_count_from_sql(event_count).ok_or_else(|| {
-                source::SourceError::Invalid(format!("commit {commit_id} has {event_count} events"))
-            })?;
-
-            Ok(source::CommitRef::new(
-                outbox.id,
-                commit_id,
-                category::CategoryId::new(category_id),
-                event_count,
-            ))
-        })
-        .collect()
-}
-
-/// Opens a connection with `options` and listens on [`CHANNEL`].
-async fn listen(options: PgConnectOptions) -> Result<Listener, sqlx::Error> {
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .min_connections(0)
-        .max_lifetime(None)
-        .idle_timeout(None)
-        .connect_lazy_with(options);
-    let mut listener = PgListener::connect_with(&pool).await?;
-    listener.eager_reconnect(false);
-    listener.listen(CHANNEL).await?;
-
-    Ok(Listener { pool, listener })
-}
-
-/// One statement that returns a row if any outbox store has pending commits: `outbox/probe_none` when there
-/// is no outbox store.
-fn probe_sql(stores: &[OutboxStore]) -> typed::Rendered<statement::outbox_probe::Query> {
-    if stores.is_empty() {
-        return typed::Rendered::variant::<statement::outbox_probe_none::Query>(
-            &template::Values::new(),
-        );
-    }
-
-    let none = template::Values::new;
-    let mut parts = vec![(&statement::OUTBOX_PROBE_HEAD, none())];
-    for (i, outbox) in stores.iter().enumerate() {
-        if i > 0 {
-            parts.push((&statement::OUTBOX_PROBE_UNION, none()));
-        }
-        parts.push((&statement::OUTBOX_PROBE_STORE, none().store(&outbox.schema)));
-    }
-    parts.push((&statement::OUTBOX_PROBE_TAIL, none()));
-
-    typed::Rendered::compose(parts)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn outbox(id: i32, name: &str) -> OutboxStore {
-        OutboxStore::new(
-            store::StoreId::new(id),
-            store::StoreName::parse(name).unwrap(),
-        )
-    }
-
-    #[test]
-    fn the_probe_is_the_registered_statement_composed_per_store() {
-        let registered = statement::OUTBOX_PROBE
-            .render(&template::Values::new().store(&pges_core::store_name!("ops")));
-
-        assert_eq!(probe_sql(&[]).as_str(), statement::OUTBOX_PROBE_NONE.sql());
-        assert_eq!(
-            probe_sql(&[outbox(1, "ops"), outbox(2, "ops")]).as_str(),
-            registered.as_str()
-        );
-        let three = probe_sql(&[outbox(1, "a"), outbox(2, "b"), outbox(3, "c")])
-            .as_str()
-            .to_owned();
-        assert_eq!(three.matches("UNION ALL").count(), 2);
-        assert!(three.contains("b.pending"));
-    }
 }
