@@ -152,7 +152,7 @@ fn refused(error: &tonic::transport::Error) -> TlsError {
 #[cfg(feature = "wake-grpc-tls")]
 impl fmt::Debug for grpc::ClientTls {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("grpc::ClientTls").finish_non_exhaustive()
+        f.debug_struct("ClientTls").finish_non_exhaustive()
     }
 }
 
@@ -235,6 +235,19 @@ mod tests {
 
         let tls = ClientTls::ca(&pki.ca).unwrap();
         assert!(tls.identity(&pki.client_cert, &pki.client_key).is_ok());
+    }
+
+    /// The debug form names the type and shows none of the certificates or the key.
+    #[cfg(feature = "wake-grpc-tls")]
+    #[test]
+    fn the_debug_form_hides_the_files() {
+        let pki = pges_testing::tls::Pki::generate().unwrap();
+        let tls = ClientTls::ca(&pki.ca)
+            .unwrap()
+            .identity(&pki.client_cert, &pki.client_key)
+            .unwrap();
+
+        assert_eq!(format!("{tls:?}"), "ClientTls { .. }");
     }
 
     #[cfg(feature = "wake-grpc-tls")]
