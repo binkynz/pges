@@ -439,7 +439,7 @@ impl MigrateError {
             _ => None,
         };
 
-        code.as_deref() == Some(admin::LOCK_NOT_AVAILABLE)
+        admin::is_lock_not_available(code.as_deref())
     }
 }
 
