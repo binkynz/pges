@@ -172,10 +172,10 @@ pub enum Retention {
     ///
     /// A truncated stream loads only from its snapshot, so it fails to load while that snapshot is of a
     /// state version the code cannot read. Before raising an aggregate's
-    /// [`aggregate::Snapshotted::SNAPSHOT_VERSION`], upcast the lower versions
-    /// ([`aggregate::Snapshotted::upcast_snapshot`]). Otherwise, once every writer runs the new version,
-    /// set it in [`RetentionConfig::snapshot_versions`] so retention counts only snapshots of that version,
-    /// and save one for every stream it already truncated.
+    /// [`aggregate::Snapshotted::SNAPSHOT_VERSION`], upcast every lower version a truncated stream may still
+    /// hold ([`aggregate::Snapshotted::upcast_snapshot`]). Set the version in
+    /// [`RetentionConfig::snapshot_versions`] so retention truncates no more streams on older snapshots,
+    /// for example from writers that still run the old code.
     SnapshotAndTruncate {
         /// How long commits are kept.
         keep: Duration,

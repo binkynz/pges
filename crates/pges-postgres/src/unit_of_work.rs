@@ -49,7 +49,7 @@ impl<'a> UnitOfWork<'a> {
     /// `conn` may also be outside a transaction. Each [`WrappedUnitOfWork::append_many`], and each
     /// [`WrappedUnitOfWork::append`] with [`append::Append::snapshot_after`], then runs in a transaction of
     /// its own, so each is all or nothing. They do not commit together, and the caller's own statements
-    /// commit as they run. `finish` still fails with [`TransactionError::Aborted`] after one of them failed.
+    /// commit as they run. `finish` reports a failed append as it does inside a transaction.
     pub fn wrap(store: &'a store::Store, conn: &'a mut PgConnection) -> WrappedUnitOfWork<'a> {
         let outer = Outer::of(conn);
 

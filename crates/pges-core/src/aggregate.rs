@@ -26,10 +26,10 @@ pub trait Snapshotted: Aggregate + Serialize + DeserializeOwned {
     /// so after going back to code with a lower version its snapshots are not saved until that code raises
     /// it again.
     ///
-    /// Replay needs the stream's first events. A stream that retention truncated has only its snapshot, so
-    /// its load fails while that snapshot is of another version. Before raising the version of an aggregate
-    /// whose category uses snapshot-and-truncate retention, upcast every lower version, or let retention
-    /// count only snapshots of the new version and save one for every truncated stream.
+    /// Replay needs the stream's first events. A stream that retention truncated loads only from its
+    /// snapshot, so it fails to load while that snapshot is of another version. Before raising the version
+    /// of an aggregate whose category uses snapshot-and-truncate retention, upcast every lower version a
+    /// truncated stream may still hold: a new snapshot needs a load first.
     const SNAPSHOT_VERSION: NonZeroU16;
 
     /// Builds the state from a stored snapshot of a lower `state_version` than
