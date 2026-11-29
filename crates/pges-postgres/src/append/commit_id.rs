@@ -31,6 +31,8 @@ const RAND_B: u128 = (1 << RAND_B_BITS) - 1;
 /// The RFC 9562 variant, `0b10`, just above `rand_b`.
 const VARIANT: u128 = 0b10;
 const COUNTER_LIMIT: u128 = 1 << 74;
+/// The last millisecond the 48-bit timestamp can name, in the year 10889.
+const LAST_MILLIS: u128 = (1 << 48) - 1;
 
 /// A new commit id for an append whose generated one was at or below the stream's last commit id `last`.
 ///
@@ -83,14 +85,16 @@ fn random_commit_id_above(id: Uuid) -> commit::CommitId {
 }
 
 /// The UUIDv7 `step` above `id`, counting its 74 bits after the version and variant as one number. On
-/// overflow it moves to the next millisecond, `step` into it.
+/// overflow it moves to the next millisecond, `step` into it. In the last millisecond it stops at the highest
+/// UUIDv7, which may not be above `id`: the store then refuses the append as out of order.
 fn commit_id_above_by(id: Uuid, step: u128) -> commit::CommitId {
     let value = id.as_u128();
     let millis = value >> TIMESTAMP_SHIFT;
     let counter = (((value >> RAND_A_SHIFT) & RAND_A) << RAND_B_BITS) | (value & RAND_B);
     let (millis, counter) = match counter.checked_add(step) {
         Some(sum) if sum < COUNTER_LIMIT => (millis, sum),
-        _ => (millis + 1, step.min(COUNTER_LIMIT - 1)),
+        _ if millis < LAST_MILLIS => (millis + 1, step.min(COUNTER_LIMIT - 1)),
+        _ => (LAST_MILLIS, COUNTER_LIMIT - 1),
     };
     let next = (millis << TIMESTAMP_SHIFT)
         | (VERSION_7 << VERSION_SHIFT)
@@ -183,6 +187,24 @@ mod tests {
     }
 
     #[test]
+    fn ids_above_stop_at_the_last_millisecond() {
+        let highest = v7(LAST_MILLIS, COUNTER_LIMIT - 1);
+
+        for (counter, step) in [
+            (COUNTER_LIMIT - 1, 1),
+            (COUNTER_LIMIT - 2, 1 << STEP_BITS),
+            (0, 1),
+        ] {
+            let above = commit_id_above_by(v7(LAST_MILLIS, counter), step).as_uuid();
+
+            assert!(above >= v7(LAST_MILLIS, counter), "{counter} {step}");
+            assert_eq!(unix_millis(above), LAST_MILLIS);
+            assert_eq!(above.get_version_num(), 7);
+        }
+        assert_eq!(commit_id_above_by(highest, 1).as_uuid(), highest);
+    }
+
+    #[test]
     fn recent_is_at_most_a_second_and_half_the_skew() {
         assert_eq!(recent_last_commit(Duration::from_secs(10)), RECENT_AT_MOST);
         assert_eq!(recent_last_commit(Duration::from_secs(2)), RECENT_AT_MOST);
@@ -204,7 +226,7 @@ mod tests {
     }
 
     /// Below the last millisecond UUIDv7 can name, so moving to the next one does not wrap.
-    const MAX_MILLIS: u128 = (1 << 48) - 2;
+    const MAX_MILLIS: u128 = LAST_MILLIS - 1;
 
     proptest! {
         /// An id `step` above another is above it, a valid commit id, and exactly `step` further in the
