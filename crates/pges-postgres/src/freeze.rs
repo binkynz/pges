@@ -6,8 +6,6 @@
 //! once, so anti-wraparound vacuum later finds them all frozen and costs milliseconds instead of a full read
 //! and rewrite. [`admin::Admin::partition_ages`] reports what to alert on.
 
-use std::time::Duration;
-
 use sqlx::{Executor, PgConnection, SqlStr};
 
 use crate::{
@@ -263,19 +261,16 @@ async fn partition_ages(
 /// Runs a vacuum, retrying with backoff while its lock is taken. VACUUM waits for a running autovacuum of
 /// the table, which is cancelled for it unless it is an anti-wraparound one.
 async fn vacuum(conn: &mut PgConnection, statement: SqlStr) -> Result<Vacuum, sqlx::Error> {
-    let mut backoff = Duration::from_millis(50);
-    let mut attempt = 1;
+    let mut retry = admin::LockRetry::new();
 
     loop {
         match conn.execute(statement.clone()).await {
             Ok(_) => return Ok(Vacuum::Done),
             Err(e) if error::sqlstate(&e).as_deref() == Some(admin::LOCK_NOT_AVAILABLE) => {
-                if attempt == admin::DDL_ATTEMPTS {
+                if !retry.can_retry() {
                     return Ok(Vacuum::Busy);
                 }
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(2));
-                attempt += 1;
+                retry.pause().await;
             }
             Err(e) => return Err(e),
         }
