@@ -60,6 +60,61 @@ async fn a_function_in_public_does_not_hijack_the_commit_id_check() -> Result<()
     db.cleanup().await
 }
 
+/// Another role shadows `pg_notify` in `public` with a function that fails, and the database puts `public`
+/// before `pg_catalog` for every session. An insert into an outbox store's `pending`, whose trigger sends the
+/// outbox notification, still commits: the trigger calls the built-in.
+#[tokio::test]
+async fn a_function_in_public_does_not_hijack_the_outbox_notification() -> Result<()> {
+    let db = pges_testing::TestDb::new().await?;
+    let mut admin = db.connect().await?;
+    pges_testing::create_store(
+        &mut admin,
+        &store_name!("es"),
+        &pges_testing::definition(store::Outbox::Enabled),
+    )
+    .await?;
+    let hostile = format!("{}_hostile", db.name());
+    admin
+        .execute(sqlx::AssertSqlSafe(format!(
+            "CREATE ROLE {hostile};
+             GRANT CREATE ON SCHEMA public TO {hostile};
+             SET ROLE {hostile};
+             CREATE FUNCTION public.pg_notify(text, text) RETURNS void
+               LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'impostor'; END $$;
+             RESET ROLE;
+             ALTER DATABASE {database} SET search_path = public, pg_catalog;",
+            database = db.name()
+        )))
+        .await?;
+
+    let mut caller = db.connect().await?;
+    let impostor = sqlx::query("SELECT pg_notify('pges__outbox', 'es')")
+        .execute(&mut caller)
+        .await
+        .unwrap_err();
+    assert!(
+        impostor.to_string().contains("impostor"),
+        "the caller's own calls resolve to the impostor: {impostor:?}"
+    );
+
+    let mut tx = caller.begin().await?;
+    sqlx::query(
+        "INSERT INTO es.pending (commit_id, category_id, event_count) VALUES (uuidv7(), 1, 1)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    caller.close().await?;
+    admin
+        .execute(sqlx::AssertSqlSafe(format!(
+            "DROP OWNED BY {hostile}; DROP ROLE {hostile}"
+        )))
+        .await?;
+    admin.close().await?;
+    db.cleanup().await
+}
+
 /// Every function in `pges` and in a store schema, the outbox trigger's included, sets `search_path` to
 /// `pg_catalog, pg_temp`. A function added to a migration without it fails here.
 #[tokio::test]
