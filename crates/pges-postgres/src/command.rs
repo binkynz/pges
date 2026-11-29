@@ -345,24 +345,26 @@ struct Loader<A: aggregate::Aggregate> {
 
 type Loading<'s, A> = BoxFuture<'s, Result<load::Loaded<A>, load::LoadError>>;
 
-type LoadFn<A> = for<'s> fn(&'s store::Store, stream::StreamId) -> Loading<'s, A>;
+type LoadFn<A> = for<'s> fn(&'s store::Store, read::On<'s>, stream::StreamId) -> Loading<'s, A>;
 
 type CommandAppend<'b, A> = append::Append<'b, <A as aggregate::Aggregate>::Event>;
 
 type SnapshotAfterFn<A> = for<'b> fn(CommandAppend<'b, A>, &'b A) -> CommandAppend<'b, A>;
 
-fn load_replayed<A: aggregate::Aggregate>(
-    store: &store::Store,
+fn load_replayed<'s, A: aggregate::Aggregate>(
+    store: &'s store::Store,
+    on: read::On<'s>,
     stream_id: stream::StreamId,
-) -> Loading<'_, A> {
-    Box::pin(store.load::<A>(stream_id))
+) -> Loading<'s, A> {
+    Box::pin(load::replayed::<A>(store, on, stream_id))
 }
 
-fn load_snapshotted<A: aggregate::Snapshotted>(
-    store: &store::Store,
+fn load_snapshotted<'s, A: aggregate::Snapshotted>(
+    store: &'s store::Store,
+    on: read::On<'s>,
     stream_id: stream::StreamId,
-) -> Loading<'_, A> {
-    Box::pin(store.load_snapshotted::<A>(stream_id))
+) -> Loading<'s, A> {
+    Box::pin(load::snapshotted::<A>(store, on, stream_id))
 }
 
 fn no_snapshot<'b, A: aggregate::Aggregate>(
@@ -417,7 +419,7 @@ impl<'a, A: aggregate::Aggregate, F> Handle<'a, A, F> {
         let mut attempts = NonZeroU32::MIN;
 
         loop {
-            let loaded = (loader.load)(&store, stream.id)
+            let loaded = (loader.load)(&store, read::On::Pool, stream.id)
                 .await
                 .map_err(HandleError::Load)?;
             // Commit ids increase within a stream: an id at or below the stream's last one was appended by an
@@ -425,7 +427,7 @@ impl<'a, A: aggregate::Aggregate, F> Handle<'a, A, F> {
             if let Some(commit_id) = commit_id
                 && loaded.commit_id().is_some_and(|last| last >= commit_id)
             {
-                return stored(&store, stream.id, commit_id).await;
+                return stored(&store, read::On::Pool, stream.id, commit_id).await;
             }
 
             let events = decide(loaded.state()).map_err(HandleError::Rejected)?;
@@ -450,7 +452,8 @@ impl<'a, A: aggregate::Aggregate, F> Handle<'a, A, F> {
             match (loader.snapshot_after)(append, &state).await {
                 // Another run with the same commit id appended first; its events may differ from these.
                 Ok(result) if result.outcome == append::Outcome::Deduplicated => {
-                    return stored(&store, result.stream_id, result.commit_id).await;
+                    return stored(&store, read::On::Pool, result.stream_id, result.commit_id)
+                        .await;
                 }
                 Ok(result) => return Ok(Handled::Committed { result, events }),
                 Err(source @ append::AppendError::Conflict { .. }) => {
@@ -475,6 +478,7 @@ impl<'a, A: aggregate::Aggregate, F> Handle<'a, A, F> {
 /// [`append::AppendError::CommitIdOutOfOrder`] when the stream holds no such commit.
 async fn stored<E: event::Event, R>(
     store: &store::Store,
+    mut on: read::On<'_>,
     stream_id: stream::StreamId,
     commit_id: commit::CommitId,
 ) -> Result<Handled<E>, HandleError<R>> {
@@ -492,9 +496,9 @@ async fn stored<E: event::Event, R>(
             category_id: category.id.get(),
             commit_id: commit_id.as_uuid(),
         })
-        .fetch_optional(&store.inner.pool)
+        .fetch_optional(&mut *on.acquire(store).await.map_err(database)?)
         .await
-        .map_err(|error| HandleError::Append(crate::error::DbError::from(error).into()))?;
+        .map_err(database)?;
     let Some(row) = row else {
         return Err(HandleError::Append(
             append::AppendError::CommitIdOutOfOrder {
@@ -519,8 +523,7 @@ async fn stored<E: event::Event, R>(
     ) else {
         return Err(corrupt("a commit's versions are not positive"));
     };
-    let events = store
-        .read_stream::<E>(stream_id, first)
+    let events = read::events::<E>(store.clone(), on, stream_id, first, event::OnUnknown::Fail)
         .take(event_count)
         .map_ok(|event| event.event)
         .try_collect::<Vec<_>>()
@@ -536,4 +539,8 @@ async fn stored<E: event::Event, R>(
         },
         events,
     })
+}
+
+fn database<R>(error: sqlx::Error) -> HandleError<R> {
+    HandleError::Append(crate::error::DbError::from(error).into())
 }

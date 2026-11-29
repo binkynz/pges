@@ -6,6 +6,7 @@ use std::{
 };
 
 use futures_util::{Stream, stream as futures_stream};
+use sqlx::{PgConnection, Postgres, pool::PoolConnection};
 use uuid::Uuid;
 
 use pges_core::{category, commit, event, frame, stream, version};
@@ -34,49 +35,7 @@ impl store::Store {
         from: version::Version,
         on_unknown: event::OnUnknown,
     ) -> impl Stream<Item = Result<stream::StreamEvent<E>, ReadError>> + Send + 'static {
-        let state = ReadState::<E> {
-            store: self.clone(),
-            stream_id,
-            from,
-            on_unknown,
-            pager: PagerState::NotOpened,
-            buffer: VecDeque::new(),
-        };
-
-        futures_stream::try_unfold(state, |mut state| async move {
-            loop {
-                if let Some(event) = state.buffer.pop_front() {
-                    return Ok(Some((event, state)));
-                }
-
-                match &mut state.pager {
-                    PagerState::NotOpened => {
-                        state.pager = match open_stream::<E>(&state.store, state.stream_id).await? {
-                            Some((category, head)) => {
-                                if head.floor_version >= append::to_i64(state.from) {
-                                    return Err(truncated(state.stream_id, head.floor_version));
-                                }
-                                PagerState::Open(Pager::new(
-                                    state.store.clone(),
-                                    category,
-                                    state.stream_id,
-                                    Span {
-                                        from: state.from,
-                                        commits: head.commits(),
-                                        last_version: head.version,
-                                    },
-                                    state.on_unknown,
-                                ))
-                            }
-                            None => PagerState::Finished,
-                        };
-                    }
-                    PagerState::Open(pager) if pager.is_finished() => return Ok(None),
-                    PagerState::Open(pager) => pager.next_page(&mut state.buffer).await?,
-                    PagerState::Finished => return Ok(None),
-                }
-            }
-        })
+        events(self.clone(), On::Pool, stream_id, from, on_unknown)
     }
 }
 
@@ -178,10 +137,122 @@ impl Head {
     }
 }
 
+/// Where a read runs.
+pub(crate) enum On<'c> {
+    /// A connection from the store's pool for each statement.
+    Pool,
+    /// One connection, such as a unit of work's transaction: the read sees its uncommitted writes and takes
+    /// no connection from the pool.
+    #[expect(
+        dead_code,
+        reason = "units of work read on their connection in the next change"
+    )]
+    Connection(&'c mut PgConnection),
+}
+
+impl On<'_> {
+    /// The connection for one statement. On the pool, it is acquired for the statement and returned after
+    /// it, as running the statement on the pool does.
+    pub(crate) async fn acquire(
+        &mut self,
+        store: &store::Store,
+    ) -> Result<Acquired<'_>, sqlx::Error> {
+        match self {
+            Self::Pool => Ok(Acquired::Pooled(store.inner.pool.acquire().await?)),
+            Self::Connection(conn) => Ok(Acquired::Borrowed(conn)),
+        }
+    }
+}
+
+/// A connection from [`On::acquire`].
+pub(crate) enum Acquired<'c> {
+    Pooled(PoolConnection<Postgres>),
+    Borrowed(&'c mut PgConnection),
+}
+
+impl std::ops::Deref for Acquired<'_> {
+    type Target = PgConnection;
+
+    fn deref(&self) -> &PgConnection {
+        match self {
+            Self::Pooled(conn) => conn,
+            Self::Borrowed(conn) => conn,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Acquired<'_> {
+    fn deref_mut(&mut self) -> &mut PgConnection {
+        match self {
+            Self::Pooled(conn) => conn,
+            Self::Borrowed(conn) => conn,
+        }
+    }
+}
+
+/// The events of one stream from version `from` on, read on `on`. See [`store::Store::read_stream`].
+pub(crate) fn events<'c, E: event::Event>(
+    store: store::Store,
+    on: On<'c>,
+    stream_id: stream::StreamId,
+    from: version::Version,
+    on_unknown: event::OnUnknown,
+) -> impl Stream<Item = Result<stream::StreamEvent<E>, ReadError>> + Send + 'c {
+    let state = ReadState::<'c, E> {
+        store,
+        on,
+        stream_id,
+        from,
+        on_unknown,
+        pager: PagerState::NotOpened,
+        buffer: VecDeque::new(),
+    };
+
+    futures_stream::try_unfold(state, |mut state| async move {
+        loop {
+            if let Some(event) = state.buffer.pop_front() {
+                return Ok(Some((event, state)));
+            }
+
+            match &mut state.pager {
+                PagerState::NotOpened => {
+                    let opened =
+                        open_stream::<E>(&state.store, &mut state.on, state.stream_id).await?;
+                    state.pager = match opened {
+                        Some((category, head)) => {
+                            if head.floor_version >= append::to_i64(state.from) {
+                                return Err(truncated(state.stream_id, head.floor_version));
+                            }
+                            PagerState::Open(Pager::new(
+                                state.store.clone(),
+                                category,
+                                state.stream_id,
+                                Span {
+                                    from: state.from,
+                                    commits: head.commits(),
+                                    last_version: head.version,
+                                },
+                                state.on_unknown,
+                            ))
+                        }
+                        None => PagerState::Finished,
+                    };
+                }
+                PagerState::Open(pager) if pager.is_finished() => return Ok(None),
+                PagerState::Open(pager) => {
+                    pager.next_page(&mut state.on, &mut state.buffer).await?
+                }
+                PagerState::Finished => return Ok(None),
+            }
+        }
+    })
+}
+
 /// Registers `E`, then reads the stream's head and checks it can be read as `E`. `None` if the stream does
 /// not exist.
 pub(crate) async fn open_stream<E: event::Event>(
     store: &store::Store,
+    on: &mut On<'_>,
     stream_id: stream::StreamId,
 ) -> Result<Option<(catalog::Category, Head)>, ReadError> {
     let () = E::__CHECK;
@@ -195,7 +266,7 @@ pub(crate) async fn open_stream<E: event::Event>(
         .bind(statement::stream_head::Params {
             stream_id: stream_id.as_uuid(),
         })
-        .fetch_optional(&store.inner.pool)
+        .fetch_optional(&mut *on.acquire(store).await.db()?)
         .await
         .db()?;
     let Some(row) = row else {
@@ -204,7 +275,7 @@ pub(crate) async fn open_stream<E: event::Event>(
 
     let category_id = category::CategoryId::new(row.category_id);
     if category_id != category.id {
-        let stream_category = store.category_by_id(category_id).await.db()?;
+        let stream_category = store.category_by_id(on, category_id).await.db()?;
         return Err(match stream_category {
             Some(stream_category) => ReadError::CategoryMismatch {
                 stream_id,
@@ -301,6 +372,7 @@ impl<E: event::Event> Pager<E> {
     /// or one that reached the stream's version when the read began.
     pub(crate) async fn next_page(
         &mut self,
+        on: &mut On<'_>,
         out: &mut VecDeque<stream::StreamEvent<E>>,
     ) -> Result<(), ReadError> {
         let rows = self
@@ -313,7 +385,7 @@ impl<E: event::Event> Pager<E> {
                 last_commit: *self.span.commits.end(),
                 page: PAGE,
             })
-            .fetch_all_rows(&self.store.inner.pool)
+            .fetch_all_rows(&mut *on.acquire(&self.store).await.db()?)
             .await
             .db()?;
         if rows.len() < PAGE as usize {
@@ -321,10 +393,10 @@ impl<E: event::Event> Pager<E> {
         }
 
         for row in &rows {
-            self.decode_commit(row.row().db()?, out).await?;
+            self.decode_commit(on, row.row().db()?, out).await?;
         }
         if self.is_finished() && self.next_last_version <= self.span.last_version {
-            return Err(self.missing_versions().await);
+            return Err(self.missing_versions(on).await);
         }
         if finished_after(self.next_last_version, self.span.last_version) == Finished::Yes {
             self.finished = Finished::Yes;
@@ -335,8 +407,8 @@ impl<E: event::Event> Pager<E> {
 
     /// Why versions from `next_last_version` on that the head promised are not there: retention raised the
     /// floor and dropped them after the head was read, or `delete_stream` deleted the stream.
-    async fn missing_versions(&self) -> ReadError {
-        match open_stream::<E>(&self.store, self.stream_id).await {
+    async fn missing_versions(&self, on: &mut On<'_>) -> ReadError {
+        match open_stream::<E>(&self.store, on, self.stream_id).await {
             Ok(Some((_, head))) if head.floor_version >= self.next_last_version => {
                 truncated(self.stream_id, head.floor_version)
             }
@@ -350,6 +422,7 @@ impl<E: event::Event> Pager<E> {
 
     async fn decode_commit(
         &mut self,
+        on: &mut On<'_>,
         row: statement::read_stream::Row<'_>,
         out: &mut VecDeque<stream::StreamEvent<E>>,
     ) -> Result<(), ReadError> {
@@ -372,7 +445,7 @@ impl<E: event::Event> Pager<E> {
         let recorded_at = commit_id.recorded_at();
         let first_version = last_version - i64::from(event_count) + 1;
         if first_version > self.next_last_version {
-            return Err(self.missing_versions().await);
+            return Err(self.missing_versions(on).await);
         }
         self.next_last_version = last_version + 1;
 
@@ -384,7 +457,11 @@ impl<E: event::Event> Pager<E> {
             }
 
             if self.category.types.name(stored.type_id).is_none() {
-                self.category.types = self.store.reload_types(self.category.id).await.db()?;
+                self.category.types = self
+                    .store
+                    .reload_types(&mut *on.acquire(&self.store).await.db()?, self.category.id)
+                    .await
+                    .db()?;
             }
             let Some(type_name) = self.category.types.name(stored.type_id) else {
                 return Err(ReadError::UnknownEventType {
@@ -433,8 +510,9 @@ fn finished_after(next_last_version: i64, last_version: i64) -> Finished {
     }
 }
 
-struct ReadState<E> {
+struct ReadState<'c, E> {
     store: store::Store,
+    on: On<'c>,
     stream_id: stream::StreamId,
     from: version::Version,
     on_unknown: event::OnUnknown,

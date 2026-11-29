@@ -9,7 +9,7 @@ use pges_core::category;
 use crate::{
     append,
     append::{classify, commit_id, prepare, retry},
-    error,
+    error, read,
     sql::statement,
     store,
 };
@@ -100,7 +100,7 @@ pub(super) async fn category_mismatch(
     prepared: &prepare::Prepared,
     category_id: category::CategoryId,
 ) -> append::AppendError {
-    match store.category_by_id(category_id).await {
+    match store.category_by_id(&mut read::On::Pool, category_id).await {
         Ok(Some(stream_category)) => append::AppendError::CategoryMismatch {
             stream_id: prepared.stream_id,
             stream_category: stream_category.name,

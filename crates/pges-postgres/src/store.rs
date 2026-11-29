@@ -12,7 +12,7 @@ use sqlx::{ConnectOptions, PgConnection, PgPool, postgres::types::PgInterval};
 use pges_core::{category, event, frame, interval, store};
 
 use crate::{
-    admin, catalog, error, error::DbResult as _, migrate, route, sql, sql::typed::Query as _,
+    admin, catalog, error, error::DbResult as _, migrate, read, route, sql, sql::typed::Query as _,
     unit_of_work,
 };
 
@@ -295,7 +295,8 @@ impl Store {
             return Ok(category);
         }
 
-        self.reload_categories().await.db()?;
+        let mut conn = self.inner.pool.acquire().await.db()?;
+        self.reload_categories(&mut conn).await.db()?;
 
         self.catalog()
             .category(name)
@@ -305,13 +306,15 @@ impl Store {
     /// The category with this id, reloading the store's categories once if it is not cached.
     pub(crate) async fn category_by_id(
         &self,
+        on: &mut read::On<'_>,
         id: category::CategoryId,
     ) -> Result<Option<catalog::Category>, sqlx::Error> {
         if let Some(category) = self.catalog().category_by_id(id) {
             return Ok(Some(category));
         }
 
-        self.reload_categories().await?;
+        self.reload_categories(&mut *on.acquire(self).await?)
+            .await?;
 
         Ok(self.catalog().category_by_id(id))
     }
@@ -319,6 +322,7 @@ impl Store {
     /// Reloads a category's event type ids, for a stored id the cache does not know yet.
     pub(crate) async fn reload_types(
         &self,
+        conn: &mut PgConnection,
         category_id: category::CategoryId,
     ) -> Result<Arc<catalog::TypeTable>, sqlx::Error> {
         let rows: Vec<(i32, String)> = self
@@ -329,7 +333,7 @@ impl Store {
             .bind(sql::statement::category_types::Params {
                 category_id: category_id.get(),
             })
-            .fetch_all(&self.inner.pool)
+            .fetch_all(conn)
             .await?
             .into_iter()
             .map(|row| (row.event_type_id, row.name))
@@ -338,14 +342,14 @@ impl Store {
         Ok(self.catalog_mut().add_types(category_id, &rows))
     }
 
-    async fn reload_categories(&self) -> Result<(), sqlx::Error> {
+    async fn reload_categories(&self, conn: &mut PgConnection) -> Result<(), sqlx::Error> {
         let rows: Vec<(category::CategoryId, String)> = self
             .inner
             .sql
             .catalog
             .categories
             .bind(sql::statement::categories::Params {})
-            .fetch_all(&self.inner.pool)
+            .fetch_all(conn)
             .await?
             .into_iter()
             .map(|row| (category::CategoryId::new(row.category_id), row.name))
