@@ -5,11 +5,11 @@ use std::time::Duration;
 use pges_core::interval;
 use pges_sequencer::sequencer;
 
-/// `250ms`, `10s`, `1m`.
+/// `250ms`, `10s`, `1m`, `2h`.
 fn duration(text: &str) -> Result<Duration, String> {
     let split = text
         .find(|c: char| !c.is_ascii_digit())
-        .ok_or_else(|| format!("{text:?} has no unit (ms, s or m)"))?;
+        .ok_or_else(|| format!("{text:?} has no unit (ms, s, m or h)"))?;
     let (number, unit) = text.split_at(split);
     let number: u64 = number
         .parse()
@@ -19,7 +19,8 @@ fn duration(text: &str) -> Result<Duration, String> {
         "ms" => Ok(Duration::from_millis(number)),
         "s" => Ok(Duration::from_secs(number)),
         "m" => Ok(Duration::from_secs(number.saturating_mul(60))),
-        _ => Err(format!("{text:?}: the unit must be ms, s or m")),
+        "h" => Ok(Duration::from_secs(number.saturating_mul(3600))),
+        _ => Err(format!("{text:?}: the unit must be ms, s, m or h")),
     }
 }
 
@@ -54,8 +55,9 @@ mod tests {
         assert_eq!(duration("250ms"), Ok(Duration::from_millis(250)));
         assert_eq!(duration("10s"), Ok(Duration::from_secs(10)));
         assert_eq!(duration("2m"), Ok(Duration::from_secs(120)));
+        assert_eq!(duration("3h"), Ok(Duration::from_secs(10_800)));
         assert_eq!(duration("0s"), Ok(Duration::ZERO));
-        for bad in ["", "10", "s", "1h", "-1s", "1.5s"] {
+        for bad in ["", "10", "s", "1d", "1H", "-1s", "1.5s", "1h30m"] {
             assert!(duration(bad).is_err(), "{bad:?}");
         }
     }
@@ -66,10 +68,11 @@ mod tests {
     proptest! {
         /// Every whole number with a unit parses to that many units.
         #[test]
-        fn a_number_and_a_unit_parse_to_that_duration(number in 0_u64..=u64::MAX / 60) {
+        fn a_number_and_a_unit_parse_to_that_duration(number in 0_u64..=u64::MAX / 3600) {
             prop_assert_eq!(duration(&format!("{number}ms")), Ok(Duration::from_millis(number)));
             prop_assert_eq!(duration(&format!("{number}s")), Ok(Duration::from_secs(number)));
             prop_assert_eq!(duration(&format!("{number}m")), Ok(Duration::from_secs(number * 60)));
+            prop_assert_eq!(duration(&format!("{number}h")), Ok(Duration::from_secs(number * 3600)));
         }
 
         /// Any text either parses or is refused with a message naming it; nothing panics.

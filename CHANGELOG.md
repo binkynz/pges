@@ -23,6 +23,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   the scope.
 - `subscription::Builder::missing_commit_timeout` and `backfill::Builder::missing_commit_timeout`: how long
   a log row's commit may stay missing before the read fails with `Corrupt`. The default stays 10 s.
+- `pges-sequencer` options that take a duration also accept hours (`2h`).
 
 ### Changed
 

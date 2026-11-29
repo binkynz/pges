@@ -1491,9 +1491,9 @@ environment variable:
 | `--grpc-tls-client-ca` (`watch-grpc-tls`) | `PGES_GRPC_TLS_CLIENT_CA` | none: no client certificate required |
 | `--max-connections` | `PGES_MAX_CONNECTIONS` | 4; at least 2 (exit 2 below) |
 
-- Durations take a unit: `ms`, `s` or `m`, whole numbers only (`250ms`, `10s`, `1m`). Each is at most
-  30 days; every one except `--token-interval` is also at least 1 ms, and `--token-interval` accepts `0s`.
-  `--renew-interval` must be shorter than `--lease-ttl`.
+- Durations take a unit: `ms`, `s`, `m` or `h`, whole numbers only (`250ms`, `10s`, `1m`, `2h`). Each is at
+  most 30 days; every one except `--token-interval` is also at least 1 ms, and `--token-interval` accepts
+  `0s`. `--renew-interval` must be shorter than `--lease-ttl`.
 - Every option is checked before anything connects; an invalid one exits 2 with the usage. This covers a
   duration out of range (including `--token-interval` over 30 days), a slot name PostgreSQL would refuse,
   `--max-connections` below 2, a renew interval not shorter than the lease, an invalid `PGES_FAILOVER`, a
