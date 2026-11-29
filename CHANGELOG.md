@@ -39,6 +39,13 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   store does.
 - The pges crates depend on each other with exact versions (`=0.1.0`), so a mixed set of releases no longer
   resolves.
+- Error messages no longer repeat their cause, which `source()` also returns, so a report of the chain
+  (anyhow's `{:#}`, a tracing error field) prints it once. `DbError` reads `database error`, with the SQLSTATE
+  when the server sent one; `CodecError`, `MetadataError::Protobuf`, `LoadError::SnapshotDecode`,
+  `MigrateError::Failed`, `SubscribeError` and `BackfillError` (`HandlerFailed`, `Frame`),
+  `DecodeError::Codec` and the replication errors' `Io` variants say what failed and leave the cause to
+  `source()`. Print the chain to see it.
+- `pges-sequencer` logs an error with its sources.
 
 ### Fixed
 

@@ -47,7 +47,10 @@ pub(crate) async fn run(resequence: Resequence, failover_env: Option<&str>) -> E
     match recover(&resequence.database, logical, &config).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            tracing::error!(target: crate::LOG_TARGET, %error, "resequence failed");
+            tracing::error!(
+                target: crate::LOG_TARGET,
+                error = &*error as &dyn std::error::Error,
+                "resequence failed");
             ExitCode::FAILURE
         }
     }

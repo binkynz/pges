@@ -443,6 +443,19 @@ impl Crashable {
     }
 }
 
+/// An error and its sources, `: `-separated: errors leave their cause to `source()`.
+pub fn report(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+
+    text
+}
+
 /// Records every error a subscription recovers from.
 pub fn track(mut status: watch::Receiver<subscription::Status>) -> Arc<Mutex<Vec<String>>> {
     let errors = Arc::new(Mutex::new(Vec::new()));
@@ -450,7 +463,7 @@ pub fn track(mut status: watch::Receiver<subscription::Status>) -> Arc<Mutex<Vec
     tokio::spawn(async move {
         loop {
             if let subscription::State::Recovering(error) = &status.borrow_and_update().state {
-                seen.lock().unwrap().push(error.to_string());
+                seen.lock().unwrap().push(report(&**error));
             }
             if status.changed().await.is_err() {
                 return;
@@ -635,7 +648,7 @@ fn track_sequencer(mut status: watch::Receiver<sequencer::Status>) -> Arc<Mutex<
     tokio::spawn(async move {
         loop {
             if let sequencer::Status::Recovering(error) = &*status.borrow_and_update() {
-                seen.lock().unwrap().push(error.to_string());
+                seen.lock().unwrap().push(report(&**error));
             }
             if status.changed().await.is_err() {
                 return;

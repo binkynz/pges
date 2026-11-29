@@ -55,7 +55,10 @@ impl Notifier {
             }
 
             if let Err(error) = send(pool, waiting.into_values()).await {
-                tracing::warn!(%error, "NOTIFY failed; subscribers wake on the next batch");
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "NOTIFY failed; subscribers wake on the next batch"
+                );
             }
         }
     }

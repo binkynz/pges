@@ -28,7 +28,10 @@ pub(crate) async fn run(bootstrap: Bootstrap, failover_env: Option<&str>) -> Exi
     match create(&bootstrap.database, logical).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            tracing::error!(target: crate::LOG_TARGET, %error, "bootstrap failed");
+            tracing::error!(
+                target: crate::LOG_TARGET,
+                error = &*error as &dyn std::error::Error,
+                "bootstrap failed");
             ExitCode::FAILURE
         }
     }
