@@ -78,6 +78,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   `SubscriptionNameError`.
 - `StreamId::from_key(category, key)` is now `StreamRef::from_key(category, key)`: it returns a `StreamRef`,
   so the constructor lives on that type. The id it derives is unchanged.
+- Times in the API are `std::time::SystemTime`: `CommitId::recorded_at`, `StreamEvent::recorded_at` and
+  `RawEvent::recorded_at` were `time::OffsetDateTime`, and `pges-core` and `pges-subscribe` no longer depend
+  on `time`. Convert where you need a calendar type: `time::OffsetDateTime::from(event.recorded_at)` or
+  `chrono::DateTime::<chrono::Utc>::from(event.recorded_at)`.
 - `DbError::code` returns `Option<&str>` instead of `Option<String>`: `error.code().as_deref() == Some("40001")`
   becomes `error.code() == Some("40001")`.
 ### Removed

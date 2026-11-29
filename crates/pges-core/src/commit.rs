@@ -1,9 +1,13 @@
 //! Commit ids and event counts.
 
-use std::{fmt, num::NonZeroU16, str};
+use std::{
+    fmt,
+    num::NonZeroU16,
+    str,
+    time::{Duration, SystemTime},
+};
 
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
 use uuid::{Uuid, Variant};
 
 /// Identifies one append: the events it wrote share it.
@@ -35,16 +39,15 @@ impl CommitId {
     }
 
     /// When the commit was created, to the millisecond.
-    pub fn recorded_at(&self) -> OffsetDateTime {
-        let millis = self.0.get_timestamp().map(|ts| {
-            let (seconds, nanos) = ts.to_unix();
-            i128::from(seconds) * 1_000_000_000 + i128::from(nanos)
-        });
-
+    pub fn recorded_at(&self) -> SystemTime {
         // A v7 id always carries a 48-bit millisecond timestamp, which is in range.
-        millis
-            .and_then(|nanos| OffsetDateTime::from_unix_timestamp_nanos(nanos).ok())
-            .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+        self.0
+            .get_timestamp()
+            .and_then(|ts| {
+                let (seconds, nanos) = ts.to_unix();
+                SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos))
+            })
+            .unwrap_or(SystemTime::UNIX_EPOCH)
     }
 }
 
@@ -163,13 +166,13 @@ mod tests {
 
     #[test]
     fn generated_ids_increase_and_carry_their_time() {
-        let before = OffsetDateTime::now_utc();
+        let before = SystemTime::now();
         let a = CommitId::generate();
         let b = CommitId::generate();
-        let after = OffsetDateTime::now_utc();
+        let after = SystemTime::now();
 
         assert!(a < b);
-        assert!(a.recorded_at() >= before - time::Duration::milliseconds(1));
+        assert!(a.recorded_at() >= before - Duration::from_millis(1));
         assert!(a.recorded_at() <= after);
     }
 

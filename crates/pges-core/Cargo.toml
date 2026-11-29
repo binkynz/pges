@@ -29,7 +29,6 @@ prost = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.154", optional = true }
 thiserror = "2"
-time = "0.3"
 tracing = { version = "0.1.41", default-features = false, features = ["std"], optional = true }
 tracing-opentelemetry = { version = "0.34.0", default-features = false, optional = true }
 uuid = { version = "1.26.1", features = ["serde", "v5", "v7"] }
