@@ -567,9 +567,6 @@ const PRUNE_BATCH: i64 = 10_000;
 /// waits for at most one such transaction.
 const FLOOR_BATCH: i64 = 1_000;
 
-/// SQLSTATE `deadlock_detected`.
-const DEADLOCK_DETECTED: &str = "40P01";
-
 /// A position past every log row, for a scan with no stop row.
 const END_OF_LOG: i64 = i64::MAX;
 
@@ -983,7 +980,7 @@ async fn forget_deleted(
 fn lock_conflict(error: &sqlx::Error) -> bool {
     matches!(
         error::sqlstate(error).as_deref(),
-        Some(admin::LOCK_NOT_AVAILABLE | DEADLOCK_DETECTED)
+        Some(admin::LOCK_NOT_AVAILABLE | error::DEADLOCK_DETECTED)
     )
 }
 
@@ -1156,8 +1153,7 @@ async fn detach_and_drop(
         .store(store)
         .ident(template::IdentPlaceholder::Parent, parent)
         .ident(template::IdentPlaceholder::Table, table);
-    let mut backoff = Duration::from_millis(50);
-    let mut attempt = 1;
+    let mut retry = admin::LockRetry::new();
 
     loop {
         let pending = statement::detach_pending::Query::fixed()
@@ -1178,14 +1174,7 @@ async fn detach_and_drop(
 
         match conn.execute(statement.clone()).await {
             Ok(_) => break,
-            Err(e)
-                if attempt < admin::DDL_ATTEMPTS
-                    && error::sqlstate(&e).as_deref() == Some(admin::LOCK_NOT_AVAILABLE) =>
-            {
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(2));
-                attempt += 1;
-            }
+            Err(e) if retry.retries(error::sqlstate(&e).as_deref()) => retry.pause().await,
             Err(e) => return Err(e),
         }
     }
