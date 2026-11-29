@@ -211,7 +211,7 @@ pub struct RawEvent {
     /// The stored schema version.
     pub schema_version: event::SchemaVersion,
     /// The codec output. It shares the commit's payload with the other events of the commit, so cloning it
-    /// or the event copies no data.
+    /// or the event copies no data; holding it keeps that payload in memory.
     pub data: Bytes,
 }
 

@@ -1271,8 +1271,8 @@ pub struct Lanes(NonZeroU16);             // 1..=32767; ONE, MAX, const fn new -
   backfill never fails on a horizon (a projection that needs them starts from snapshots), and events it kept
   below the horizon are read. If retention raises a start during a read, the page is read again. There is no API to delete a finished backfill's rows yet.
 
-`pges-subscribe` reads `categories` and `event_types` itself and interns category names (leaked once per
-process), because `pges-postgres` keeps its catalog private.
+`pges-subscribe` reads `categories` and `event_types` itself, parsing category names with
+`CategoryName::parse` (kept once per process), because `pges-postgres` keeps its catalog private.
 
 ## Sequencer
 
