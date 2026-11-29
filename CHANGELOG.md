@@ -60,6 +60,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   created by 0.1.x fails with `MigrateError::ChecksumMismatch` (`Store::open`: `OpenError::ChecksumMismatch`)
   for scope `pges`. Recreate it with 0.2.0. From 0.2.0 on, the 0001 migrations are frozen again.
 - `pges.migrations` has a `crate_version` column: the pges-postgres release that applied each migration.
+- The sequencer role's documented grants (docs/schema.md, Roles) are column-level: `UPDATE (last_position)`
+  on `pges.stores` and each store's `categories`, and `UPDATE (fence, lease_until, leader, halted, source,
+  source_token)` on `pges.sequencer` (`resequence` also `UPDATE (resequenced_from, resequenced_through)` on
+  `categories`), instead of `UPDATE` on the tables. Replace the table-level grants with these.
 
 ### Fixed
 
