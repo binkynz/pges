@@ -1024,6 +1024,26 @@ async fn a_run_interrupted_before_the_drop_is_finished_by_the_next() -> Result<(
 /// run drops the leaf.
 #[tokio::test]
 async fn a_stream_locked_by_a_writer_refuses_only_its_leaf() -> Result<()> {
+    a_lock_refuses_only_its_leaf(|job| {
+        sqlx::query("SELECT 1 FROM es.streams WHERE stream_id = $1 FOR NO KEY UPDATE").bind(job)
+    })
+    .await
+}
+
+/// The same for the category's row, which the horizon's transaction updates after the floors.
+#[tokio::test]
+async fn a_category_locked_by_a_writer_refuses_only_its_leaf() -> Result<()> {
+    a_lock_refuses_only_its_leaf(|_| {
+        sqlx::query("SELECT 1 FROM es.categories WHERE name = 'jobs' FOR NO KEY UPDATE")
+    })
+    .await
+}
+
+/// Holds the lock `lock` takes (given the jobs stream's id) while retention runs, then checks that only the
+/// jobs leaf is refused, and that the next run drops it.
+async fn a_lock_refuses_only_its_leaf(
+    lock: impl FnOnce(Uuid) -> sqlx::query::Query<'static, sqlx::Postgres, sqlx::postgres::PgArguments>,
+) -> Result<()> {
     let mut f = Fixture::new().await?;
     f.window(7 * DAY).await?;
     f.admin
@@ -1056,10 +1076,7 @@ async fn a_stream_locked_by_a_writer_refuses_only_its_leaf() -> Result<()> {
 
     // A unit of work on the stream, as long as the store allows.
     let mut writer = f.pool.begin().await?;
-    sqlx::query("SELECT 1 FROM es.streams WHERE stream_id = $1 FOR NO KEY UPDATE")
-        .bind(job.as_uuid())
-        .execute(&mut *writer)
-        .await?;
+    lock(job.as_uuid()).execute(&mut *writer).await?;
     let report = f.apply().await?;
     assert_eq!(
         refused(&report),
@@ -1110,9 +1127,9 @@ async fn wait_blocked(pool: &PgPool, pid: Option<i32>, holder: i32, what: &str) 
 }
 
 /// Retention raises floors in stream id order, the order `append_many` locks streams in, so the two never
-/// wait on each other in opposite orders. Here retention waits for the newest of the leaf's streams, held by
-/// another writer: it holds every other stream of the leaf by then. A batch on the oldest and the newest
-/// stream queues behind it, and once the writer ends, both finish.
+/// wait on each other in opposite orders. Here retention waits for the middle one of the leaf's streams, held
+/// by another writer: by then it holds every stream below it and none above it. A batch on the middle and
+/// the lowest stream queues behind it, and once the writer ends, both finish.
 #[tokio::test]
 async fn floors_are_raised_in_the_lock_order_of_append_many() -> Result<()> {
     let mut f = Fixture::new().await?;
@@ -1130,7 +1147,7 @@ async fn floors_are_raised_in_the_lock_order_of_append_many() -> Result<()> {
         streams.push(id);
     }
     streams.sort_by_key(|id| id.as_uuid());
-    let (first, last) = (streams[0], streams[streams.len() - 1]);
+    let (first, middle) = (streams[0], streams[streams.len() / 2]);
     let leaf = pges_postgres::sql::template::Values::new()
         .store(&STORE_NAME)
         .ident(
@@ -1145,7 +1162,7 @@ async fn floors_are_raised_in_the_lock_order_of_append_many() -> Result<()> {
         .await?;
     writer.execute("BEGIN").await?;
     sqlx::query("SELECT 1 FROM es.streams WHERE stream_id = $1 FOR UPDATE")
-        .bind(last.as_uuid())
+        .bind(middle.as_uuid())
         .execute(&mut writer)
         .await?;
 
@@ -1175,17 +1192,20 @@ async fn floors_are_raised_in_the_lock_order_of_append_many() -> Result<()> {
     .await?;
 
     let free: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT stream_id FROM es.streams WHERE stream_id = ANY($1) FOR NO KEY UPDATE SKIP LOCKED",
+        "SELECT stream_id FROM es.streams WHERE stream_id = ANY($1)
+         ORDER BY stream_id FOR NO KEY UPDATE SKIP LOCKED",
     )
-    .bind(
-        streams[..streams.len() - 1]
-            .iter()
-            .map(|id| id.as_uuid())
-            .collect::<Vec<_>>(),
-    )
+    .bind(streams.iter().map(|id| id.as_uuid()).collect::<Vec<_>>())
     .fetch_all(&f.pool)
     .await?;
-    assert!(free.is_empty(), "retention had not locked {free:?} yet");
+    let above: Vec<Uuid> = streams[streams.len() / 2 + 1..]
+        .iter()
+        .map(|id| id.as_uuid())
+        .collect();
+    assert_eq!(
+        free, above,
+        "retention must hold exactly the streams below the middle one"
+    );
 
     let batch = {
         let store = f.store.clone();
@@ -1193,7 +1213,7 @@ async fn floors_are_raised_in_the_lock_order_of_append_many() -> Result<()> {
             let events = [JobEvent::assigned()];
             store
                 .append_many([
-                    append::AppendEntry::new(last, version::ExpectedVersion::Any, &events),
+                    append::AppendEntry::new(middle, version::ExpectedVersion::Any, &events),
                     append::AppendEntry::new(first, version::ExpectedVersion::Any, &events),
                 ])
                 .await
