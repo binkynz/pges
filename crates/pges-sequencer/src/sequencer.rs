@@ -427,14 +427,16 @@ pub enum RunError {
 }
 
 impl RunError {
-    fn is_fatal(&self) -> bool {
+    /// Whether the sequencer retries after this error (showing [`Status::Recovering`]) instead of stopping:
+    /// database errors and the source's database and transient errors.
+    pub fn is_retried(&self) -> bool {
         match self {
-            Self::Database(_) => false,
-            Self::Source(error) => !matches!(
+            Self::Database(_) => true,
+            Self::Source(error) => matches!(
                 error,
                 source::SourceError::Database(_) | source::SourceError::Transient(_)
             ),
-            _ => true,
+            _ => false,
         }
     }
 }
@@ -533,7 +535,7 @@ async fn standby<S: source::Source>(
                 }
             },
             Ok(None) => {}
-            Err(error) if error.is_fatal() => return Err(error),
+            Err(error) if !error.is_retried() => return Err(error),
             Err(error) => ctx.watch.set_status(Status::Recovering(Arc::new(error))),
         }
 
@@ -610,7 +612,7 @@ async fn lead_term<S: source::Source>(
     loop {
         let error = match sequence(ctx, source, term, shutdown.as_mut()).await {
             Ok(ended) => return Ok(ended),
-            Err(error) if error.is_fatal() => {
+            Err(error) if !error.is_retried() => {
                 if let RunError::Source(source::SourceError::Halt(reason)) = &error {
                     record_halt(ctx, term, &reason.to_string()).await;
                 }
