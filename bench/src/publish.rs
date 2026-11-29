@@ -350,12 +350,45 @@ fn rows(record: &Value) -> Vec<[String; 7]> {
     latencies
 }
 
-/// The [`OTHER_RESULTS`] that `fields` has, as `name=value`; fractions get two decimals.
+/// Benchmarks whose every field the page shows: their main results are not latencies.
+const EVERY_FIELD: &[&str] = &["failover", "sync-replica"];
+
+/// The results of `fields` besides its case, throughput and latencies, as `name=value`; fractions get two
+/// decimals. Every field for [`EVERY_FIELD`] benchmarks (a nested object's as `object.field`), else the
+/// [`OTHER_RESULTS`] it has.
 fn other_results(fields: &Map<String, Value>) -> String {
-    OTHER_RESULTS
-        .iter()
-        .filter_map(|name| {
-            let text = match fields.get(*name)? {
+    let every = fields
+        .get("bench")
+        .and_then(Value::as_str)
+        .is_some_and(|bench| EVERY_FIELD.contains(&bench));
+    let mut shown: Vec<(String, &Value)> = Vec::new();
+    if every {
+        for (name, value) in fields {
+            match value {
+                Value::String(_) | Value::Null => {}
+                Value::Object(object) if object.contains_key("p50_us") => {}
+                Value::Object(object) if name != "variant" => {
+                    for (key, inner) in object {
+                        shown.push((format!("{name}.{key}"), inner));
+                    }
+                }
+                Value::Object(_) => {}
+                _ if CASE_NUMBERS.contains(&name.as_str()) => {}
+                _ => shown.push((name.clone(), value)),
+            }
+        }
+    } else {
+        for name in OTHER_RESULTS {
+            if let Some(value) = fields.get(*name) {
+                shown.push(((*name).to_owned(), value));
+            }
+        }
+    }
+
+    shown
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let text = match value {
                 Value::Null => return None,
                 Value::Number(number) if number.is_f64() => format!("{:.2}", number.as_f64()?),
                 other => scalar(other),
@@ -553,7 +586,7 @@ mod tests {
         );
         assert!(
             page.contains(
-                "| stop=crash, target=sequencer, source=logical | lag | 1000 appended events/s | 0.90 | 11000.00 | 12500.00 | takeover_seconds=10.51 |"
+                "| stop=crash, target=sequencer, source=logical | lag | 1000 appended events/s | 0.90 | 11000.00 | 12500.00 | appended_events_per_s=1000.00, takeover_seconds=10.51 |"
             ),
             "{page}"
         );

@@ -23,6 +23,7 @@ pges = { path = "../crates/pges", features = ["derive", "subscribe", "sequencer"
 pges-testing = { path = "../crates/pges-testing" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.140"
+sha2 = "0.10.9"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid"] }
 tokio = { version = "1.44", features = ["macros", "rt-multi-thread", "sync", "time"] }
 url = "2.5"

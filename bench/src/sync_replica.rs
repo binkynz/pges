@@ -39,6 +39,10 @@ pub struct Args {
     /// Modes to compare, comma-separated, in this order.
     #[arg(long, value_enum, value_delimiter = ',', default_value = "async,sync")]
     pub modes: Vec<Mode>,
+    /// Rounds over the modes. Every second round runs them in reverse order, so neither mode always
+    /// comes first.
+    #[arg(long, default_value_t = 2)]
+    pub rounds: u32,
     /// Sources to compare, comma-separated.
     #[arg(long, value_enum, value_delimiter = ',', default_value = "logical")]
     pub sources: Vec<sequencer::Source>,
@@ -109,6 +113,7 @@ pub async fn run(server: &database::Server, args: &Args) -> Result<report::Repor
     let mut report = report::Report::new(
         "sync-replica",
         &[
+            "round",
             "mode",
             "source",
             "payload B",
@@ -137,28 +142,52 @@ async fn measure_modes(
     args: &Args,
     report: &mut report::Report,
 ) -> Result<()> {
-    for mode in &args.modes {
-        let standby = set_mode(admin, *mode).await?;
-        let failover = match mode {
-            Mode::Async => logical::SlotFailover::Keep,
-            Mode::Sync => {
-                logical::SlotFailover::Set(pges::replication::connection::Failover::Enabled)
-            }
-        };
-        for payload in &args.payloads {
-            for source in &args.sources {
-                let sequencer_args = sequencer_args(args, *source, *payload);
-                // Each measurement starts right after a checkpoint, so the full-page images that follow one
-                // weigh on every mode alike.
-                admin.execute(sql::statement::CHECKPOINT.sql()).await?;
-                let scratch = server.scratch().await?;
-                let result =
-                    sequencer::measure_pair(&scratch, *source, *payload, &sequencer_args, failover)
-                        .await;
-                scratch.cleanup().await?;
-                let measured = result?;
-                push(report, args, *mode, &standby, *source, *payload, &measured);
-            }
+    for round in 1..=args.rounds {
+        let mut modes = args.modes.clone();
+        if round % 2 == 0 {
+            modes.reverse();
+        }
+        for mode in modes {
+            measure_mode(server, admin, args, report, Run { round, mode }).await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// One mode in one round.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    round: u32,
+    mode: Mode,
+}
+
+async fn measure_mode(
+    server: &database::Server,
+    admin: &mut PgConnection,
+    args: &Args,
+    report: &mut report::Report,
+    run: Run,
+) -> Result<()> {
+    let mode = run.mode;
+    let standby = set_mode(admin, mode).await?;
+    let failover = match mode {
+        Mode::Async => logical::SlotFailover::Keep,
+        Mode::Sync => logical::SlotFailover::Set(pges::replication::connection::Failover::Enabled),
+    };
+    for payload in &args.payloads {
+        for source in &args.sources {
+            let sequencer_args = sequencer_args(args, *source, *payload);
+            // Each measurement starts right after a checkpoint, so the full-page images that follow one
+            // weigh on every mode alike.
+            admin.execute(sql::statement::CHECKPOINT.sql()).await?;
+            let scratch = server.scratch().await?;
+            let result =
+                sequencer::measure_pair(&scratch, *source, *payload, &sequencer_args, failover)
+                    .await;
+            scratch.cleanup().await?;
+            let measured = result?;
+            push(report, args, run, &standby, *source, *payload, &measured);
         }
     }
 
@@ -176,12 +205,13 @@ struct Standby {
 fn push(
     report: &mut report::Report,
     args: &Args,
-    mode: Mode,
+    run: Run,
     standby: &Standby,
     source: sequencer::Source,
     payload: usize,
     measured: &sequencer::Measured,
 ) {
+    let mode = run.mode;
     let mode_name = label(mode);
     let source_name = sequencer::label(source);
     let append = measured.load.latency.summary();
@@ -192,6 +222,7 @@ fn push(
     let record = json!({
         "bench": "sync-replica",
         "mode": mode_name,
+        "round": run.round,
         "source": source_name,
         "payload_bytes": payload,
         "concurrency": args.concurrency,
@@ -223,6 +254,7 @@ fn push(
     report.push(
         record,
         vec![
+            run.round.to_string(),
             mode_name,
             source_name,
             payload.to_string(),

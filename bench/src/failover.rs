@@ -16,8 +16,8 @@
 //!   handler writes a row per event to `bench_handled`: in the batch's transaction for `run-pg`, after it
 //!   for `run`. Missing events are appended ones with no row; duplicates are rows beyond one per event. The
 //!   lag of an event is the time from its append returning to its first delivery whose row committed. The
-//!   handling gap is the longest time between two such deliveries. With shards, the second instance keeps
-//!   delivering its own, so only the lag of the events appended after the stop shows the handover.
+//!   handling gap is the longest time between two such deliveries. With shards, the first delivery and
+//!   the gap count only the events of the shards the first instance held at the stop.
 //!
 //! Every lag is reported for all events, and for the events appended after the stop.
 
@@ -209,10 +209,10 @@ struct Measured {
     /// From the stop until the other holds what the stopped one held.
     takeover: Duration,
     /// Sequencer: from the stop until the new leader announced a position it logged. Subscription: from
-    /// the stop until the other instance first delivered an event; `None` with shards.
+    /// the stop until the other instance first delivered an event of a shard that changed hands.
     first_new: Option<Duration>,
     /// The longest time with no delivery (subscription) or no announcement (sequencer) between two.
-    /// Subscription: `None` with shards, as the second instance's own shards fill the gap.
+    /// Subscription: only the events of the shards that changed hands.
     gap: Option<Duration>,
     /// The lag of every event, and of those appended after the stop.
     lag: measure::Latency,
@@ -537,6 +537,14 @@ async fn measure_takeover(
             Instant::now()
         })
     };
+    // The shards that change hands: all of them without sharding, else those the first instance holds.
+    let moving: HashSet<u16> = first
+        .status
+        .borrow()
+        .shards
+        .iter()
+        .map(|shard| shard.get())
+        .collect();
     let stopped_at = Instant::now();
     first.stop_now(stop).await?;
     let stopping = stopped_at.elapsed();
@@ -589,20 +597,20 @@ async fn measure_takeover(
             }
         }
         for record in last.values() {
-            deliveries.push(record.at);
+            let moved = shards.get() == 1 || moving.contains(&shard_of(record.stream_id, shards));
+            if moved {
+                deliveries.push(record.at);
+            }
             delivered
                 .entry(record.commit_id)
                 .and_modify(|at| *at = (*at).min(record.at))
                 .or_insert(record.at);
-            if instance.number == second.number && record.at >= stopped_at {
+            if moved && instance.number == second.number && record.at >= stopped_at {
                 first_new = Some(first_new.map_or(record.at, |at: Instant| at.min(record.at)));
             }
         }
     }
     deliveries.sort();
-    // With shards, the second instance keeps delivering its own shards through the handover, so neither
-    // measure shows it; the lag of the events appended after the stop does.
-    let sharded = shards.get() > 1;
 
     let mut lag = measure::Latency::new()?;
     let mut lag_after_stop = measure::Latency::new()?;
@@ -623,10 +631,8 @@ async fn measure_takeover(
         load,
         stopping,
         takeover: took_over_at.saturating_duration_since(stopped_at),
-        first_new: first_new
-            .filter(|_| !sharded)
-            .map(|at| at.saturating_duration_since(stopped_at)),
-        gap: (!sharded).then(|| longest_gap(&deliveries)),
+        first_new: first_new.map(|at| at.saturating_duration_since(stopped_at)),
+        gap: Some(longest_gap(&deliveries)),
         lag,
         lag_after_stop,
         missing: Some(missing),
@@ -815,6 +821,7 @@ type Delivered = Arc<Mutex<Vec<Received>>>;
 #[derive(Debug, Clone, Copy)]
 struct Received {
     commit_id: Uuid,
+    stream_id: Uuid,
     position: i64,
     at: Instant,
 }
@@ -947,7 +954,11 @@ impl Recorder {
             };
             let position = event.position.to_i64();
             positions.push(position);
-            seen.push((event.commit_id.as_uuid(), position));
+            seen.push((
+                event.commit_id.as_uuid(),
+                event.stream_id.as_uuid(),
+                position,
+            ));
         }
         self.record
             .bind(sql::statement::record_handled::Params {
@@ -961,11 +972,15 @@ impl Recorder {
         self.delivered
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .extend(seen.into_iter().map(|(commit_id, position)| Received {
-                commit_id,
-                position,
-                at,
-            }));
+            .extend(
+                seen.into_iter()
+                    .map(|(commit_id, stream_id, position)| Received {
+                        commit_id,
+                        stream_id,
+                        position,
+                        at,
+                    }),
+            );
 
         Ok(())
     }
@@ -1076,6 +1091,19 @@ fn first_at(timeline: &[(Instant, u64)], position: u64) -> Option<Instant> {
     let index = timeline.partition_point(|(_, high_water)| *high_water < position);
 
     timeline.get(index).map(|(at, _)| *at)
+}
+
+/// The shard of a stream, as pges-subscribe assigns it: the first 8 bytes of the SHA-256 of the id's 16
+/// bytes, big-endian, without the sign bit, modulo the number of shards.
+fn shard_of(stream_id: Uuid, shards: subscription::Shards) -> u16 {
+    use sha2::Digest as _;
+
+    let digest = sha2::Sha256::digest(stream_id.as_bytes());
+    let mut first = [0_u8; 8];
+    first.copy_from_slice(&digest[..8]);
+    let hash = u64::from_be_bytes(first) & (i64::MAX as u64);
+
+    u16::try_from(hash % u64::from(shards.get())).unwrap_or(0)
 }
 
 /// The longest time between two consecutive instants of `sorted`.

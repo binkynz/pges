@@ -512,6 +512,11 @@ async fn failover_of_a_subscription_runs() {
         );
         assert!(number(record, "takeover_seconds") < 2.0, "{record}");
         assert_eq!(number(record, "recovering"), 0.0, "{record}");
+        // A crash leaves the moved shards' events undelivered until the 1 s lease lapses.
+        if record["stop"] == "crash" {
+            assert!(number(record, "gap_seconds") > 0.5, "{record}");
+            assert!(number(record, "first_new_seconds") > 0.5, "{record}");
+        }
     }
 }
 
@@ -547,6 +552,8 @@ async fn sync_replica_runs() {
         "sync-replica",
         "--standby-host",
         "same-host",
+        "--rounds",
+        "1",
         "--rate",
         "200",
         "--concurrency",
