@@ -246,8 +246,14 @@ pub fn run<'a>(
 /// bounds the whole run.
 ///
 /// Run it as the owner of the schema `pges`, as [`run_shared`] requires, before a release that needs the new
-/// schema starts. It stops at the first scope that fails; the scopes migrated before stay migrated, and
-/// running it again continues. [`status`] shows where each scope stands.
+/// schema starts; another role fails with [`MigrateError::SharedSchemaNotOwned`] before anything changes. It
+/// stops at the first scope that fails; the scopes migrated before stay migrated, and running it again
+/// continues. [`status`] shows where each scope stands.
+///
+/// It migrates every store as the same role. A store migration creates and alters that store's objects, so
+/// the role must own them as well: a store another role created, whose schema it may not create in or whose
+/// tables it does not own, fails with [`MigrateError::Failed`] (SQLSTATE 42501) when it has a migration to
+/// apply. Migrate such a store with [`run_store`] as its owner first; `run_all` then finds it current.
 ///
 /// Run it on a connection outside a transaction, as [`run`].
 pub fn run_all(
