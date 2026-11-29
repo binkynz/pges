@@ -2,7 +2,7 @@
 
 use pges_core::{category, position};
 
-use crate::{read, sql, subscription};
+use crate::{read, sql, sqlstate, subscription};
 
 use super::{ctx, setup};
 
@@ -194,18 +194,11 @@ pub(super) async fn prepare(
         Ok(_) => {}
         // Another instance created the subscription at the same moment; the definitions are compared when
         // a lease is taken.
-        Err(error) if is_unique_violation(&error) => {}
+        Err(error) if sqlstate::is(&error, sqlstate::UNIQUE_VIOLATION) => {}
         Err(error) => return Err(error.into()),
     }
 
     Ok((reader, requested))
-}
-
-pub(super) fn is_unique_violation(error: &sqlx::Error) -> bool {
-    error
-        .as_database_error()
-        .and_then(|error| error.code())
-        .is_some_and(|code| code == "23505")
 }
 
 #[cfg(test)]

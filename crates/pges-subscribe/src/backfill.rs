@@ -101,7 +101,7 @@ use sqlx::{Connection, PgPool};
 use pges_core::{category, event, frame, non_empty, position, stream};
 use pges_postgres::store;
 
-use crate::{batch, handler, read, sql, sql::statement, subscription};
+use crate::{batch, handler, read, sql, sql::statement, sqlstate, subscription};
 
 /// Configures a backfill. Choose its categories first ([`Builder::category`], [`Builder::categories_of`] or
 /// [`Builder::categories`]); only then can it run, with [`Builder::run_pg`]. The type parameter tracks that
@@ -878,10 +878,7 @@ const LANE_KEEPALIVE: subscription::lease::Keepalive =
     subscription::lease::Keepalive::for_lease(subscription::DEFAULT_LEASE.get());
 
 fn is_serialization_failure(error: &sqlx::Error) -> bool {
-    error
-        .as_database_error()
-        .and_then(|error| error.code())
-        .is_some_and(|code| code == "40001")
+    sqlstate::is(error, sqlstate::SERIALIZATION_FAILURE)
 }
 
 /// The lane of a stream: its id modulo the lane count. Stored cursors depend on it, so it never changes.
