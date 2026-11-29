@@ -1,5 +1,5 @@
-//! Spike 2 (throughput and lag) and spike 5 (the outbox against logical): the sequencer under sustained
-//! load with each source, at payload sizes below and above the TOAST threshold.
+//! Sequencer throughput and lag under sustained load, with the outbox and the logical source, at payload sizes
+//! below and above the TOAST threshold.
 //!
 //! Each (source, payload) pair runs in a scratch database of its own, in two phases:
 //!

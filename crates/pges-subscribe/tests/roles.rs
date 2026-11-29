@@ -1,5 +1,5 @@
-//! The roles of schema.md (Roles) with exactly the privileges it lists: a non-superuser owner migrates and
-//! administers, a writer appends, reads and deletes a stream, a sequencer sequences (outbox source, or the
+//! The roles of docs/operations.md (Roles and grants) with exactly the privileges it lists: a non-superuser owner
+//! migrates and administers, a writer appends, reads and deletes a stream, a sequencer sequences (outbox source, or the
 //! logical source from a slot it bootstraps), and a reader runs a subscription.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -129,7 +129,7 @@ async fn scenario(
         .await
         .context("owner opens and creates the store")?;
 
-    // schema.md, Roles: the grants, as the owner gives them.
+    // docs/operations.md, Roles and grants: the grants, as the owner gives them.
     owner_pool
         .execute(sqlx::AssertSqlSafe(grants(
             outbox, owner, writer, reader, sequencer,
@@ -296,8 +296,8 @@ async fn sequencer_cannot_change_what_it_does_not_write(sequencer_url: &str) -> 
     Ok(())
 }
 
-/// schema.md, Roles, as written: each role's grants, the grants for category partitions created later, and
-/// the grants that depend on the source.
+/// docs/operations.md, Roles and grants, as written: each role's grants, the grants for category partitions created
+/// later, and the grants that depend on the source.
 fn grants(
     outbox: store::Outbox,
     owner: &str,

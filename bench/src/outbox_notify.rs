@@ -1,5 +1,5 @@
-//! Spike 5, the NOTIFY commit lock: append throughput of an outbox store against a store without the outbox
-//! as concurrency grows.
+//! The outbox NOTIFY commit lock: append throughput of an outbox store against a store without the outbox as
+//! concurrency grows.
 //!
 //! Every append to an outbox store inserts into `pending` and sends `NOTIFY pges__outbox` from a trigger.
 //! PostgreSQL serialises notifying commits through one server-wide lock held across the commit's WAL flush,

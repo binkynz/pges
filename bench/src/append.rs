@@ -1,5 +1,5 @@
-//! Spike 1: append throughput and latency, one hot stream against many streams, single appends against
-//! batches, and the WAL each event costs, with the full-page-image share.
+//! Append throughput and latency, one hot stream against many streams, single appends against batches, and the WAL each
+//! event costs, with the full-page-image share.
 //!
 //! Each scenario runs in a scratch database of its own. The many-stream scenarios first write one event to
 //! every stream, so the measured appends update existing streams. No sequencer runs.

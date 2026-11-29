@@ -1,4 +1,4 @@
-//! Spike 3, the rest: reads of `log ⋈ commits` as a category's live time leaves grow.
+//! Reads of `log ⋈ commits` as a category's live time leaves grow.
 //!
 //! For each `--leaves` count, a scratch database gets one category with that many daily leaves and
 //! `--events` single-event commits spread evenly over them, in commit id order, with log rows for each

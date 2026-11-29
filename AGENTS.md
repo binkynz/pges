@@ -1,10 +1,11 @@
 # pges
 
 Guide for contributors and coding agents working on pges, an event store on PostgreSQL 18+ published on
-crates.io. The design is in `docs/`: `design.md` (architecture and decisions), `schema.md` (tables, and the
-design of each statement; it points at the SQL files), `api.md` (crates, features, Rust API, versioning),
-`testing.md`. Read the relevant one before changing behaviour, and update it in the same change. Record design
-decisions in `design.md` ("Decided").
+crates.io. The docs are in `docs/`: `concepts.md` (the model and a glossary), `operations.md` (deployment,
+settings, runbooks, upgrading), `schema.md` (tables, migrations, partitions; it indexes the SQL files),
+`testing.md`, and `decisions/` (ADRs). The API reference is the rustdoc on docs.rs. Read the relevant one before
+changing behaviour, and update it in the same change. Record each design decision as a new ADR in
+`docs/decisions/` (see its README).
 
 ## Contributing
 
@@ -102,8 +103,8 @@ Types are self-descriptive. If a type needs a comment to explain what it is, ren
 
 ## SQL
 
-- Each crate's `sql/<group>/<name>.sql` files are the source of truth for its statements; `docs/schema.md`
-  points at them and explains the design, and changes with them. Every statement is in the crate's registry
+- Each crate's `sql/<group>/<name>.sql` files are the source of truth for its statements, and each file's
+  header explains its design; `docs/schema.md` indexes them by group. Every statement is in the crate's registry
   (`sql::statement::ALL`, in a `#[doc(hidden)] pub mod sql`), and the crate's `tests/statement.rs` checks it
   against PostgreSQL 18 with `pges_testing::statement`.
 - No `sqlx::query*` or `execute` with a literal, a `format!` or a `const` holding SQL outside tests
@@ -273,7 +274,7 @@ the same.
 Transactions begin with sqlx (`pool.begin()`, `Connection::begin` on a pooled connection): since 0.9.1 a begin
 dropped at any point queues its `ROLLBACK`. Never begin a savepoint (a begin on a connection already in a
 transaction): sqlx 0.9.1 still rolls back the whole outer transaction when a savepoint begin is dropped in
-flight or fails, and the outer `commit` then does nothing (design.md, Decided, sqlx 0.9.1). Users may begin
+flight or fails, and the outer `commit` then does nothing (see `docs/decisions/0001-sqlx.md`). Users may begin
 them on connections we hand out; before ending such a transaction, check `Connection::is_in_transaction`
 as `deliver_pg` and `unit_of_work::Work` do.
 
@@ -321,7 +322,18 @@ Releasing (maintainers):
 
 ## Writing
 
-Docs and comments use short, plain sentences. Don't name companies or private projects anywhere in the repository.
+1. One fact, one home. Link to it; do not restate it. Rustdoc holds API behaviour, SQL headers hold
+   statement design, and `docs/operations.md` holds settings and runbooks.
+2. Sentences of 25 words or fewer. One idea per sentence. At most one parenthetical per paragraph.
+3. Say the rule first; give the reason in one sentence if the reader needs it. No derivations.
+4. No dates, "review", "before/now/no longer", "first version", or "Rejected:" outside `docs/decisions/`.
+5. No benchmark numbers outside `bench/` and ADRs. Operator sizing figures go in `docs/operations.md` with
+   the setting they size.
+6. Edge cases belong in the item's `# Errors` section, as a list, not in the summary paragraph.
+7. Define a term before using it, or link to the glossary (`docs/concepts.md#glossary`).
+8. CHANGELOG lines describe the user-visible effect in one sentence.
+
+Use plain words and the active voice. Don't name companies or private projects anywhere in the repository.
 
 ## Crate layout
 
@@ -353,17 +365,13 @@ crates/
                      test certificates (tls::Pki, feature tls)
 examples/            pges-examples (publish = false): runnable examples
                      (cargo run -p pges-examples --example <name>), run by cargo test through tests/run.rs
-bench/               pges-bench (publish = false): benchmarks for design.md's spikes
+bench/               pges-bench (publish = false): benchmarks (see bench/README.md)
                      (cargo run -p pges-bench --release --
                      <append|sequencer|outbox-notify|read|partitions|wake|scale|server>);
                      tests/smoke.rs runs each for about a second under cargo test
-docs/                design, schema, api, testing
+docs/                concepts, operations, schema, testing, decisions/ (ADRs)
 README.md            workspace README; each crate also has one
 ```
 
-Planned, not yet created:
-
-```text
-crates/
-  pges-relay/        subscribers that forward to brokers
-```
+Forwarding to brokers (a relay crate) is not built; it is tracked in
+[issue #91](https://github.com/binkynz/pges/issues/91).

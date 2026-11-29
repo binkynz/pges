@@ -2,7 +2,7 @@ name: stress
 
 # Runs the concurrency tests in .github/stress/tests.txt over and over against a server with few CPUs, to find
 # races that one run in ci.yml rarely hits, and the invariants test with random seeds and longer cases. Not a
-# required check. docs/testing.md (Stress) describes it.
+# required check. docs/testing.md (Stress and nightly runs) describes it.
 on:
   schedule:
     - cron: "17 3 * * *"
