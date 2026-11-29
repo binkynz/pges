@@ -60,6 +60,8 @@ const API_PORT: u16 = 18474;
 /// How long the container may take to answer its API after it starts.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const READY_POLL: Duration = Duration::from_millis(50);
+/// How long one API request may take; the server answers at once, so a longer wait means it is stuck.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 static SERVER: OnceCell<Api> = OnceCell::const_new();
 
@@ -204,6 +206,7 @@ pub struct ToxicName(String);
 
 /// Which way the bytes a [`Toxic`] acts on go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Stream {
     /// From the client to the server.
     Upstream,
@@ -344,23 +347,29 @@ impl Api {
         body: Option<serde_json::Value>,
     ) -> Result<serde_json::Value> {
         let body = body.map(|b| b.to_string()).unwrap_or_default();
-        let mut stream = TcpStream::connect(self.addr)
+        let exchange = async {
+            let mut stream = TcpStream::connect(self.addr)
+                .await
+                .context("connecting to the Toxiproxy API")?;
+            stream
+                .write_all(http_request(method, path, &body).as_bytes())
+                .await?;
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await?;
+            anyhow::Ok(response)
+        };
+        let response = tokio::time::timeout(REQUEST_TIMEOUT, exchange)
             .await
-            .context("connecting to the Toxiproxy API")?;
-        stream
-            .write_all(http_request(method, path, &body).as_bytes())
-            .await?;
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).await?;
+            .with_context(|| format!("{method} {path}: no answer from the Toxiproxy API"))??;
 
         parse_response(method, path, &response)
     }
 
     /// [`Api::request`] without a body, blocking, for `Drop`.
     fn request_blocking(&self, method: &str, path: &str) -> Result<serde_json::Value> {
-        let mut stream = std::net::TcpStream::connect_timeout(&self.addr, READY_TIMEOUT)
+        let mut stream = std::net::TcpStream::connect_timeout(&self.addr, REQUEST_TIMEOUT)
             .context("connecting to the Toxiproxy API")?;
-        stream.set_read_timeout(Some(READY_TIMEOUT))?;
+        stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
         stream.write_all(http_request(method, path, "").as_bytes())?;
         let mut response = Vec::new();
         stream.read_to_end(&mut response)?;
