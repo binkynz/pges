@@ -32,12 +32,11 @@ impl Store {
     /// [`migrate::MigrateError::LockTimeout`] when other sessions hold the migration lock for longer than its
     /// [`lock_wait`](migrate::MigrateConfig::lock_wait). Then it checks that the shared `pges` schema and the store schema (and, for a store with the outbox, its
     /// outbox scope `<store>.outbox`) are at the version this crate needs and that their applied migrations
-    /// match the embedded ones, reads the store's `outbox` and `dcb` flags, lists the partitions of
+    /// match the embedded ones, reads the store's `outbox` flag, lists the partitions of
     /// `streams` so each append can name its stream's partition (with [`AppendRouting::Auto`], the
     /// default), and loads the ids of its categories and event types.
     ///
-    /// Fails with [`OpenError::StoreNotFound`] for a store that does not exist (and is not created), with
-    /// [`OpenError::StoreRequiresFeature`] for a store that needs a feature this build lacks, and with
+    /// Fails with [`OpenError::StoreNotFound`] for a store that does not exist (and is not created), and with
     /// [`OpenError::ClockSkewAboveStore`] if [`StoreConfig::max_clock_skew`] is set larger than the store's
     /// own.
     pub async fn open(pool: PgPool, config: StoreConfig) -> Result<Self, OpenError> {
@@ -74,7 +73,6 @@ impl Store {
         let Some(sql::statement::open_store::Row {
             store_id,
             outbox,
-            dcb,
             max_clock_skew: recorded_skew,
             skew_fits,
         }) = row
@@ -92,11 +90,6 @@ impl Store {
                 configured,
                 store: duration(recorded_skew),
             });
-        }
-        if dcb {
-            // DCB appends (tag_heads, commit_tags) are not implemented; a writer that skipped them would
-            // break the store's consistency boundaries.
-            return Err(OpenError::StoreRequiresFeature("dcb"));
         }
 
         if outbox {
@@ -578,9 +571,6 @@ pub enum OpenError {
         /// The store's recorded value.
         store: Duration,
     },
-    /// The store uses a feature this build of the crate lacks, such as `dcb`.
-    #[error("store requires the {0} feature, which this build lacks")]
-    StoreRequiresFeature(&'static str),
     /// Applying migrations failed.
     #[error(transparent)]
     Migrate(#[from] migrate::MigrateError),

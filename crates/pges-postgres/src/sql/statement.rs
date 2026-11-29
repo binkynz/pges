@@ -413,7 +413,6 @@ crate::typed_query! {
         row {
             store_id: i32,
             outbox: bool,
-            dcb: bool,
             max_clock_skew: PgInterval,
             skew_fits: bool as "?column?",
         },

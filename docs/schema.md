@@ -1,7 +1,7 @@
 # pges — schema
 
 The DDL lives in `crates/pges-postgres/migrations/` (`pges/` for the shared schema, `store/` for each store,
-with the `opt_outbox.sql` and `opt_dcb.sql` option scripts). This document explains the names, the column
+with the `opt_outbox.sql` option script). This document explains the names, the column
 order, the queries the crate runs and how partitions are maintained.
 
 ## Naming
@@ -92,7 +92,7 @@ types travel inside the payload frame instead, and subscribers filter after deco
 |---|---|---|---|
 | `pges.migrations` | migration runner | one row per applied migration per scope | checksums detect edited migrations; `crate_version` is the pges-postgres release that applied each |
 | `pges.scopes` | migration runner | one row per scope | `schema_version`, `min_compatible` |
-| `pges.stores` | runner, sequencer, admin | one row per store | coarse store high-water mark, `outbox` and `dcb` flags, default retention for new categories (`retention`, `retain_for`), writer limits `max_clock_skew` and `max_txn_age` (recorded at creation, only raised, by `Admin::set_writer_limits`; Writer limits); all stores of a database share one `outbox` value (Migrations) |
+| `pges.stores` | runner, sequencer, admin | one row per store | coarse store high-water mark, `outbox` flag, default retention for new categories (`retention`, `retain_for`), writer limits `max_clock_skew` and `max_txn_age` (recorded at creation, only raised, by `Admin::set_writer_limits`; Writer limits); all stores of a database share one `outbox` value (Migrations) |
 | `pges.sequencer` | sequencer, resequence | single row | lease, fence, `source_token`, `halted` (cleared by `pges-sequencer resequence`) |
 | `categories` | admin, sequencer, resequence | one row per category | coarse category high-water mark, retention policy, horizon and start position, partition bucket, the positions resequence gave the category (`resequenced_from`, `resequenced_through`; 0, 0: none) |
 | `event_types` | crate, outside the caller's transaction | one row per type name | ids cached by the client after commit |
@@ -105,7 +105,6 @@ types travel inside the payload frame instead, and subscribers filter after deco
 | `subscriptions` | subscribers | one row per shard (one, shard 0, for an unsharded subscription) | cursor, lease, fence, definition (categories, number of shards), `skip_through` (`Start::Retained`: the greater of the head and the highest horizon at creation; 0 otherwise); rows with `shard >= shards` are retired |
 | `subscription_members` | sharded subscriptions | one row per running instance | liveness, for each instance's fair share of the shards |
 | `backfills` | backfills (`pges-subscribe`) | one row per lane of a backfill | lane cursor, end, lane count, categories |
-| `tag_heads`, `commit_tags` | append path | DCB stores only | |
 
 `stream_partitions` is a store-creation parameter (`StoreDefinition::stream_partitions`, default 64). It is
 fixed for the life of the store. 64 suits up to about 1B streams (about 2.9 GB of heap and primary key per
@@ -208,9 +207,6 @@ own statements in `crates/pges-postgres/sql/migrate/`.
   the store, and the runner records it in `pges.migrations` with its checksum. `migrate::run_store` checks
   and completes the outbox scope of a store that has one, as it does the store's own; a store created
   without the outbox has none and never gets one. A later outbox migration is `migrate::OUTBOX`'s next entry.
-- `opt_dcb.sql` is applied by no public path, only by a test: DCB is not a public option. It is not recorded
-  in `pges.migrations`, and it is not frozen (below); `pges.stores.dcb` records it, and `Store::open` refuses
-  such a store.
 - `Store::open` checks the version, `min_compatible` and checksums of the shared scope, the store's and,
   for a store with the outbox, its outbox scope. A scope that is behind fails with `SchemaBehind` unless
   auto-migrate is enabled, an edited migration with `ChecksumMismatch` (naming the scope, `<store>.outbox`
@@ -237,8 +233,7 @@ own statements in `crates/pges-postgres/sql/migrate/`.
   `opt_outbox.sql` (outbox migration 1), are never edited again: every schema change after 0.2.0 is a new
   migration (`0002_...`, or the next outbox migration), applied by the runner on top of the existing one. An
   edited migration would fail every existing database with `ChecksumMismatch`; `crates/pges-postgres/tests/released.rs`
-  pins each released checksum. `opt_dcb.sql` is not frozen: no release applies it, and DCB will get its own
-  versioned scope (`<store>.dcb`) when it ships.
+  pins each released checksum.
   0.1.x was a preview: 0.2.0 replaced its shared 0001 (`pges.migrations.crate_version`), so a database
   created by 0.1.x fails with `ChecksumMismatch` for scope `pges` and must be recreated; there is no upgrade
   path. Unreleased builds edit 0001 in place too, with the same effect. Test templates are keyed by the
@@ -498,7 +493,6 @@ partition has left, so the condition can be alerted on before appends fail.
 
 - Outbox stores (`pges.stores.outbox`, read at `Store::open`) add one more CTE step, the `pending` insert
   from the commits insert's `RETURNING` (`crates/pges-postgres/sql/append/commit_outbox.sql`).
-- DCB stores (`pges.stores.dcb`) add the `tag_heads` and `commit_tags` steps.
 
 **Several streams (`append_many`).** The same shape over arrays, with the existing streams locked first and
 the input sorted by `stream_id`: `crates/pges-postgres/sql/append/many_head.sql`, completed by
@@ -1827,6 +1821,6 @@ ran `migrate::run_shared`: `run_shared`, and so `migrate::run`, refuses a `pges`
 | Role | Needs |
 |---|---|
 | owner | owns `pges` and store schemas (migrations refuse a `pges` schema whose owner is not `current_user`: a login role that inherits from a NOLOGIN owner runs `SET ROLE <owner>` before migrating) and, for the logical source, the publication `pges` (or inherits from its owner); runs migrations, maintenance, `apply_retention`, `prune_log` and `set_writer_limits` (DDL, `VACUUM`, `UPDATE` on `pges.stores`; `pg_db_role_setting` is readable by PUBLIC). The one-source-kind trigger runs as the inserting role and locks the `pges` row of `pges.scopes`, so a store creator that does not own `pges` needs `UPDATE` on `pges.scopes`, which recording its migrations needs anyway |
-| writer | `INSERT`, `UPDATE` on `streams` (`UPDATE` also covers the `SELECT … FOR UPDATE` taken before a rerun with a new commit id); `INSERT` on `commits`, `pending`, `event_types`, `commit_tags`, `tag_heads`; `UPDATE` on `tag_heads`, `snapshots`; `INSERT` on `snapshots`; `DELETE` on `commits` and `snapshots` and `INSERT` on `deleted_commits` (`delete_stream`); `SELECT` on all, and on `pges.stores`, `pges.scopes` and `pges.migrations` (`Store::open` reads the writer limits and checks the schema versions and migration checksums); `EXECUTE` on `pges.check_commit_id`. The outbox trigger's `pg_notify` needs nothing extra (PUBLIC). Set `transaction_timeout` and `idle_in_transaction_session_timeout` on the role, at most the store's `max_txn_age` |
+| writer | `INSERT`, `UPDATE` on `streams` (`UPDATE` also covers the `SELECT … FOR UPDATE` taken before a rerun with a new commit id); `INSERT` on `commits`, `pending`, `event_types`; `UPDATE` on `snapshots`; `INSERT` on `snapshots`; `DELETE` on `commits` and `snapshots` and `INSERT` on `deleted_commits` (`delete_stream`); `SELECT` on all, and on `pges.stores`, `pges.scopes` and `pges.migrations` (`Store::open` reads the writer limits and checks the schema versions and migration checksums); `EXECUTE` on `pges.check_commit_id`. The outbox trigger's `pg_notify` needs nothing extra (PUBLIC). Set `transaction_timeout` and `idle_in_transaction_session_timeout` on the role, at most the store's `max_txn_age` |
 | reader | `SELECT` on store tables and on `pges.stores`, `pges.scopes` and `pges.migrations` (`Store::open` checks the schema versions and migration checksums; taking and renewing leases checks the schema versions); `SELECT`, `INSERT`, `UPDATE` on `subscriptions` and `backfills`; `SELECT`, `INSERT`, `UPDATE`, `DELETE` on `subscription_members` (the heartbeat deletes lapsed members, and leaving deletes the instance's own row). Replica reads need nothing more: `pg_current_wal_insert_lsn()`, `pg_last_wal_replay_lsn()`, `pg_is_in_recovery()`, `current_setting` and `pg_settings` are available to PUBLIC; the replica pool's role needs `SELECT` on the store tables |
 | sequencer | `REPLICATION` (logical source only); `SELECT` on `pges.sequencer`, `pges.scopes` (taking and renewing the lease checks the schema versions), `pges.stores`, `categories`, `pending`, `log`; `INSERT` on `log`; `UPDATE` on the columns it writes, and no others: `pges.sequencer (fence, lease_until, leader, halted, source, source_token)`, `pges.stores (last_position)`, `categories (last_position)` (a table-level `UPDATE` would also let it change a store's options and limits or a category's retention); `DELETE` on `pending`; `EXECUTE` on the `pg_replication_origin_*` functions for token option (a). `pg_current_wal_insert_lsn()` is executable by PUBLIC. Terminating the previous leader's walsender needs no extra grant when every sequencer instance uses the same role; otherwise grant `pg_signal_backend`. With the logical source: `SELECT` on each store's `commits`, which the source reads in a new slot's snapshot every time it creates the slot (`bootstrap`, a first start, `resequence`). With the logical source and a missing publication: `CREATE` on the database (`CREATE PUBLICATION`), and for `ALTER PUBLICATION … ADD TABLE` the privileges of the owner of each store's `commits` (membership in the owner's role), besides owning the publication it created. The publication then belongs to the sequencer's role, and an owner that is not a member of it can no longer create a store for the logical source (42501, above): give the publication back with `ALTER PUBLICATION pges OWNER TO <owner>`. With `watch-notify`: nothing extra (`pg_notify` is PUBLIC). `resequence`: `SELECT` on `pges.stores`, `commits` and `categories` (in the exported snapshot), `INSERT` on `log`, `UPDATE (resequenced_from, resequenced_through)` on `categories` (the resequenced range) and `UPDATE` on `pges.sequencer`'s columns above, `REPLICATION`; the writer-role check reads `pg_db_role_setting`, `pg_database` and `pg_roles` (PUBLIC) |

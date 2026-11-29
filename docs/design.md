@@ -10,7 +10,7 @@ The sequencer and subscription protocol is model checked in TLA+: [../spec/READM
 
 ## Goals
 
-- Append with optimistic concurrency per stream; optional Dynamic Consistency Boundary (DCB) by tags.
+- Append with optimistic concurrency per stream.
 - A per-store log in true commit order, gap-free, with a plain integer cursor.
 - Subscribers wake without polling and without writer-side `LISTEN/NOTIFY`: only the sequencer notifies
   subscribers. Writers to outbox stores notify only the sequencer's outbox source (`pges__outbox`).
@@ -136,12 +136,12 @@ database's WAL MB/s, not commits/s.
   position counter per store. No ordering across stores.
 - No table per aggregate type and no typed payload columns; typed tables are read models.
 
-## Schema, append and DCB
+## Schema and append
 
 One row per **commit** (one append call), not per event, in `commits` (LIST by category, then RANGE by
 uuidv7 commit id). `streams` holds each stream's version and is the concurrency authority; `log` holds the
 sequencer's positions. Versions and positions are exposed as PG18 virtual `int8range` columns. Appends are one
-statement. DCB maps tags to version-counted tag heads. Full DDL, column-order rationale and statements:
+statement. Full DDL, column-order rationale and statements:
 [schema.md](schema.md) and `../crates/pges-postgres/migrations/`.
 
 ## Sequencer
@@ -925,8 +925,8 @@ the halt, 43 recovered, 335 after.
 - Name: `pges` (crates `pges`, `pges-*`; shared SQL schema `pges`).
 - `sqlx` for v1 (widely used; appends are one statement, so pipelining matters less). Revisit
   `tokio-postgres` if append benchmarks show round trips dominate.
-- DCB is not in v1. The schema (`opt_dcb.sql`) stays reserved, guarded by `pges.stores.dcb`. It is not a
-  public option either (Compile-time checks, below).
+- Dynamic Consistency Boundaries (DCB, appends conditioned on tags) are not in 0.2: no schema, column or
+  API. DCB may come later as its own option script with its own versioned scope (`<store>.dcb`).
 - Sequencer token default: coarse, written about once a second, with dedupe against the log tail
   (schema.md, option b). Replication origins (option a) stay available where the grants exist.
 - The dedupe window keeps the log rows a term found above `pges.stores.last_position` until its source has
@@ -978,12 +978,9 @@ the halt, 43 recovered, 335 after.
   `get_user`, `get_database`, `get_application_name` and the TLS getters. The password has no public getter.
   (2026-11-24)
 - `SnapshotPolicy::Manual`: `snapshot_after` writes a snapshot on every call, because the caller asked for it.
-- No `dcb` cargo feature until DCB appends exist; `Store::open` refuses DCB stores.
 - The outbox script is version 1 of its own versioned scope, `<store>.outbox` (migrate::OUTBOX), recorded and
   checksummed, so it is frozen like 0001 (from 0.2.0 on) and a later outbox migration has a version to
   follow.
-  DCB gets `<store>.dcb` when it ships; until then `opt_dcb.sql` is unrecorded and not frozen
-  (2026-11-27).
 - `append_many` locks streams in a deterministic order without relying on the planner: a locking step
   `SELECT … FROM streams WHERE stream_id = ANY(…) ORDER BY stream_id FOR UPDATE` inside the statement
   (LockRows above Sort locks in sorted order) (schema.md, Append).
@@ -1796,7 +1793,7 @@ the halt, 43 recovered, 335 after.
     methods, so no crate-private type leaks.
   - What stays a run-time check, and why:
     - Database facts: `UnknownCategory`, `StoreNotFound`, `SchemaBehind`, `CrateTooOld`, `ChecksumMismatch`,
-      `OutboxMismatch`, `StoreRequiresFeature`, `ClockSkewAboveStore`, `Lowering`, the writer-role checks,
+      `OutboxMismatch`, `ClockSkewAboveStore`, `Lowering`, the writer-role checks,
       `DefinitionChanged`, `ShardsChanged`, `UntilAhead`, `Overtaken`, `CursorBeforeHorizon`, the
       sequencer's `SourceMismatch` and `Halted`. Values read from the database are parsed at the boundary
       into the checked types, and a bad one is `Corrupt` or `SourceError::Invalid`.
@@ -1858,8 +1855,6 @@ the halt, 43 recovered, 335 after.
     needs an explicit limit; the process-wide default of 4 is gone.
   - The timer waker is public (`waker::recheck::Recheck`) and is the only way to set the recheck interval,
     so it cannot be set and then ignored next to another waker.
-  - `store::Dcb` is removed: DCB is not a public option until DCB appends exist. A
-    DCB store made by another build is still refused at open.
   - `SubscriptionName` lives in pges-subscribe: subscriptions and backfills share the rule, each in its own
     namespace.
   - trybuild compile-fail snapshots hold rustc's wording, so they run only on the stable toolchain CI pins,

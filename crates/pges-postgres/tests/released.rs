@@ -44,7 +44,7 @@ const RELEASED: &[Released] = &[
     Released {
         scope: Scope::Shared,
         name: "0001_init",
-        checksum: "77072659124ec0b92d3ad79b37fb30f65c38663aaf263a63af2c32a24c95aa03",
+        checksum: "b088223adaef4cbddb54c4c51e46cf344fe51826bc269c6db64b60c70963414b",
         release: "0.2.0",
     },
     Released {
@@ -60,9 +60,6 @@ const RELEASED: &[Released] = &[
         release: "0.1.0",
     },
 ];
-
-/// Migration files that no list registers: `opt_dcb.sql` is applied only by a test, and is not released.
-const UNREGISTERED: &[&str] = &["store/opt_dcb.sql"];
 
 /// An edited released migration fails every existing database with `ChecksumMismatch`. Fails here first.
 #[test]
@@ -183,9 +180,6 @@ fn every_migration_file_is_registered() {
         for entry in std::fs::read_dir(root.join(dir)).unwrap() {
             let path = entry.unwrap().path();
             let file = format!("{dir}/{}", path.file_name().unwrap().to_string_lossy());
-            if UNREGISTERED.contains(&file.as_str()) {
-                continue;
-            }
             let sql = std::fs::read_to_string(&path).unwrap();
 
             assert!(

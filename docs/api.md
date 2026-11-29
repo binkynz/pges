@@ -21,9 +21,7 @@ do not apply); integration tests against PG18 cover them instead.
 
 Cargo features are only for heavy optional dependencies: sources, watch, wakers and relays. What a store
 needs on the write path is database state, read at `Store::open`: `pges.stores.outbox` adds the `pending`
-insert to the append statement, and `pges.stores.dcb` adds the tag steps. There is no `dcb` cargo feature
-until DCB appends exist. Until then `Store::open` refuses every DCB store with
-`OpenError::StoreRequiresFeature("dcb")`: a feature that enabled nothing would let a writer skip `tag_heads`.
+insert to the append statement.
 
 ### TLS for replication connections
 
@@ -432,7 +430,7 @@ let mut config = store::StoreConfig::new(pges_core::store_name!("ops_es"));
 config.migrate = store::AutoMigrate::CreateOrMigrate(store::StoreDefinition::default());   // default Disabled
 let store = store::Store::open(pool.clone(), config).await?;   // checks schema compatibility, loads
                                                               // category and type ids, reads the outbox
-                                                              // and dcb flags
+                                                              // flag
 store.register::<JobEvent>().await?;                    // optional; otherwise implicit on first use of E
 
 let job = store.load::<Job>(id).await?;                 // Loaded<Job>
@@ -525,8 +523,6 @@ pub struct StoreDefinition {                             // what a store is crea
   definition, and only to create a missing store: an existing store keeps its own. `Store::name() -> &StoreName`.
 - `StoreDefinition`, `AutoMigrate`, `admin::CategoryConfig`, `retention::Retention` and `AfterWindow` are
   `Clone` but not `Copy`, so a later variant or field may hold owned data (an archive destination).
-- DCB is not a public option. A DCB store made by another build is refused at open
-  (`OpenError::StoreRequiresFeature("dcb")`).
 - `AppendRouting::Auto`: a single append names its stream's hash partition of `streams`, so it locks only
   that partition whatever the planner's statistics and `plan_cache_mode`, and reuses its plan. `Store::open`
   falls back to `Streams` when the partition statements do not fit the pool's statement cache (below), when
@@ -870,7 +866,7 @@ outcomes are classified after the statement wrote no row.
 
 | Enum | Variants |
 |---|---|
-| `store::OpenError` | `StoreNotFound`, `SchemaBehind { scope, database, required }`, `CrateTooOld`, `ChecksumMismatch`, `ClockSkewAboveStore { configured, store }`, `StoreRequiresFeature`, `Migrate`, `Database` |
+| `store::OpenError` | `StoreNotFound`, `SchemaBehind { scope, database, required }`, `CrateTooOld`, `ChecksumMismatch`, `ClockSkewAboveStore { configured, store }`, `Migrate`, `Database` |
 | `store::RegisterError` | `UnknownCategory`, `Database` |
 | `read::ReadError` | `UnknownCategory`, `CategoryMismatch`, `StreamDeleted`, `Truncated`, `UnknownEventType`, `UnknownEvent`, `Frame`, `Decode`, `Corrupt`, `Database` |
 | `load::LoadError` | `Read(ReadError)`, `SnapshotDecode`, `SnapshotSave(SnapshotError)`, `SnapshotStateVersion` |

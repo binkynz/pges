@@ -293,12 +293,11 @@ async fn creation_options_set_the_store_flags() -> Result<()> {
     let mut conn = db.connect().await?;
     run_with_outbox(&mut conn, store_name!("m3"), store::Outbox::Enabled).await?;
 
-    let (outbox, dcb): (bool, bool) =
-        sqlx::query_as("SELECT outbox, dcb FROM pges.stores WHERE schema_name = 'm3'")
+    let outbox: bool =
+        sqlx::query_scalar("SELECT outbox FROM pges.stores WHERE schema_name = 'm3'")
             .fetch_one(&mut conn)
             .await?;
     assert!(outbox);
-    assert!(!dcb);
     let pending: bool = sqlx::query_scalar("SELECT to_regclass('m3.pending') IS NOT NULL")
         .fetch_one(&mut conn)
         .await?;

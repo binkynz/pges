@@ -146,6 +146,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   message.
 ### Removed
 
+- The unreleased DCB schema (`pges-postgres`): `migrations/store/opt_dcb.sql`, the `pges.stores.dcb`
+  column, and `OpenError::StoreRequiresFeature`, which only refused DCB stores. No public option ever
+  created one. DCB may return later as its own option script with its own versioned scope.
 - The `From<sqlx::Error>` impls of the operation error enums: `AppendError`, `ReadError`, `LoadError`,
   `TransactionError`, `DeleteStreamError`, `RegisterError`, `RegisterCategoryError`, `ChangeBucketError`,
   `MaintainError`, `PartitionHeadroomError`, `FreezeError`, `PartitionAgesError`, `SetWriterLimitsError`,
