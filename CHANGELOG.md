@@ -120,6 +120,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   (`grpc::TlsError` -> `pges_core::tls::TlsError`). The replication client's connect-time TLS error is renamed
   so it no longer shares the name: `pges_replication::error::TlsError` -> `error::TlsConnectError`
   (`ConnectError::Tls` keeps its name).
+- `pges-watch-proto`: every message and enum is `#[non_exhaustive]`, and no message implements `Copy`, so a
+  field or enum value added to `pges.watch.v1` is not a breaking change in Rust. Build messages with
+  `WatchRequest::new(store_id)` (new), `StatusResponse::new(state, fence)` (new), `WatchResponse::new`, or
+  `Default::default()` and their fields: `v1::WatchRequest { store_id }` ->
+  `v1::WatchRequest::new(store)`, `v1::StatusRequest {}` -> `v1::StatusRequest::default()`. A `match` on
+  `v1::SequencerState` needs a wildcard arm. The crate docs state the wire compatibility rule.
 ### Removed
 
 - The `From<sqlx::Error>` impls of the operation error enums: `AppendError`, `ReadError`, `LoadError`,

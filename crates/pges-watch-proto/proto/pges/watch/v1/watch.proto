@@ -1,7 +1,8 @@
 // The pges sequencer's watch service, version 1.
 //
 // A shape change is a new package (pges.watch.v2), never an edit of this one. Fields and enum values may be
-// added under new numbers; a number is never reused.
+// added under new numbers; a field's number and type never change. A removed field's number and name are
+// reserved, so they are never reused.
 
 syntax = "proto3";
 

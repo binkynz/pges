@@ -454,18 +454,20 @@ mod tests {
         categories: &[(i32, u64)],
         lsn: Option<u64>,
     ) -> v1::WatchResponse {
-        v1::WatchResponse {
-            fence,
-            store,
-            categories: categories
-                .iter()
-                .map(|(id, at)| v1::CategoryPosition {
-                    category_id: *id,
-                    position: *at,
-                })
-                .collect(),
-            lsn,
-        }
+        let mut message = v1::WatchResponse::default();
+        message.fence = fence;
+        message.store = store;
+        message.categories = categories
+            .iter()
+            .map(|(id, at)| {
+                let mut entry = v1::CategoryPosition::default();
+                entry.category_id = *id;
+                entry.position = *at;
+                entry
+            })
+            .collect();
+        message.lsn = lsn;
+        message
     }
 
     pub(super) fn at(n: u64) -> position::Position {
