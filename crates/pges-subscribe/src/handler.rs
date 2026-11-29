@@ -165,6 +165,17 @@ impl<T: PgHandler> DynPgHandler for T {
     }
 }
 
+/// Rolls a batch's transaction back on a failure path whose error is reported instead. A rollback that
+/// fails leaves the connection to sqlx, which closes it; it is logged, not returned.
+pub(crate) async fn roll_back(tx: Transaction<'_, Postgres>) {
+    if let Err(error) = tx.rollback().await {
+        tracing::debug!(
+            error = &error as &dyn std::error::Error,
+            "rolling back a failed batch failed; the connection is closed"
+        );
+    }
+}
+
 /// Begins a batch's transaction at `isolation`, with the savepoint [`ended_by_handler`] looks for.
 pub(crate) async fn begin(
     conn: &mut PgConnection,

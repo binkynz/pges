@@ -43,6 +43,7 @@ pub(super) async fn run(
         match definition::prepare(&ctx, &setup).await {
             Ok(prepared) => break prepared,
             Err(error) if error.is_retried() => {
+                warn_recovering(&ctx, &error);
                 lock(&board).set_phase(Phase::Recovering(Arc::new(error)));
                 if runner::sleep_or_shutdown(setup.pacing.retry_interval, shutdown).await
                     == runner::Wait::Shutdown
@@ -102,6 +103,7 @@ pub(super) async fn run(
                     }
                     Err(error) if !error.is_retried() => break Err(error),
                     Err(error) => {
+                        warn_recovering(&coordinator.ctx, &error);
                         lock(&coordinator.board).set_phase(Phase::Recovering(Arc::new(error)));
                         next_tick = Instant::now() + coordinator.lead.pacing.retry_interval;
                     }
@@ -312,7 +314,7 @@ impl Coordinator {
         }
 
         // Best effort: a member that is left behind lapses like a lease.
-        let _ = self
+        let left = self
             .ctx
             .sql
             .members
@@ -323,6 +325,13 @@ impl Coordinator {
             })
             .execute(&self.ctx.pool)
             .await;
+        if let Err(error) = left {
+            tracing::warn!(
+                subscription = %self.ctx.id.name,
+                error = &error as &dyn std::error::Error,
+                "leaving the shard group failed; the membership lapses with its lease"
+            );
+        }
         let mut board = lock(&self.board);
         board.shards.clear();
         board.publish();
@@ -648,6 +657,14 @@ impl Board {
             }
         });
     }
+}
+
+fn warn_recovering(ctx: &ctx::Ctx, error: &subscription::SubscribeError) {
+    tracing::warn!(
+        subscription = %ctx.id.name,
+        error = error as &dyn std::error::Error,
+        "the sharded subscription is recovering"
+    );
 }
 
 fn lock(board: &Mutex<Board>) -> MutexGuard<'_, Board> {

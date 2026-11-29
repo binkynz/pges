@@ -796,7 +796,7 @@ impl LaneCtx<'_> {
                 Err(error) => return Err(error.into()),
             };
             let Some(held) = held else {
-                let _ = tx.rollback().await;
+                handler::roll_back(tx).await;
                 return Err(BackfillError::Overtaken);
             };
             let xact = held.xact.ok_or_else(|| {
@@ -828,13 +828,13 @@ impl LaneCtx<'_> {
                         .map(|row| (row.in_batch, row.moved));
                     match moved {
                         Ok((Some(false), _)) => {
-                            let _ = tx.rollback().await;
+                            handler::roll_back(tx).await;
                             handler::HandlerError::Fatal(Box::new(
                                 subscription::deliver::HandlerEndedTransaction { after: None },
                             ))
                         }
                         Ok((Some(true), Some(false))) => {
-                            let _ = tx.rollback().await;
+                            handler::roll_back(tx).await;
                             return Err(BackfillError::Overtaken);
                         }
                         Ok((Some(true), Some(true))) => {
@@ -842,7 +842,7 @@ impl LaneCtx<'_> {
                             return Ok((lane, u64::try_from(batch.len()).unwrap_or(u64::MAX)));
                         }
                         Ok(_) => {
-                            let _ = tx.rollback().await;
+                            handler::roll_back(tx).await;
                             return Err(sqlx::Error::Protocol(
                                 "the backfill checkpoint came back with a NULL column".into(),
                             )
@@ -855,7 +855,7 @@ impl LaneCtx<'_> {
                                 subscription::deliver::AbortedTransaction,
                             ));
                             let error = subscription::deliver::unless_ended(&mut tx, error).await?;
-                            let _ = tx.rollback().await;
+                            handler::roll_back(tx).await;
                             error
                         }
                         Err(error) => return Err(error.into()),
@@ -863,13 +863,22 @@ impl LaneCtx<'_> {
                 }
                 Err(error) => {
                     let error = subscription::deliver::unless_ended(&mut tx, error).await?;
-                    let _ = tx.rollback().await;
+                    handler::roll_back(tx).await;
                     error
                 }
             };
 
             match error {
-                handler::HandlerError::Transient(_) if attempt < self.retry.max_attempts.get() => {
+                handler::HandlerError::Transient(source)
+                    if attempt < self.retry.max_attempts.get() =>
+                {
+                    tracing::warn!(
+                        backfill = %self.name,
+                        lane = lane_id,
+                        attempt,
+                        error = &*source as &dyn std::error::Error,
+                        "the handler failed on a batch; retrying it"
+                    );
                     tokio::time::sleep(self.retry.wait(attempt)).await;
                     attempt = attempt.saturating_add(1);
                 }

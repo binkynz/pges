@@ -287,7 +287,7 @@ impl ctx::Ctx {
 
     /// Gives the lease up, so a standby takes over at once. Best effort: if it fails, the lease lapses.
     pub(super) async fn release(&self, term: &Term) {
-        let _ = self
+        let released = self
             .sql
             .lease
             .release
@@ -298,6 +298,14 @@ impl ctx::Ctx {
             })
             .execute(&self.pool)
             .await;
+        if let Err(error) = released {
+            tracing::warn!(
+                subscription = %self.id.name,
+                shard = term.shard,
+                error = &error as &dyn std::error::Error,
+                "releasing the lease failed; a standby takes over once it lapses"
+            );
+        }
     }
 }
 
@@ -407,22 +415,6 @@ mod tests {
     }
 
     #[test]
-    fn renewal_is_due_at_half_the_lease() {
-        let now = Instant::now();
-        let mut term = Term::taken(taken_row(Some(0)), now + Duration::from_secs(15))
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(
-            term.renew_at(Duration::from_secs(15)),
-            now + Duration::from_millis(7_500)
-        );
-
-        term.deadline = now;
-        assert!(term.renew_at(Duration::from_secs(15)) <= Instant::now());
-    }
-
-    #[test]
     fn a_taken_row_with_a_negative_position_is_corrupt() {
         for (position, skip_through) in [(-1, 0), (42, -1)] {
             let mut row = taken_row(Some(0));
@@ -436,6 +428,22 @@ mod tests {
                 "{position} {skip_through}"
             );
         }
+    }
+
+    #[test]
+    fn renewal_is_due_at_half_the_lease() {
+        let now = Instant::now();
+        let mut term = Term::taken(taken_row(Some(0)), now + Duration::from_secs(15))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            term.renew_at(Duration::from_secs(15)),
+            now + Duration::from_millis(7_500)
+        );
+
+        term.deadline = now;
+        assert!(term.renew_at(Duration::from_secs(15)) <= Instant::now());
     }
 
     #[test]
