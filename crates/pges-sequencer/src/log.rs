@@ -244,7 +244,7 @@ impl Logs {
             .await?
         {
             let category = category::CategoryId::new(row.category_id);
-            categories.insert(category, to_position(row.last_position));
+            categories.insert(category, to_position(id, row.last_position)?);
         }
 
         // Replays after the durable token can only cover log rows above the coarse store position, plus
@@ -273,7 +273,7 @@ impl Logs {
         {
             recent.push(row.commit_id);
             if let Some(commit_id) = commit::CommitId::from_uuid(row.commit_id) {
-                window.expect_replay(to_position(row.last_position), commit_id);
+                window.expect_replay(to_position(id, row.last_position)?, commit_id);
             }
         }
         for id_in_log in recent {
@@ -284,17 +284,19 @@ impl Logs {
 
         // Never below the coarse mark: `prune_log` can delete the newest rows, of commits retention dropped,
         // and their positions must not be handed out again.
+        let persisted = to_position(id, persisted)?;
         let position = newest
-            .map(to_position)
+            .map(|newest| to_position(id, newest))
+            .transpose()?
             .unwrap_or(position::Position::BEGINNING)
-            .max(to_position(persisted));
+            .max(persisted);
         self.stores.insert(
             id,
             StoreLog {
                 schema,
                 sql,
                 position,
-                persisted: to_position(persisted).min(position),
+                persisted: persisted.min(position),
                 categories,
                 dirty_categories: BTreeSet::new(),
                 window,
@@ -327,7 +329,7 @@ impl StoreLog {
     /// the source may still replay. The next term seeds its dedupe window with every row above it.
     fn mark(&self) -> position::Position {
         match self.window.replay.first_key_value() {
-            Some((oldest, _)) => to_position(oldest.to_i64() - 1).min(self.position),
+            Some((oldest, _)) => below(*oldest).min(self.position),
             None => self.position,
         }
     }
@@ -433,8 +435,20 @@ impl Window {
     }
 }
 
-fn to_position(position: i64) -> position::Position {
-    position::Position::from_i64(position).unwrap_or(position::Position::BEGINNING)
+/// A position read from `store`'s log or its `pges.stores` row; a negative one is [`sequencer::RunError::Corrupt`].
+fn to_position(
+    store: store::StoreId,
+    position: i64,
+) -> Result<position::Position, sequencer::RunError> {
+    position::Position::from_i64(position).ok_or(sequencer::RunError::Corrupt {
+        store,
+        reason: "negative position",
+    })
+}
+
+/// The position just below `position`; [`position::Position::BEGINNING`] has none below it and stays.
+fn below(position: position::Position) -> position::Position {
+    position::Position::new(position.get().saturating_sub(1)).unwrap_or(position)
 }
 
 /// An `int2` event count read from a source's table.
@@ -448,6 +462,29 @@ mod tests {
 
     fn id() -> commit::CommitId {
         commit::CommitId::from_uuid(Uuid::now_v7()).unwrap()
+    }
+
+    #[test]
+    fn a_negative_position_is_corrupt() {
+        let ops = store::StoreId::new(2);
+
+        assert_eq!(to_position(ops, 5).unwrap().get(), 5);
+        let Err(sequencer::RunError::Corrupt { store, reason }) = to_position(ops, -1) else {
+            panic!("a negative position is not corrupt");
+        };
+        assert_eq!((store, reason), (ops, "negative position"));
+    }
+
+    #[test]
+    fn below_stops_at_the_beginning() {
+        let at = |n| position::Position::new(n).unwrap();
+
+        assert_eq!(below(at(5)), at(4));
+        assert_eq!(below(at(1)), position::Position::BEGINNING);
+        assert_eq!(
+            below(position::Position::BEGINNING),
+            position::Position::BEGINNING
+        );
     }
 
     #[test]

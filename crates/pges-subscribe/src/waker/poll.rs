@@ -51,7 +51,7 @@ impl PollWaker {
                 .await?
                 .head;
             return Ok(high_water::HighWater::new(
-                to_position(newest),
+                to_position(newest)?,
                 Vec::new(),
                 None,
             ));
@@ -66,12 +66,12 @@ impl PollWaker {
         let categories: Vec<(category::CategoryId, position::Position)> = rows
             .into_iter()
             .map(|row| {
-                (
+                Ok((
                     category::CategoryId::new(row.category_id),
-                    to_position(row.last_position),
-                )
+                    to_position(row.last_position)?,
+                ))
             })
-            .collect();
+            .collect::<Result<_, waker::WakeError>>()?;
         let store = categories
             .iter()
             .map(|(_, newest)| *newest)
@@ -159,6 +159,25 @@ impl Default for PollConfig {
     }
 }
 
-fn to_position(position: i64) -> position::Position {
-    position::Position::from_i64(position).unwrap_or(position::Position::BEGINNING)
+/// A position read from the log; a negative one is [`waker::WakeError::Corrupt`].
+fn to_position(position: i64) -> Result<position::Position, waker::WakeError> {
+    position::Position::from_i64(position).ok_or(waker::WakeError::Corrupt {
+        reason: "negative position",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_negative_position_is_corrupt() {
+        assert_eq!(to_position(5).unwrap().get(), 5);
+        assert!(matches!(
+            to_position(-1),
+            Err(waker::WakeError::Corrupt {
+                reason: "negative position"
+            })
+        ));
+    }
 }

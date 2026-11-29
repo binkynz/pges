@@ -876,7 +876,7 @@ outcomes are classified after the statement wrote no row.
 | `admin::PartitionHeadroomError` | `UnsupportedBucket`, `Database` |
 | `retention::SetRetentionError` | `UnknownCategory`, `KeepTooLong(Duration)`, `Database`, `LockTimeout` |
 | `retention::SetDefaultRetentionError` | `StoreNotFound`, `KeepTooLong(Duration)`, `Database`, `LockTimeout` |
-| `retention::RetentionError` | `SequencerHalted`, `StoreNotFound`, `WriterRole(WriterRoleError)`, `Database`, `LockTimeout` |
+| `retention::RetentionError` | `SequencerHalted`, `StoreNotFound`, `WriterRole(WriterRoleError)`, `Database`, `LockTimeout`, `Corrupt { category, reason }` |
 | `retention::PruneLogError` | `UnknownCategory`, `Database`, `LockTimeout` |
 | `freeze::FreezeError` | `StoreNotFound`, `Database`, `LockTimeout` |
 | `freeze::PartitionAgesError` | `Database` |
@@ -1210,7 +1210,7 @@ The first `.categories(..)` takes a `NonEmpty<CategoryName>`, later ones any ite
 | Error | Variants |
 |---|---|
 | `subscription::SubscribeError` | `PoolTooSmall { max_connections, needed }`, `UnknownCategory(CategoryName)`, `DefinitionChanged { stored, requested }`, `ShardsChanged { stored, requested }`, `CursorBeforeHorizon { category, cursor, horizon }`, `HandlerFailed { first, last, source }`, `UnknownEventType { position, category, type_id }`, `Frame { position, source }`, `Corrupt { position, reason }`, `CrateTooOld { scope, min_compatible, crate_version }`, `SchemaBehind { scope, database, required }`, `Wake(WakeError)`, `Database(DbError)`, `Aborted` |
-| `waker::WakeError` | `Closed`, `Database(DbError)`, `Other(BoxError)` |
+| `waker::WakeError` | `Closed`, `Database(DbError)`, `Other(BoxError)`, `Corrupt { reason }` |
 | `waker::grpc::TlsError` (`pges_core::tls::TlsError`) | `NoCertificate`, `UnreadableCertificate { reason }`, `InvalidCertificate { reason }`, `NoPrivateKey`, `UnreadablePrivateKey { reason }`, `MultiplePrivateKeys { count }`, `KeyMismatch`, `NoCaCertificate`, `UnreadableCaCertificate { reason }`, `InvalidCaCertificate { reason }`, `Rejected { reason }` (Core types) |
 | `backfill::BackfillError` | `PoolTooSmall { max_connections, needed }`, `UnknownCategory(CategoryName)`, `UnknownSubscription(SubscriptionName)`, `DefinitionChanged { stored, requested: Definition }`, `UntilAhead { until, head }`, `Overtaken`, `HandlerFailed { first, last, source }`, `UnknownEventType { position, category, type_id }`, `Frame { position, source }`, `Corrupt { position, reason }`, `Database(DbError)` |
 
@@ -1374,6 +1374,7 @@ pub enum RunError {
     UnknownStore(StoreId),                   // a source named a store pges.stores does not list
     InvalidStoreName(String),                // pges.stores lists a schema name that is not a store name
     PositionOverflow(StoreId),               // positions would pass i64::MAX
+    Corrupt { store: StoreId, reason: &'static str },  // a log or pges.stores row has a negative position
     CrateTooOld { scope: String, min_compatible: SchemaVersion, crate_version: SchemaVersion },
                                              // a migration dropped support for this release; found
                                              // at the next lease renewal or acquire (Versioning)

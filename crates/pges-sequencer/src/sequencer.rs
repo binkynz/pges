@@ -387,6 +387,15 @@ pub enum RunError {
     /// A store's positions would pass `i64::MAX`. Fatal.
     #[error("store {0} ran out of positions")]
     PositionOverflow(store::StoreId),
+    /// A row of a store's log, or its `pges.stores` row, breaks an invariant of the schema, such as a
+    /// negative position. Fatal.
+    #[error("store {store} has an invalid row: {reason}")]
+    Corrupt {
+        /// The store.
+        store: store::StoreId,
+        /// What is wrong.
+        reason: &'static str,
+    },
     /// A migration raised the shared or a store's `min_compatible` above this crate's schema version while
     /// the sequencer ran: the database no longer supports this release. Found on the next lease renewal or
     /// attempt to take the lease, which the database then refuses: a leader releases its lease, and a

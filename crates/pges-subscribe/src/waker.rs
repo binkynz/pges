@@ -248,6 +248,12 @@ pub enum WakeError {
     /// Any other failure, for custom wakers.
     #[error(transparent)]
     Other(BoxError),
+    /// A log row the waker read breaks an invariant of the schema, such as a negative position.
+    #[error("the waker read an invalid log row: {reason}")]
+    Corrupt {
+        /// What is wrong.
+        reason: &'static str,
+    },
 }
 
 impl From<sqlx::Error> for WakeError {

@@ -431,6 +431,15 @@ pub enum RetentionError {
     /// ([`admin::Admin::with_lock_wait`]). Nothing was changed.
     #[error(transparent)]
     LockTimeout(lock::LockTimeout),
+    /// A category's row breaks an invariant of the schema, such as a negative horizon. What was dropped
+    /// before stays dropped.
+    #[error("category {category} has an invalid row: {reason}")]
+    Corrupt {
+        /// The category.
+        category: category::CategoryId,
+        /// What is wrong.
+        reason: &'static str,
+    },
 }
 
 /// A category's log could not be pruned.
@@ -626,6 +635,24 @@ struct Horizon {
     start: position::Position,
 }
 
+impl Horizon {
+    /// The horizon read from `category`'s row; a negative position is [`RetentionError::Corrupt`].
+    fn read(
+        category: category::CategoryId,
+        horizon: i64,
+        start: i64,
+    ) -> Result<Self, RetentionError> {
+        let corrupt = |reason| RetentionError::Corrupt { category, reason };
+
+        Ok(Self {
+            horizon: position::Position::from_i64(horizon)
+                .ok_or_else(|| corrupt("negative horizon_position"))?,
+            start: position::Position::from_i64(start)
+                .ok_or_else(|| corrupt("negative start_position"))?,
+        })
+    }
+}
+
 /// The intervals the eligibility checks need.
 struct Margins {
     skew: PgInterval,
@@ -814,10 +841,11 @@ async fn retire_leaf(
         )
         .await?;
 
-        return Ok(LeafOutcome::Dropped(Horizon {
-            horizon: to_position(raised.horizon_position),
-            start: to_position(raised.start_position),
-        }));
+        return Ok(LeafOutcome::Dropped(Horizon::read(
+            category.id,
+            raised.horizon_position,
+            raised.start_position,
+        )?));
     }
 
     let scan = scan_log(conn, admin, category, &leaf_values, leaf.upper, &retire).await?;
@@ -892,10 +920,11 @@ async fn retire_leaf(
         *retire.scan_from = (*retire.scan_from).max(next);
     }
 
-    Ok(LeafOutcome::Dropped(Horizon {
-        horizon: to_position(horizon),
-        start: to_position(raised.start_position),
-    }))
+    Ok(LeafOutcome::Dropped(Horizon::read(
+        category.id,
+        horizon,
+        raised.start_position,
+    )?))
 }
 
 /// Raises the floor of every stream with commits in the leaf to its newest version there, [`FLOOR_BATCH`]
@@ -1452,10 +1481,6 @@ async fn delete_log_rows(
     }
 }
 
-fn to_position(position: i64) -> position::Position {
-    position::Position::from_i64(position).unwrap_or(position::Position::BEGINNING)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1470,6 +1495,25 @@ mod tests {
             "Some(\"commits_jobs__202611\")"
         );
         assert_eq!(leaf.to_string(), "commits_jobs__202611");
+    }
+
+    #[test]
+    fn a_negative_horizon_is_corrupt() {
+        let jobs = category::CategoryId::new(3);
+
+        let read = Horizon::read(jobs, 7, 5).unwrap();
+        assert_eq!((read.horizon.get(), read.start.get()), (7, 5));
+        for (horizon, start, expected) in [
+            (-1, 5, "negative horizon_position"),
+            (7, -1, "negative start_position"),
+        ] {
+            let Err(RetentionError::Corrupt { category, reason }) =
+                Horizon::read(jobs, horizon, start)
+            else {
+                panic!("({horizon}, {start}) is not corrupt");
+            };
+            assert_eq!((category, reason), (jobs, expected));
+        }
     }
 
     #[test]
