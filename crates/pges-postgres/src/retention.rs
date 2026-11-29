@@ -17,7 +17,7 @@ use uuid::Uuid;
 use pges_core::{aggregate, category, event, position, stream};
 
 use crate::{
-    admin, catalog, error, ident, limit, lock,
+    admin, error, ident, limit, lock,
     sql::{statement, template, typed::Query as _},
     store,
 };
@@ -676,7 +676,7 @@ async fn apply_retention(
     let mut report = RetentionReport::default();
     for category in categories {
         // Names become part of DDL; the categories table's CHECK already enforces this.
-        let Some(category_name) = catalog::intern(&category.name) else {
+        let Some(category_name) = pges_core::__private::intern_category(&category.name) else {
             continue;
         };
         let (retain_for, policy) = match (category.code, &category.retain_for) {
