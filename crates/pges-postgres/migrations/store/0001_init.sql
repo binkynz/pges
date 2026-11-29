@@ -157,9 +157,9 @@ CREATE TABLE subscriptions (
   fence        int8   NOT NULL DEFAULT 0,               -- bumped on every lease takeover and on a redefine
   shard        int2   NOT NULL DEFAULT 0,               -- rows with shard >= shards are retired
   shards       int2   NOT NULL DEFAULT 1 CHECK (shards BETWEEN 1 AND 1024),
-  lease_owner  uuid,
   lease_until  timestamptz,                             -- NULL until first taken; take over with
                                                         -- WHERE lease_until IS NULL OR lease_until < now()
+  lease_owner  uuid,
   name         text   NOT NULL CHECK (name ~ '^[a-z][a-z0-9_.-]{0,99}$'),
   category_ids int4[] NOT NULL,                         -- empty = all categories; checked on start
   PRIMARY KEY (name, shard),
@@ -173,8 +173,8 @@ CREATE TABLE subscriptions (
 
 -- Instances of sharded subscriptions, so each takes a fair share of the shards. Renewed every second or so.
 CREATE TABLE subscription_members (
-  owner      uuid        NOT NULL,
   seen_until timestamptz NOT NULL,
+  owner      uuid        NOT NULL,
   name       text        NOT NULL,
   PRIMARY KEY (name, owner)
 ) WITH (
