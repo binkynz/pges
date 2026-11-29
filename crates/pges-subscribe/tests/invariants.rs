@@ -1893,8 +1893,6 @@ async fn wait_all_sequenced(pool: &PgPool, kind: Kind) -> Result<()> {
     let sql = format!(
         "SELECT (SELECT count(*) FROM es.commits c
                   WHERE NOT EXISTS (SELECT 1 FROM es.log l WHERE l.commit_id = c.commit_id))
-              + (SELECT count(*) FROM es.deleted_commits d
-                  WHERE NOT EXISTS (SELECT 1 FROM es.log l WHERE l.commit_id = d.commit_id))
               + {outbox_pending}"
     );
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -1909,7 +1907,22 @@ async fn wait_all_sequenced(pool: &PgPool, kind: Kind) -> Result<()> {
         }
     })
     .await
-    .context("waiting for every commit to be sequenced")?
+    .context("waiting for every commit to be sequenced")??;
+
+    // A deleted commit committed before its stream's `$stream-deleted` commit, which stays in `commits`, so
+    // it is sequenced by now. A record without a log row is one that retention left behind.
+    let leaked: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT d.commit_id FROM es.deleted_commits d
+         WHERE NOT EXISTS (SELECT 1 FROM es.log l WHERE l.commit_id = d.commit_id)
+         ORDER BY d.commit_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    if !leaked.is_empty() {
+        bail!("deleted_commits rows without a log row: {leaked:?}");
+    }
+
+    Ok(())
 }
 
 async fn wait_caught_up(pool: &PgPool, name: &str, head: i64) -> Result<()> {

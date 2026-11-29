@@ -54,6 +54,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   streams, now refuses that leaf with the new `RefusalReason::Busy`. The run goes on with the other
   categories and the log partitions instead of failing.
 - The docs named a `pges migrate` command that does not exist. It is now `pges-sequencer migrate`.
+- `Admin::apply_retention` forgets a leaf's `deleted_commits` rows after it drops the leaf. A
+  `delete_stream` that ran while the leaf was being detached left rows behind that never matched a log row
+  again once `prune_log` ran.
 
 ## [0.1.0] - 2026-11-28
 

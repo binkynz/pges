@@ -103,12 +103,12 @@ impl admin::Admin {
     /// Before the leaf is detached, each of its streams' retention floor is raised to its newest version in
     /// it, in short transactions of a batch of streams each. Then the category's retention horizon is raised
     /// to the newest position in it, and its start position to the position before the oldest commit that
-    /// stays (or the horizon, if that is lower), in one transaction, which also forgets the commits
-    /// `delete_stream` recorded whose log rows the horizon now covers. From then on a subscription whose
+    /// stays (or the horizon, if that is lower), in one transaction. From then on a subscription whose
     /// cursor is behind the horizon fails with `CursorBeforeHorizon`, a new subscription created with
     /// `Start::Retained` and a backfill read the category after its start position
     /// ([`DroppedLeaf::start`]), and a read below a stream's floor fails with
-    /// [`crate::read::ReadError::Truncated`]: load such streams with [`store::Store::load_snapshotted`]. A
+    /// [`crate::read::ReadError::Truncated`]: load such streams with [`store::Store::load_snapshotted`].
+    /// Once the leaf is dropped, retention forgets the commits of it that `delete_stream` recorded. A
     /// category's later leaves are not tried after a refusal.
     ///
     /// A leaf is refused with [`RefusalReason::Busy`] when a row lock it needs stays held for longer than a
@@ -789,9 +789,21 @@ async fn retire_leaf(
     // An earlier run recorded the horizon and was interrupted while detaching.
     if leaf.detaching {
         detach_and_drop(conn, store, parent, &leaf.name).await?;
-        return Ok(LeafOutcome::Dropped(
-            horizon_of(conn, admin, category.id).await?,
-        ));
+        let raised = horizon_of(conn, admin, category.id).await?;
+        forget_deleted(
+            conn,
+            admin,
+            category.id,
+            leaf.upper,
+            *retire.scan_from,
+            raised.horizon_position,
+        )
+        .await?;
+
+        return Ok(LeafOutcome::Dropped(Horizon {
+            horizon: to_position(raised.horizon_position),
+            start: to_position(raised.start_position),
+        }));
     }
 
     let scan = scan_log(conn, admin, category, &leaf_values, leaf.upper, &retire).await?;
@@ -826,7 +838,7 @@ async fn retire_leaf(
         Err(e) if lock_conflict(&e) => return Ok(LeafOutcome::Refused(RefusalReason::Busy)),
         raised => raised?,
     }
-    let raised = match raise_horizon(conn, admin, category.id, leaf.upper, &scan, &retire).await {
+    let raised = match raise_horizon(conn, admin, category.id, &scan).await {
         Err(HorizonError::Database(e)) if lock_conflict(&e) => {
             return Ok(LeafOutcome::Refused(RefusalReason::Busy));
         }
@@ -837,6 +849,15 @@ async fn retire_leaf(
     let horizon = raised.horizon_position;
 
     detach_and_drop(conn, store, parent, &leaf.name).await?;
+    forget_deleted(
+        conn,
+        admin,
+        category.id,
+        leaf.upper,
+        *retire.scan_from,
+        horizon,
+    )
+    .await?;
 
     // Only once the leaf is gone: a run interrupted before the drop scans the leaf again from the old
     // start, and its commits below the new start would look unsequenced. `prune_log` deletes up to it too.
@@ -903,15 +924,12 @@ impl From<sqlx::Error> for HorizonError {
     }
 }
 
-/// Raises the category's horizon and start position past the leaf, and forgets the deleted commits the
-/// horizon now covers, in one transaction.
+/// Raises the category's horizon and start position past the leaf, unless the sequencer is halted.
 async fn raise_horizon(
     conn: &mut PgConnection,
     admin: &admin::Admin,
     category_id: category::CategoryId,
-    upper: Uuid,
     scan: &Scan,
-    retire: &Retire<'_>,
 ) -> Result<statement::raise_horizon::Row, HorizonError> {
     let mut tx = conn.begin().await?;
     if let Some(reason) = halted(&mut tx).await? {
@@ -928,21 +946,37 @@ async fn raise_horizon(
         })
         .fetch_one(&mut *tx)
         .await?;
-    // In the horizon's transaction: once it commits, no store-wide read reaches these log rows.
+    tx.commit().await?;
+
+    Ok(raised)
+}
+
+/// Forgets the deleted commits of a dropped leaf, whose log rows lie in (`scan_from`, `horizon`].
+///
+/// Only once the leaf is gone: until then `delete_stream` can still delete its commits and record them, and a
+/// record made after this ran would outlive its log row, which `prune_log` deletes once the scan start passes
+/// it. Before the scan start rises, so those log rows are still there to match.
+async fn forget_deleted(
+    conn: &mut PgConnection,
+    admin: &admin::Admin,
+    category_id: category::CategoryId,
+    upper: Uuid,
+    scan_from: i64,
+    horizon: i64,
+) -> Result<(), sqlx::Error> {
     admin
         .sql()
         .forget_deleted
         .bind(statement::forget_deleted::Params {
             category_id: category_id.get(),
             upper,
-            scan_from: *retire.scan_from,
-            horizon: raised.horizon_position,
+            scan_from,
+            horizon,
         })
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-    tx.commit().await?;
 
-    Ok(raised)
+    Ok(())
 }
 
 /// Whether `error` is a lock wait that hit the session's `lock_timeout`, or a deadlock.
@@ -1089,20 +1123,15 @@ async fn horizon_of(
     conn: &mut PgConnection,
     admin: &admin::Admin,
     category_id: category::CategoryId,
-) -> Result<Horizon, sqlx::Error> {
-    let row = admin
+) -> Result<statement::horizon::Row, sqlx::Error> {
+    admin
         .sql()
         .horizon
         .bind(statement::horizon::Params {
             category_id: category_id.get(),
         })
         .fetch_one(&mut *conn)
-        .await?;
-
-    Ok(Horizon {
-        horizon: to_position(row.horizon_position),
-        start: to_position(row.start_position),
-    })
+        .await
 }
 
 /// `pges.sequencer.halted`.

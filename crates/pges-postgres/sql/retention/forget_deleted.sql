@@ -1,8 +1,12 @@
--- Forgets the deleted commits of a category whose log rows the retention horizon now covers, in the
--- transaction that raises the horizon before a leaf is dropped.
+-- Forgets the deleted commits of a category whose log rows the retention horizon now covers, once a leaf is
+-- dropped and before the scan start rises past those rows.
 --
 -- $1 category id, $2 the leaf's upper bound as a commit id, $3 the category's retention_scan_from, $4 the
--- new horizon.
+-- category's horizon.
+--
+-- Not in the horizon's transaction: delete_stream can delete the leaf's commits until the leaf is detached,
+-- and a record made after this ran would outlive its log row, which log pruning deletes. Once the leaf is
+-- dropped no transaction can reach its commits, and its log rows stay until the scan start rises.
 --
 -- No store-wide read needs to know any more that such a row's commit was deleted. A strict read never reads
 -- a log row at or below the highest horizon. A reader that skips dropped commits (Start::Retained, below its
