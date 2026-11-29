@@ -52,6 +52,63 @@ async fn create_job(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>
 }
 ```
 
+## Commands
+
+`Store::handle` handles a command: it loads the aggregate, calls `decide` with its state, and appends the
+events `decide` returns at the version it loaded. When another append to the stream commits in between, it
+loads and decides again. `decide` rejects a command by returning an error; nothing is appended then.
+
+```rust,no_run
+use pges::core::{aggregate, commit, stream};
+use pges::postgres::{command, store};
+
+#[derive(Debug, pges::Event)]
+#[event(category = "accounts")]
+enum AccountEvent {
+    #[event(name = "account.withdrawn")]
+    Withdrawn { amount: u64 },
+}
+
+#[derive(Default)]
+struct Account {
+    balance: u64,
+}
+
+impl aggregate::Aggregate for Account {
+    type Event = AccountEvent;
+
+    fn apply(&mut self, event: &AccountEvent) {
+        let AccountEvent::Withdrawn { amount } = event;
+        self.balance -= amount;
+    }
+}
+
+#[derive(Debug)]
+struct InsufficientFunds;
+
+/// `commit_id` is generated once per command, so running the command again after an unknown outcome
+/// returns the first run's commit instead of withdrawing twice.
+async fn withdraw(
+    store: &store::Store,
+    account: stream::StreamId,
+    amount: u64,
+    commit_id: commit::CommitId,
+) -> Result<command::Handled<AccountEvent>, command::HandleError<InsufficientFunds>> {
+    store
+        .handle(account, |account: &Account| {
+            if account.balance < amount {
+                return Err(InsufficientFunds);
+            }
+            Ok(vec![AccountEvent::Withdrawn { amount }])
+        })
+        .commit_id(commit_id)
+        .await
+}
+```
+
+`UnitOfWork::handle` does the same inside a transaction. `examples/command.rs` in the repository runs
+commands racing on one stream.
+
 The sequencer also runs as a binary of its own: `cargo install pges-sequencer --features bin` installs it.
 
 Docs: <https://docs.rs/pges>. The crate docs have a full example with an aggregate and a subscription.
