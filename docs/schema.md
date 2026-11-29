@@ -194,8 +194,9 @@ own statements in `crates/pges-postgres/sql/migrate/`.
   migration.
 - Store creation is a single transaction: `CREATE SCHEMA`, the `pges.stores` row
   (`crates/pges-postgres/sql/migrate/insert_store.sql`, with the final outbox flag and
-  `StoreDefinition::max_clock_skew` and `max_txn_age`), store migration 0001, and `opt_outbox.sql` when
-  requested.
+  `StoreDefinition::max_clock_skew` and `max_txn_age`), every store migration, and every outbox migration
+  (`opt_outbox.sql` first) when requested. A store never exists part-way migrated, so a crash during
+  creation leaves no store, and a migration that fails rolls the whole store back.
 - `opt_outbox.sql` is version 1 (`opt_outbox`) of the store's outbox scope `<store>.outbox`
   (store names contain no `.`): it inserts its `pges.scopes` row, as 0001 does for
   the store, and the runner records it in `pges.migrations` with its checksum. `migrate::run_store` checks

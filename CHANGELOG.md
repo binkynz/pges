@@ -106,6 +106,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 - A negative position read from the database is reported as corruption instead of read as the beginning:
   `RetentionError::Corrupt` for a category's horizon, `RunError::Corrupt` for a store's log or `pges.stores`
   row in the sequencer, and `WakeError::Corrupt` in the poll waker. The variants are new.
+- Store creation applies every store migration, and with the outbox every outbox migration, in the
+  transaction that creates the store. It applied only the first, so a store could be left created but behind
+  when a later migration failed or the process stopped.
 
 ## [0.1.0] - 2026-11-28
 
