@@ -32,7 +32,7 @@ bin = ["dep:clap", "dep:tracing-subscriber", "tokio/rt-multi-thread", "tokio/sig
 
 [[bin]]
 name = "pges-sequencer"
-path = "src/bin/pges-sequencer.rs"
+path = "src/bin/pges-sequencer/main.rs"
 required-features = ["bin"]
 
 [dependencies]
