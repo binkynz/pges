@@ -6,7 +6,7 @@ use sqlx::PgPool;
 
 use pges_core::{category, position, store};
 
-use crate::{ident, read, sql, sql::statement, subscription};
+use crate::{read, sql, sql::statement, subscription};
 
 /// A category the subscription reads, with its statements and its event type names.
 #[derive(Debug, Clone)]
@@ -142,7 +142,8 @@ impl read::Reader {
             .await?;
         for row in rows {
             let id = category::CategoryId::new(row.category_id);
-            let interned = ident::intern(&row.name).ok_or(INVALID_CATEGORY_NAME)?;
+            let interned =
+                pges_core::__private::intern_category(&row.name).ok_or(INVALID_CATEGORY_NAME)?;
             self.categories.add(Watched::new(
                 &self.store,
                 id,
@@ -178,7 +179,8 @@ pub(crate) async fn resolve(
     registered(names, found)?
         .into_iter()
         .map(|(id, name)| {
-            let interned = ident::intern(&name).ok_or(INVALID_CATEGORY_NAME)?;
+            let interned =
+                pges_core::__private::intern_category(&name).ok_or(INVALID_CATEGORY_NAME)?;
             Ok(Watched::new(store, id, interned, sharding))
         })
         .collect()

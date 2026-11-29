@@ -179,6 +179,5 @@ pub mod __private {
     }
 }
 
-mod ident;
 mod read;
 mod sqlstate;

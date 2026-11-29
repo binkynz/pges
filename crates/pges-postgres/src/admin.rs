@@ -25,7 +25,7 @@ use sqlx::{
 use pges_core::{category, interval, position, store};
 
 use crate::{
-    catalog, error, freeze, ident, limit, lock, retention,
+    error, freeze, ident, limit, lock, retention,
     sql::{self, statement, template, typed::Query as _},
 };
 
@@ -753,7 +753,7 @@ async fn maintain(conn: &mut PgConnection, admin: &Admin) -> Result<(), Maintain
     for row in categories {
         let category_id = category::CategoryId::new(row.category_id);
         // Names become part of DDL; the categories table's CHECK already enforces this.
-        let Some(category) = catalog::intern(&row.name) else {
+        let Some(category) = pges_core::__private::intern_category(&row.name) else {
             continue;
         };
         let Some(bucket) = Bucket::from_interval(&row.bucket) else {
@@ -1098,7 +1098,7 @@ async fn partition_headroom(
     let mut categories = Vec::with_capacity(rows.len());
     for row in rows {
         // Names become part of DDL; the categories table's CHECK already enforces this.
-        let Some(category) = catalog::intern(&row.name) else {
+        let Some(category) = pges_core::__private::intern_category(&row.name) else {
             continue;
         };
         let Some(bucket) = Bucket::from_interval(&row.bucket) else {

@@ -2,8 +2,8 @@
 
 use std::{
     any::TypeId,
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, Mutex, PoisonError},
+    collections::{HashMap, HashSet},
+    sync::Arc,
 };
 
 use pges_core::{category, frame, store};
@@ -110,7 +110,9 @@ impl Catalog {
             if self.categories.contains_key(id) {
                 continue;
             }
-            let Some(name) = intern(name) else { continue };
+            let Some(name) = pges_core::__private::intern_category(name) else {
+                continue;
+            };
 
             self.ids_by_name.insert(name.as_str(), *id);
             self.categories.insert(
@@ -140,34 +142,9 @@ impl Catalog {
     }
 }
 
-/// Category names read from the database are leaked once per process, however many stores are opened.
-/// Names that fail validation are skipped; the `categories` table's CHECK makes that impossible.
-pub(crate) fn intern(name: &str) -> Option<category::CategoryName> {
-    static INTERNED: Mutex<BTreeMap<String, category::CategoryName>> = Mutex::new(BTreeMap::new());
-
-    let mut interned = INTERNED.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(existing) = interned.get(name) {
-        return Some(*existing);
-    }
-
-    let leaked = category::CategoryName::leak(name.to_owned()).ok()?;
-    interned.insert(name.to_owned(), leaked);
-
-    Some(leaked)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn interns_each_name_once() {
-        let a = intern("interned_jobs").unwrap();
-        let b = intern("interned_jobs").unwrap();
-
-        assert!(std::ptr::eq(a.as_str(), b.as_str()));
-        assert!(intern("Not Valid").is_none());
-    }
 
     #[test]
     fn registers_only_when_every_type_has_an_id() {
