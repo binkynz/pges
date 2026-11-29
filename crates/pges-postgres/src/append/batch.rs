@@ -11,6 +11,7 @@ use crate::{
     append,
     append::{classify, prepare, retry, stream_row},
     error,
+    error::DbResult as _,
     sql::statement,
     store,
 };
@@ -40,7 +41,7 @@ pub(super) async fn append_many_pooled(
     let mut reconnect = retry::Reconnect::new();
 
     loop {
-        let mut conn = store.inner.pool.acquire().await?;
+        let mut conn = store.inner.pool.acquire().await.db()?;
         let result = append_many_in_own_transaction(store, &mut conn, prepared).await;
 
         match result {
@@ -58,14 +59,14 @@ pub(super) async fn append_many_in_own_transaction(
     prepared: &mut [prepare::Prepared],
 ) -> Result<Vec<append::AppendResult>, append::AppendError> {
     loop {
-        let mut tx = conn.begin_with(statement::BEGIN_MANY.sql()).await?;
+        let mut tx = conn.begin_with(statement::BEGIN_MANY.sql()).await.db()?;
         match append_many_on(store, &mut tx, prepared, retry::LockWait::Skip).await? {
             Batch::Written(results) => {
                 fail_point!("append-before-commit");
-                tx.commit().await?;
+                tx.commit().await.db()?;
                 return Ok(results);
             }
-            Batch::Restart => tx.rollback().await?,
+            Batch::Restart => tx.rollback().await.db()?,
         }
     }
 }
@@ -77,7 +78,7 @@ pub(super) async fn append_many_with_custom_plans(
     conn: &mut PgConnection,
     prepared: &mut [prepare::Prepared],
 ) -> Result<Vec<append::AppendResult>, append::AppendError> {
-    let previous = set_plan_mode(store, conn, CUSTOM_PLANS).await?;
+    let previous = set_plan_mode(store, conn, CUSTOM_PLANS).await.db()?;
 
     let result = match append_many_on(store, conn, prepared, retry::LockWait::Wait).await {
         Ok(Batch::Written(results)) => Ok(results),
@@ -90,7 +91,7 @@ pub(super) async fn append_many_with_custom_plans(
     let restored = set_plan_mode(store, conn, &previous).await;
 
     let results = result?;
-    restored?;
+    restored.db()?;
     Ok(results)
 }
 
@@ -149,7 +150,7 @@ async fn append_many_on(
             }
 
             let entry = &mut prepared[index];
-            let classified = stream_row::classify(store, conn, entry).await?;
+            let classified = stream_row::classify(store, conn, entry).await.db()?;
             match classify::decide(&classified, entry) {
                 classify::Decision::Done(last) => {
                     results[index] = Some(entry.result(last, append::Outcome::Deduplicated));
@@ -207,10 +208,10 @@ fn batch_failed(
             });
             match duplicate {
                 Some(commit_id) => append::AppendError::DuplicateCommit(commit_id),
-                None => error.into(),
+                None => error::DbError::from(error).into(),
             }
         }
-        _ => error.into(),
+        _ => error::DbError::from(error).into(),
     }
 }
 

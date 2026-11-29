@@ -359,13 +359,7 @@ pub enum AppendError {
     NoSpareConnection(category::CategoryName),
     /// A database error.
     #[error(transparent)]
-    Database(error::DbError),
-}
-
-impl From<sqlx::Error> for AppendError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::Database(source.into())
-    }
+    Database(#[from] error::DbError),
 }
 
 impl From<store::RegisterError> for AppendError {

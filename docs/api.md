@@ -848,7 +848,7 @@ impl DbError {
     pub fn is_retryable(&self) -> bool;    // serialization failure or deadlock (rolled back), or outcome_unknown
     pub fn outcome_unknown(&self) -> bool; // the connection ended: lost, or a FATAL 57P01-03, 57P05,
                                            // 25P03, 25P04 or class 08
-    pub fn code(&self) -> Option<String>;  // SQLSTATE
+    pub fn code(&self) -> Option<&str>;    // SQLSTATE
 }
 impl std::error::Error for DbError {}    // source() exposes the driver error without naming its type
 ```
@@ -1729,7 +1729,7 @@ pub enum ResequenceError {
     WriterRole(WriterRoleError),             // a writer role does not exist or is not capped at
                                              // max_txn_age; nothing done
     CommitUnknown(DbError),                  // the final COMMIT failed; it may have landed
-    Source(SourceError),                     // From<sqlx::Error> too
+    Source(SourceError),                     // From<DbError> too
 }
 ```
 
@@ -2085,7 +2085,7 @@ They are ordinary subscribers, so they get leases, checkpoints and backfills for
   (`crates/pges/tests/auto_traits.rs`) holds them to it.
 - Public dependencies: these crates' types appear in the pges API, so a semver-incompatible upgrade of one
   is a breaking pges release (a minor version before 1.0). sqlx 0.9 (`PgPool`, `PgConnection`, and
-  `From<sqlx::Error>` for the error enums), uuid 1 (`from_uuid`, `as_uuid`), time 0.3
+  `From<sqlx::Error>` for `DbError` and `HandlerError`), uuid 1 (`from_uuid`, `as_uuid`), time 0.3
   (`OffsetDateTime` in `recorded_at`), serde 1 and serde_json 1 (`Snapshotted`, `codec::json::Upcaster`),
   tokio 1 (`tokio::sync::watch::Receiver` in `Watch::status` and `InprocWaker`), bytes 1
   (`pges-replication`'s pgoutput and XLogData), prost 0.14 and tonic 0.14 (`pges-watch-proto`, the

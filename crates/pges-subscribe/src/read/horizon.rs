@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use pges_core::{category, position};
+use pges_postgres::error::DbResult as _;
 
 use crate::{read, sql::statement, subscription};
 
@@ -53,7 +54,8 @@ impl read::Reader {
                 skip_through: read::to_i64(self.skip_through),
             })
             .fetch_optional(&self.pool)
-            .await?;
+            .await
+            .db()?;
         let Some(row) = row else {
             return Ok(());
         };
@@ -102,7 +104,8 @@ impl read::Reader {
             .horizons
             .bind(statement::horizons::Params { category_ids: ids })
             .fetch_all(&self.pool)
-            .await?;
+            .await
+            .db()?;
         let mut categories = HashMap::with_capacity(rows.len());
         for row in rows {
             categories.insert(

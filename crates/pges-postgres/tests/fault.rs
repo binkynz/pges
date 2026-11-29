@@ -678,7 +678,7 @@ async fn session_timeouts_leave_the_outcome_unknown() -> Result<()> {
         (transaction, "25P04"),
     ] {
         let error = pges_postgres::error::DbError::from(error);
-        assert_eq!(error.code().as_deref(), Some(code), "{error:?}");
+        assert_eq!(error.code(), Some(code), "{error:?}");
         assert!(error.outcome_unknown(), "{code}");
         assert!(error.is_retryable(), "{code}");
     }

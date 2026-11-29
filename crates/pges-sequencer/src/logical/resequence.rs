@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use pges_core::{category, commit, lsn, position, store};
 use pges_postgres::{
+    error::DbResult as _,
     limit,
     sql::{template, typed::Query as _},
 };
@@ -29,9 +30,9 @@ pub(super) async fn run(
     let ttl = sequencer::pg_interval(config.lease.ttl());
     let renew_every = config.lease.renew();
 
-    let mut conn = source.slot.pool().acquire().await?;
+    let mut conn = source.slot.pool().acquire().await.db()?;
     check_writer_roles(&mut conn, &config.writer_roles).await?;
-    let fence = match lease::acquire_halted(&mut conn, ttl).await? {
+    let fence = match lease::acquire_halted(&mut conn, ttl).await.db()? {
         lease::HaltedLease::Taken(fence) => fence,
         lease::HaltedLease::NotHalted => return Err(logical::ResequenceError::NotHalted),
         lease::HaltedLease::Held => return Err(logical::ResequenceError::LeaseHeld),
@@ -257,7 +258,8 @@ async fn check_writer_roles(
     let shortest = statement::resequence_shortest_max_txn_age::Query::fixed()
         .bind(statement::resequence_shortest_max_txn_age::Params {})
         .fetch_one(&mut *conn)
-        .await?
+        .await
+        .db()?
         .micros;
     let Some(shortest) = shortest else {
         return Ok(());
@@ -280,8 +282,8 @@ async fn scan(
         stores.insert(store, slot::store_name(schema)?);
     }
 
-    let mut conn = pool.acquire().await?;
-    let mut tx = conn.begin().await?;
+    let mut conn = pool.acquire().await.db()?;
+    let mut tx = conn.begin().await.db()?;
     slot::import_snapshot(&mut tx, snapshot).await?;
 
     let mut found = Vec::with_capacity(stores.len());
@@ -293,7 +295,7 @@ async fn scan(
             commits,
         });
     }
-    tx.rollback().await?;
+    tx.rollback().await.db()?;
 
     Ok(found)
 }
@@ -317,19 +319,22 @@ async fn store_orphans(
             store_id: store.get(),
         })
         .fetch_one(&mut *tx)
-        .await?
+        .await
+        .db()?
         .window;
 
     let bounds: Option<(Uuid, Uuid)> = statement::resequence_bounds::Query::render(&values)
         .bind(statement::resequence_bounds::Params { window })
         .fetch_optional(&mut *tx)
-        .await?
+        .await
+        .db()?
         .map(|row| (row.floor, row.stop));
 
     let categories = statement::resequence_categories::Query::render(&values)
         .bind(statement::resequence_categories::Params {})
         .fetch_all(&mut *tx)
-        .await?;
+        .await
+        .db()?;
 
     let mut orphans = Vec::new();
     for statement::resequence_categories::Row {
@@ -348,7 +353,8 @@ async fn store_orphans(
                         resequenced_through,
                     })
                     .fetch_optional(&mut *tx)
-                    .await?
+                    .await
+                    .db()?
                     .map(|row| row.last_position);
                 (floor, after.unwrap_or(0))
             }
@@ -362,7 +368,8 @@ async fn store_orphans(
                 after,
             })
             .fetch_all(&mut *tx)
-            .await?;
+            .await
+            .db()?;
         for row in rows {
             let statement::resequence_orphans::Row {
                 commit_id: id,
@@ -402,15 +409,22 @@ async fn write(
     match lease::renew(conn, fence, ttl).await {
         Ok(true) => {}
         Ok(false) => return Err(rolled_back(logical::ResequenceError::LeaseLost)),
-        Err(error) => return Err(rolled_back(error.into())),
+        Err(error) => {
+            return Err(rolled_back(
+                pges_postgres::error::DbError::from(error).into(),
+            ));
+        }
     }
 
-    let mut tx = conn.begin().await.map_err(|e| rolled_back(e.into()))?;
+    let mut tx = conn
+        .begin()
+        .await
+        .map_err(|e| rolled_back(pges_postgres::error::DbError::from(e).into()))?;
     let held = statement::resequence_hold_fence::Query::fixed()
         .bind(statement::resequence_hold_fence::Params { fence: fence.sql() })
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| rolled_back(e.into()))?;
+        .map_err(|e| rolled_back(pges_postgres::error::DbError::from(e).into()))?;
     if held.is_none() {
         return Err(rolled_back(logical::ResequenceError::LeaseLost));
     }
@@ -427,7 +441,7 @@ async fn write(
 
     tx.execute(statement::SYNCHRONOUS_COMMIT.sql())
         .await
-        .map_err(|e| rolled_back(e.into()))?;
+        .map_err(|e| rolled_back(pges_postgres::error::DbError::from(e).into()))?;
     let token = progress::encode_token(found.consistent_point);
     let done = statement::resequence_finish::Query::fixed()
         .bind(statement::resequence_finish::Params {
@@ -437,7 +451,7 @@ async fn write(
         })
         .execute(&mut *tx)
         .await
-        .map_err(|e| rolled_back(e.into()))?;
+        .map_err(|e| rolled_back(pges_postgres::error::DbError::from(e).into()))?;
     if done.rows_affected() != 1 {
         return Err(rolled_back(logical::ResequenceError::LeaseLost));
     }
@@ -462,7 +476,8 @@ async fn insert(
     let newest = statement::log_newest::Query::render(&values)
         .bind(statement::log_newest::Params {})
         .fetch_optional(&mut *tx)
-        .await?
+        .await
+        .db()?
         .map(|row| row.last_position);
     // Never below the coarse mark, as a sequencer's term: `prune_log` can delete the newest rows.
     let marked = statement::log_store::Query::fixed()
@@ -470,7 +485,8 @@ async fn insert(
             store_id: store.store.get(),
         })
         .fetch_optional(&mut *tx)
-        .await?
+        .await
+        .db()?
         .map(|row| row.last_position);
     let mut position = newest
         .max(marked)
@@ -506,7 +522,8 @@ async fn insert(
                 event_counts: &event_counts,
             })
             .execute(&mut *tx)
-            .await?;
+            .await
+            .db()?;
     }
 
     if !ranges.is_empty() {
@@ -519,7 +536,8 @@ async fn insert(
                 lasts: &lasts,
             })
             .execute(&mut *tx)
-            .await?;
+            .await
+            .db()?;
     }
 
     Ok(position)

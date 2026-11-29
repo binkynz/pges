@@ -12,6 +12,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use pges_core::{category, event, high_water, position, store};
+use pges_postgres::error::DbResult as _;
 
 use crate::{batch, sql, sql::statement, subscription};
 
@@ -191,7 +192,8 @@ impl Reader {
             .head
             .bind(statement::head::Params {})
             .fetch_one(pool)
-            .await?
+            .await
+            .db()?
             .head;
         let head = to_position(head)?;
 

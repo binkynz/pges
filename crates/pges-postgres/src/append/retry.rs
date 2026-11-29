@@ -118,9 +118,12 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::append::{
-        AppendError,
-        prepare::{CommitIdOrigin, prepared},
+    use crate::{
+        append::{
+            AppendError,
+            prepare::{CommitIdOrigin, prepared},
+        },
+        error,
     };
 
     /// A generated id gets a new one at most `NEW_COMMIT_ID_ATTEMPTS` times, and a rerun after a race is
@@ -169,11 +172,17 @@ mod tests {
 
     #[test]
     fn a_lost_connection_is_retried_once() {
-        let lost = || AppendError::from(sqlx::Error::Io(std::io::Error::other("reset")));
+        let lost = || {
+            AppendError::from(error::DbError::from(sqlx::Error::Io(
+                std::io::Error::other("reset"),
+            )))
+        };
         let mut reconnect = Reconnect::new();
 
         assert!(!reconnect.after(&AppendError::NoEvents));
-        assert!(!reconnect.after(&AppendError::from(sqlx::Error::RowNotFound)));
+        assert!(!reconnect.after(&AppendError::from(error::DbError::from(
+            sqlx::Error::RowNotFound
+        ))));
         assert!(reconnect.after(&lost()));
         assert!(!reconnect.after(&lost()));
     }

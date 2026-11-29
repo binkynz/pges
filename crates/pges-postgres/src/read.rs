@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use pges_core::{category, commit, event, frame, stream, version};
 
-use crate::{append, catalog, error, sql::statement, store};
+use crate::{append, catalog, error, error::DbResult as _, sql::statement, store};
 
 impl store::Store {
     /// The events of one stream from version `from` on, in version order. An event this code does not know
@@ -151,12 +151,6 @@ pub enum ReadError {
     Database(#[from] error::DbError),
 }
 
-impl From<sqlx::Error> for ReadError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::Database(source.into())
-    }
-}
-
 impl From<store::RegisterError> for ReadError {
     fn from(error: store::RegisterError) -> Self {
         match error {
@@ -202,14 +196,15 @@ pub(crate) async fn open_stream<E: event::Event>(
             stream_id: stream_id.as_uuid(),
         })
         .fetch_optional(&store.inner.pool)
-        .await?;
+        .await
+        .db()?;
     let Some(row) = row else {
         return Ok(None);
     };
 
     let category_id = category::CategoryId::new(row.category_id);
     if category_id != category.id {
-        let stream_category = store.category_by_id(category_id).await?;
+        let stream_category = store.category_by_id(category_id).await.db()?;
         return Err(match stream_category {
             Some(stream_category) => ReadError::CategoryMismatch {
                 stream_id,
@@ -319,13 +314,14 @@ impl<E: event::Event> Pager<E> {
                 page: PAGE,
             })
             .fetch_all_rows(&self.store.inner.pool)
-            .await?;
+            .await
+            .db()?;
         if rows.len() < PAGE as usize {
             self.finished = Finished::Yes;
         }
 
         for row in &rows {
-            self.decode_commit(row.row()?, out).await?;
+            self.decode_commit(row.row().db()?, out).await?;
         }
         if self.is_finished() && self.next_last_version <= self.span.last_version {
             return Err(self.missing_versions().await);
@@ -388,7 +384,7 @@ impl<E: event::Event> Pager<E> {
             }
 
             if self.category.types.name(stored.type_id).is_none() {
-                self.category.types = self.store.reload_types(self.category.id).await?;
+                self.category.types = self.store.reload_types(self.category.id).await.db()?;
             }
             let Some(type_name) = self.category.types.name(stored.type_id) else {
                 return Err(ReadError::UnknownEventType {

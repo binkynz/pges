@@ -7,6 +7,7 @@ use futures_util::FutureExt;
 use tokio::{sync::watch, time::Instant};
 
 use pges_core::{category, high_water, position};
+use pges_postgres::error::DbResult as _;
 
 use crate::{batch, handler, read, replica, subscription, waker};
 
@@ -276,8 +277,8 @@ impl Runner {
                 deliver::Delivered::Shutdown => return Ok(Step::Shutdown),
             }
         } else if cut > term.cursor {
-            let mut conn = self.ctx.pool.acquire().await?;
-            match self.ctx.checkpoint(&mut conn, term, cut).await? {
+            let mut conn = self.ctx.pool.acquire().await.db()?;
+            match self.ctx.checkpoint(&mut conn, term, cut).await.db()? {
                 checkpoint::Checkpoint::Moved(renewed) => lease::renew(term, renewed),
                 checkpoint::Checkpoint::Refused => return self.refused(term).await,
             }
@@ -443,7 +444,7 @@ impl Runner {
                     return Ok(Waited::Woken);
                 }
                 Some(Err(error)) => return Err(subscription::SubscribeError::Wake(error)),
-                None => match self.ctx.renew(term.shard, term.fence).await? {
+                None => match self.ctx.renew(term.shard, term.fence).await.db()? {
                     Some(deadline) => term.deadline = deadline,
                     None => return Ok(Waited::LostLease),
                 },

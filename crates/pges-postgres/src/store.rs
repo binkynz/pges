@@ -11,7 +11,10 @@ use sqlx::{ConnectOptions, PgConnection, PgPool, postgres::types::PgInterval};
 
 use pges_core::{category, event, frame, interval, store};
 
-use crate::{admin, catalog, error, migrate, route, sql, sql::typed::Query as _, unit_of_work};
+use crate::{
+    admin, catalog, error, error::DbResult as _, migrate, route, sql, sql::typed::Query as _,
+    unit_of_work,
+};
 
 /// A store: one PostgreSQL schema holding streams, commits and the log of one bounded context.
 ///
@@ -299,7 +302,7 @@ impl Store {
             return Ok(category);
         }
 
-        self.reload_categories().await?;
+        self.reload_categories().await.db()?;
 
         self.catalog()
             .category(name)
@@ -601,18 +604,12 @@ pub enum RegisterError {
     UnknownCategory(category::CategoryName),
     /// A database error.
     #[error(transparent)]
-    Database(error::DbError),
+    Database(#[from] error::DbError),
 }
 
 impl RegisterError {
     pub(crate) fn database(source: sqlx::Error) -> Self {
         Self::Database(source.into())
-    }
-}
-
-impl From<sqlx::Error> for RegisterError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::database(source)
     }
 }
 

@@ -895,7 +895,7 @@ async fn a_role_that_does_not_own_the_publication_creates_only_outbox_stores() -
                 let migrate::MigrateError::Failed { source, .. } = &error else {
                     panic!("{error}");
                 };
-                assert_eq!(source.code().as_deref(), Some("42501"), "{error}");
+                assert_eq!(source.code(), Some("42501"), "{error}");
                 assert!(store_names(&mut conn).await?.is_empty());
             }
         }
@@ -1130,7 +1130,7 @@ async fn a_migration_gives_up_on_a_table_lock_that_is_never_released() -> Result
         panic!("{error}");
     };
     assert_eq!(scope, "blocked");
-    assert_eq!(source.code().as_deref(), Some("55P03"));
+    assert_eq!(source.code(), Some("55P03"));
     // Eight attempts of one second each, and the pauses between them.
     assert!(elapsed >= std::time::Duration::from_secs(8), "{elapsed:?}");
     assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");

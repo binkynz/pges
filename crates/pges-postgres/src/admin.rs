@@ -25,7 +25,9 @@ use sqlx::{
 use pges_core::{category, interval, position, store};
 
 use crate::{
-    error, freeze, ident, limit, lock, retention,
+    error,
+    error::DbResult as _,
+    freeze, ident, limit, lock, retention,
     sql::{self, statement, template, typed::Query as _},
 };
 
@@ -131,7 +133,7 @@ impl Admin {
     /// It reads the catalog only and does not take the maintenance lock, so it answers while maintenance,
     /// retention or a freeze runs.
     pub async fn partition_headroom(&self) -> Result<PartitionHeadroom, PartitionHeadroomError> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.pool.acquire().await.db()?;
 
         partition_headroom(&mut conn, self).await
     }
@@ -444,17 +446,11 @@ pub enum PartitionHeadroomError {
     Database(#[from] error::DbError),
 }
 
-impl From<sqlx::Error> for PartitionHeadroomError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::Database(source.into())
-    }
-}
-
 impl From<EnsureError> for RegisterCategoryError {
     fn from(error: EnsureError) -> Self {
         match error {
             EnsureError::NameTaken(name) => Self::NameTaken { name },
-            EnsureError::Database(source) => source.into(),
+            EnsureError::Database(source) => error::DbError::from(source).into(),
         }
     }
 }
@@ -463,7 +459,7 @@ impl From<EnsureError> for ChangeBucketError {
     fn from(error: EnsureError) -> Self {
         match error {
             EnsureError::NameTaken(name) => Self::NameTaken { name },
-            EnsureError::Database(source) => source.into(),
+            EnsureError::Database(source) => error::DbError::from(source).into(),
         }
     }
 }
@@ -472,7 +468,7 @@ impl From<EnsureError> for MaintainError {
     fn from(error: EnsureError) -> Self {
         match error {
             EnsureError::NameTaken(name) => Self::NameTaken { name },
-            EnsureError::Database(source) => source.into(),
+            EnsureError::Database(source) => error::DbError::from(source).into(),
         }
     }
 }
@@ -480,24 +476,6 @@ impl From<EnsureError> for MaintainError {
 impl From<retention::KeepTooLong> for RegisterCategoryError {
     fn from(retention::KeepTooLong(keep): retention::KeepTooLong) -> Self {
         Self::KeepTooLong(keep)
-    }
-}
-
-impl From<sqlx::Error> for RegisterCategoryError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::Database(source.into())
-    }
-}
-
-impl From<sqlx::Error> for ChangeBucketError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::Database(source.into())
-    }
-}
-
-impl From<sqlx::Error> for MaintainError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::Database(source.into())
     }
 }
 
@@ -588,15 +566,13 @@ async fn register_category(
     let mut retry = LockRetry::new();
 
     loop {
-        let mut tx = conn.begin().await?;
+        let mut tx = conn.begin().await.db()?;
         match register_in_transaction(&mut tx, admin, name, &config).await {
             Ok(()) => {
-                tx.commit().await?;
+                tx.commit().await.db()?;
                 return Ok(());
             }
-            Err(RegisterCategoryError::Database(error))
-                if retry.retries(error.code().as_deref()) =>
-            {
+            Err(RegisterCategoryError::Database(error)) if retry.retries(error.code()) => {
                 // A failed rollback leaves the connection unusable: report why the attempt failed, not
                 // why the rollback did. The session closes the connection when it is dropped.
                 if tx.rollback().await.is_err() {
@@ -620,7 +596,7 @@ async fn register_in_transaction(
 ) -> Result<(), RegisterCategoryError> {
     let (retention, retain_for) = match &config.retention {
         Some(policy) => retention::to_columns(policy)?,
-        None => retention::store_default(conn, admin.store()).await?,
+        None => retention::store_default(conn, admin.store()).await.db()?,
     };
     admin
         .sql()
@@ -633,7 +609,8 @@ async fn register_in_transaction(
             retain_for,
         })
         .execute(&mut *conn)
-        .await?;
+        .await
+        .db()?;
     let row = admin
         .sql()
         .categories
@@ -642,7 +619,8 @@ async fn register_in_transaction(
             name: name.as_str(),
         })
         .fetch_one(&mut *conn)
-        .await?;
+        .await
+        .db()?;
     let category_id = category::CategoryId::new(row.category_id);
     let bucket = Bucket::from_interval(&row.bucket)
         .ok_or(RegisterCategoryError::UnsupportedBucket { category: name })?;
@@ -683,7 +661,8 @@ async fn change_bucket(
             bucket: bucket.interval(),
         })
         .fetch_optional(&mut *conn)
-        .await?;
+        .await
+        .db()?;
     let Some(category_id) = row.map(|row| category::CategoryId::new(row.category_id)) else {
         return Err(ChangeBucketError::UnknownCategory(name));
     };
@@ -748,7 +727,8 @@ async fn maintain(conn: &mut PgConnection, admin: &Admin) -> Result<(), Maintain
         .category_buckets
         .bind(statement::category_buckets::Params {})
         .fetch_all(&mut *conn)
-        .await?;
+        .await
+        .db()?;
 
     for row in categories {
         let category_id = category::CategoryId::new(row.category_id);
@@ -1094,7 +1074,8 @@ async fn partition_headroom(
         .leaf_headroom
         .bind(statement::leaf_headroom::Params {})
         .fetch_all(&mut *conn)
-        .await?;
+        .await
+        .db()?;
     let mut categories = Vec::with_capacity(rows.len());
     for row in rows {
         // Names become part of DDL; the categories table's CHECK already enforces this.
@@ -1118,14 +1099,16 @@ async fn partition_headroom(
             log: &format!("{}.log", admin.store()),
         })
         .fetch_one(&mut *conn)
-        .await?
+        .await
+        .db()?
         .max;
     let last_position = admin
         .sql()
         .last_position
         .bind(statement::last_position::Params {})
         .fetch_one(&mut *conn)
-        .await?
+        .await
+        .db()?
         .coalesce;
     let end = newest.map(|n| n.saturating_add(1).saturating_mul(LOG_PARTITION_SPAN));
     let log = LogHeadroom {

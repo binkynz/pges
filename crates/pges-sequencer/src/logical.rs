@@ -531,8 +531,8 @@ pub enum ResequenceError {
     Source(#[from] source::SourceError),
 }
 
-impl From<sqlx::Error> for ResequenceError {
-    fn from(error: sqlx::Error) -> Self {
+impl From<pges_postgres::error::DbError> for ResequenceError {
+    fn from(error: pges_postgres::error::DbError) -> Self {
         Self::Source(error.into())
     }
 }

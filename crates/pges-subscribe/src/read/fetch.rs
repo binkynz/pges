@@ -6,6 +6,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use pges_core::{category, position};
+use pges_postgres::error::DbResult as _;
 
 use crate::{read, sql, sql::statement, subscription};
 
@@ -21,7 +22,8 @@ impl read::Reader {
             sql::FetchCommits::Whole(fetch) => fetch
                 .bind(statement::fetch_commits::Params { commit_ids })
                 .fetch_all(pool)
-                .await?
+                .await
+                .db()?
                 .into_iter()
                 .map(CommitData::from_whole)
                 .collect(),
@@ -32,7 +34,8 @@ impl read::Reader {
                     shard: i64::from(self.shard),
                 })
                 .fetch_all(pool)
-                .await?
+                .await
+                .db()?
                 .into_iter()
                 .map(CommitData::from_sharded)
                 .collect(),
@@ -68,7 +71,8 @@ impl read::Reader {
                 commit_ids: &commit_ids,
             })
             .fetch_all(&self.pool)
-            .await?;
+            .await
+            .db()?;
 
         Ok(rows
             .into_iter()

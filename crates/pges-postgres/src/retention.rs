@@ -17,7 +17,9 @@ use uuid::Uuid;
 use pges_core::{aggregate, category, event, position, stream};
 
 use crate::{
-    admin, error, ident, limit, lock,
+    admin, error,
+    error::DbResult as _,
+    ident, limit, lock,
     sql::{statement, template, typed::Query as _},
     store,
 };
@@ -49,7 +51,7 @@ impl admin::Admin {
 
         self.end_session(conn).await;
 
-        match updated?.rows_affected() {
+        match updated.db()?.rows_affected() {
             0 => Err(SetRetentionError::UnknownCategory(name)),
             _ => Ok(()),
         }
@@ -77,7 +79,7 @@ impl admin::Admin {
 
         self.end_session(conn).await;
 
-        match updated?.rows_affected() {
+        match updated.db()?.rows_affected() {
             0 => Err(SetDefaultRetentionError::StoreNotFound(
                 self.store_name().clone(),
             )),
@@ -458,12 +460,6 @@ pub enum PruneLogError {
     LockTimeout(lock::LockTimeout),
 }
 
-impl From<sqlx::Error> for SetRetentionError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::Database(source.into())
-    }
-}
-
 impl From<KeepTooLong> for SetRetentionError {
     fn from(KeepTooLong(keep): KeepTooLong) -> Self {
         Self::KeepTooLong(keep)
@@ -476,30 +472,12 @@ impl From<KeepTooLong> for SetDefaultRetentionError {
     }
 }
 
-impl From<sqlx::Error> for SetDefaultRetentionError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::Database(source.into())
-    }
-}
-
-impl From<sqlx::Error> for RetentionError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::Database(source.into())
-    }
-}
-
 impl From<limit::WriterRoleError> for RetentionError {
     fn from(source: limit::WriterRoleError) -> Self {
         match source {
             limit::WriterRoleError::Database(error) => Self::Database(error),
             other => Self::WriterRole(other),
         }
-    }
-}
-
-impl From<sqlx::Error> for PruneLogError {
-    fn from(source: sqlx::Error) -> Self {
-        Self::Database(source.into())
     }
 }
 
@@ -665,13 +643,14 @@ async fn apply_retention(
     config: &RetentionConfig,
 ) -> Result<RetentionReport, RetentionError> {
     let store = admin.store();
-    if let Some(reason) = halted(conn).await? {
+    if let Some(reason) = halted(conn).await.db()? {
         return Err(RetentionError::SequencerHalted(reason));
     }
     let limits = statement::writer_limits::Query::fixed()
         .bind(statement::writer_limits::Params { store })
         .fetch_optional(&mut *conn)
-        .await?;
+        .await
+        .db()?;
     let Some(statement::writer_limits::Row {
         max_clock_skew: skew,
         max_txn_age: txn_age,
@@ -688,7 +667,8 @@ async fn apply_retention(
         .retention_categories
         .bind(statement::retention_categories::Params {})
         .fetch_all(&mut *conn)
-        .await?;
+        .await
+        .db()?;
     let mut categories = Vec::with_capacity(rows.len());
     for row in rows {
         categories.push(CategoryRetention {
@@ -727,8 +707,10 @@ async fn apply_retention(
             }
         };
 
-        let parent = admin::plain(&ident::category_partition(category_name.as_str()))?;
-        drop_detached_leaves(conn, admin.store_name(), category_name, &parent).await?;
+        let parent = admin::plain(&ident::category_partition(category_name.as_str())).db()?;
+        drop_detached_leaves(conn, admin.store_name(), category_name, &parent)
+            .await
+            .db()?;
 
         let leaves = statement::leaves_past_retention::Query::fixed()
             .bind(statement::leaves_past_retention::Params {
@@ -738,7 +720,8 @@ async fn apply_retention(
                 max_txn_age: margins.txn_age,
             })
             .fetch_all(&mut *conn)
-            .await?;
+            .await
+            .db()?;
         let mut scan_from = category.scan_from;
         for row in leaves {
             // Leaves go oldest first: skipping one would move the horizon past commits that stay.
@@ -785,7 +768,7 @@ async fn apply_retention(
             }
         }
     }
-    report.log_partitions = drop_log_partitions(conn, admin).await?;
+    report.log_partitions = drop_log_partitions(conn, admin).await.db()?;
 
     Ok(report)
 }
@@ -825,8 +808,10 @@ async fn retire_leaf(
 
     // An earlier run recorded the horizon and was interrupted while detaching.
     if leaf.detaching {
-        detach_and_drop(conn, store, parent, &leaf.name).await?;
-        let raised = horizon_of(conn, admin, category.id).await?;
+        detach_and_drop(conn, store, parent, &leaf.name)
+            .await
+            .db()?;
+        let raised = horizon_of(conn, admin, category.id).await.db()?;
         // The interrupted run's scan is not known, so it counts as one that stopped at the end of the log.
         forget_deleted(
             conn,
@@ -839,7 +824,8 @@ async fn retire_leaf(
                 stop: Stop::EndOfLog,
             },
         )
-        .await?;
+        .await
+        .db()?;
 
         return Ok(LeafOutcome::Dropped(Horizon::read(
             category.id,
@@ -848,28 +834,33 @@ async fn retire_leaf(
         )?));
     }
 
-    let scan = scan_log(conn, admin, category, &leaf_values, leaf.upper, &retire).await?;
+    let scan = scan_log(conn, admin, category, &leaf_values, leaf.upper, &retire)
+        .await
+        .db()?;
     if !scan.sequenced {
         return Ok(LeafOutcome::Refused(RefusalReason::NotSequenced));
     }
 
-    let mut tx = conn.begin().await?;
-    if let Some(reason) = halted(&mut tx).await? {
-        tx.rollback().await?;
+    let mut tx = conn.begin().await.db()?;
+    if let Some(reason) = halted(&mut tx).await.db()? {
+        tx.rollback().await.db()?;
         return Err(RetentionError::SequencerHalted(reason));
     }
     let blocking = match retire.policy {
         Policy::Window => {
-            let streams = live_streams(&mut tx, &leaf_values, retire.retain_for).await?;
+            let streams = live_streams(&mut tx, &leaf_values, retire.retain_for)
+                .await
+                .db()?;
             (!streams.is_empty()).then_some(RefusalReason::LiveStreams(streams))
         }
         Policy::SnapshotAndTruncate { state_version } => {
-            let streams =
-                missing_snapshots(&mut tx, &leaf_values, category.id, state_version).await?;
+            let streams = missing_snapshots(&mut tx, &leaf_values, category.id, state_version)
+                .await
+                .db()?;
             (!streams.is_empty()).then_some(RefusalReason::MissingSnapshots(streams))
         }
     };
-    tx.rollback().await?;
+    tx.rollback().await.db()?;
     if let Some(reason) = blocking {
         return Ok(LeafOutcome::Refused(reason));
     }
@@ -878,19 +869,21 @@ async fn retire_leaf(
     // that are about to be dropped. Lock waits refuse the leaf rather than stop the run.
     match raise_floors(conn, &leaf_values).await {
         Err(e) if lock_conflict(&e) => return Ok(LeafOutcome::Refused(RefusalReason::Busy)),
-        raised => raised?,
+        raised => raised.db()?,
     }
     let raised = match raise_horizon(conn, admin, category.id, &scan).await {
         Err(HorizonError::Database(e)) if lock_conflict(&e) => {
             return Ok(LeafOutcome::Refused(RefusalReason::Busy));
         }
-        Err(HorizonError::Database(e)) => return Err(e.into()),
+        Err(HorizonError::Database(e)) => return Err(error::DbError::from(e).into()),
         Err(HorizonError::Halted(reason)) => return Err(RetentionError::SequencerHalted(reason)),
         Ok(raised) => raised,
     };
     let horizon = raised.horizon_position;
 
-    detach_and_drop(conn, store, parent, &leaf.name).await?;
+    detach_and_drop(conn, store, parent, &leaf.name)
+        .await
+        .db()?;
     forget_deleted(
         conn,
         admin,
@@ -902,7 +895,8 @@ async fn retire_leaf(
             stop: scan.stop,
         },
     )
-    .await?;
+    .await
+    .db()?;
 
     // Only once the leaf is gone: a run interrupted before the drop scans the leaf again from the old
     // start, and its commits below the new start would look unsequenced. `prune_log` deletes up to it too.
@@ -916,7 +910,8 @@ async fn retire_leaf(
                 scan_from: next,
             })
             .execute(&mut *conn)
-            .await?;
+            .await
+            .db()?;
         *retire.scan_from = (*retire.scan_from).max(next);
     }
 
@@ -1412,7 +1407,8 @@ async fn prune_log(
             name: name.as_str(),
         })
         .fetch_optional(&mut *conn)
-        .await?;
+        .await
+        .db()?;
     let Some(statement::prune_category::Row {
         category_id,
         retention_scan_from: scan_from,
@@ -1422,7 +1418,7 @@ async fn prune_log(
     };
 
     let mut pruned = PrunedLog::default();
-    for partition in log_partitions(conn, admin.store_name()).await? {
+    for partition in log_partitions(conn, admin.store_name()).await.db()? {
         let lower = partition.number.saturating_mul(admin::LOG_PARTITION_SPAN);
         if lower > scan_from {
             break;
@@ -1435,15 +1431,17 @@ async fn prune_log(
             .store(admin.store_name())
             .category(name)
             .ident(template::IdentPlaceholder::LogPartition, &partition.name);
-        let deleted =
-            delete_log_rows(conn, &values, admin.store_name(), category_id, scan_from).await?;
+        let deleted = delete_log_rows(conn, &values, admin.store_name(), category_id, scan_from)
+            .await
+            .db()?;
         if deleted > 0 {
             conn.execute(statement::VACUUM_LOG_PARTITION.render_text(&values))
-                .await?;
+                .await
+                .db()?;
         }
         pruned.rows += deleted;
     }
-    pruned.log_partitions = drop_log_partitions(conn, admin).await?;
+    pruned.log_partitions = drop_log_partitions(conn, admin).await.db()?;
 
     Ok(pruned)
 }

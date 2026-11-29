@@ -5,6 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 use sqlx::PgPool;
 
 use pges_core::{category, position, store};
+use pges_postgres::error::DbResult as _;
 
 use crate::{read, sql, sql::statement, subscription};
 
@@ -112,7 +113,8 @@ impl read::Reader {
             .types
             .bind(statement::event_types::Params { category_ids: &ids })
             .fetch_all(&self.pool)
-            .await?;
+            .await
+            .db()?;
         for row in rows {
             self.categories
                 .add_type(row.category_id, row.event_type_id, row.name);
@@ -139,7 +141,8 @@ impl read::Reader {
                 category_ids: &missing,
             })
             .fetch_all(&self.pool)
-            .await?;
+            .await
+            .db()?;
         for row in rows {
             let id = category::CategoryId::new(row.category_id);
             let interned =
@@ -170,7 +173,8 @@ pub(crate) async fn resolve(
         .categories
         .bind(statement::categories::Params { names: &bound })
         .fetch_all(pool)
-        .await?;
+        .await
+        .db()?;
     let found = rows
         .into_iter()
         .map(|row| (category::CategoryId::new(row.category_id), row.name))

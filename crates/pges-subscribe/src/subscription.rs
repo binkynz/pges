@@ -1080,7 +1080,7 @@ pub enum SubscribeError {
     Wake(waker::WakeError),
     /// A database error. Retried.
     #[error(transparent)]
-    Database(pges_postgres::error::DbError),
+    Database(#[from] pges_postgres::error::DbError),
     /// The subscription's task panicked or was cancelled.
     #[error("the subscription task panicked or was cancelled")]
     Aborted,
@@ -1090,12 +1090,6 @@ impl SubscribeError {
     /// Whether the subscription retries after this error instead of stopping.
     pub fn is_retried(&self) -> bool {
         matches!(self, Self::Database(_) | Self::Wake(_))
-    }
-}
-
-impl From<sqlx::Error> for SubscribeError {
-    fn from(error: sqlx::Error) -> Self {
-        Self::Database(error.into())
     }
 }
 

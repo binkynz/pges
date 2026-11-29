@@ -42,8 +42,11 @@ impl DbError {
     }
 
     /// The SQLSTATE code the server reported, if the error came from the server.
-    pub fn code(&self) -> Option<String> {
-        sqlstate(&self.source)
+    pub fn code(&self) -> Option<&str> {
+        self.source
+            .as_database_error()?
+            .try_downcast_ref::<PgDatabaseError>()
+            .map(PgDatabaseError::code)
     }
 
     pub(crate) fn is_connection_loss(&self) -> bool {
@@ -111,6 +114,20 @@ impl error::Error for DbError {
 impl From<sqlx::Error> for DbError {
     fn from(source: sqlx::Error) -> Self {
         Self { source }
+    }
+}
+
+/// Turns a driver result into one whose error converts, with `?`, into an operation's error enum. For the
+/// pges crates; not part of the public API.
+#[doc(hidden)]
+pub trait DbResult<T> {
+    /// The result with its error wrapped in a [`DbError`].
+    fn db(self) -> Result<T, DbError>;
+}
+
+impl<T> DbResult<T> for Result<T, sqlx::Error> {
+    fn db(self) -> Result<T, DbError> {
+        self.map_err(DbError::from)
     }
 }
 

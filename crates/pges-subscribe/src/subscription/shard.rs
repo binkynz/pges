@@ -19,6 +19,7 @@ use tokio::{
 };
 
 use pges_core::{category, high_water, position};
+use pges_postgres::error::DbResult as _;
 
 use crate::{read, sql::statement, subscription, waker};
 
@@ -193,7 +194,8 @@ impl Coordinator {
                 lease: self.ctx.lease.interval,
             })
             .fetch_one(&self.ctx.pool)
-            .await?
+            .await
+            .db()?
             .members;
         let members = u16::try_from(members.max(1)).unwrap_or(u16::MAX);
         let share = usize::from(self.shards.get().div_ceil(members));

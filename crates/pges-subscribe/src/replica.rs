@@ -28,6 +28,7 @@ use tokio::{
 };
 
 use pges_core::{interval, lsn};
+use pges_postgres::error::DbResult as _;
 use pges_postgres::sql::typed::Query as _;
 
 use crate::{sql, subscription};
@@ -186,7 +187,7 @@ impl Reader {
             Target::Reached => return Ok(Ready::Replica),
             Target::At(lsn) | Target::Hint(lsn) => lsn,
             Target::Primary => {
-                let lsn = insert_lsn(primary).await?;
+                let lsn = insert_lsn(primary).await.db()?;
                 self.target = Target::At(lsn);
                 lsn
             }
@@ -203,13 +204,13 @@ impl Reader {
                 // Checked only once the replica is behind it, so a real notice costs no round trip to the
                 // primary when the replica has kept up.
                 Ok((Replayed::At(_), _)) if matches!(self.target, Target::Hint(_)) => {
-                    target = target.min(insert_lsn(primary).await?);
+                    target = target.min(insert_lsn(primary).await.db()?);
                     self.target = Target::At(target);
                     continue;
                 }
                 Ok((Replayed::At(_), _)) => {}
                 Err(_) if self.fallback.is_some() => {}
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(pges_postgres::error::DbError::from(error).into()),
             }
 
             let mut wait = pause;
