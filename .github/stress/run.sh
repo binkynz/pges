@@ -3,7 +3,7 @@
 # container with few CPUs, several at once. Prints a table of runs and failures per test and exits 1 if any
 # run failed. If the server stops (killed, out of memory, Docker gone), the runs stop, the runs that failed
 # because of it are not counted as test failures, and it exits 1 saying the server was lost. docs/testing.md
-# (Stress) describes it.
+# (Stress and nightly runs) describes it.
 #
 # Settings (environment):
 #   STRESS_BUDGET_SECS      time to keep starting runs (default 2700)

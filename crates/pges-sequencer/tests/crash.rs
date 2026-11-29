@@ -1,7 +1,6 @@
-//! Crash correctness (design.md, Spikes before building, spike 2): a sequencer killed at an exact point of
-//! its batch loop, under concurrent appends, with the outbox and the logical source. After a restart, or a
-//! standby taking over, no commit appears twice in the log, positions are gap-free, every commit is
-//! sequenced exactly once, and the log keeps commit order in each category and in the store.
+//! Crash correctness: a sequencer killed at an exact point of its batch loop, under concurrent appends, with the outbox
+//! and the logical source. After a restart, or a standby taking over, no commit appears twice in the log, positions are
+//! gap-free, every commit is sequenced exactly once, and the log keeps commit order in each category and in the store.
 //!
 //! The fault points come from a wrapper around the real source (`Faulty`), which stops the sequencer inside
 //! `next`, `ack` or `ready`, so the kill lands at the same step every run:

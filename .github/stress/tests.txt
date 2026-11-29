@@ -1,5 +1,5 @@
 # Tests the nightly stress workflow (.github/workflows/stress.yml) runs over and over under contention.
-# docs/testing.md (Stress) explains the choice. One test per line:
+# docs/testing.md (Stress and nightly runs) explains the choice. One test per line:
 #
 #   <package> <target> <test> [weight]
 #

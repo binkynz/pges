@@ -1,10 +1,9 @@
-//! A live replication slot invalidated by the server (design.md, spike 7): in a private PostgreSQL 18
-//! container with `max_slot_wal_keep_size = 1MB`, the slot falls behind while the sequencer streams and
-//! writers keep appending, a checkpoint invalidates it (`wal_removed`) and ends the walsender, and the
-//! sequencer halts instead of recreating it. `resequence`, run while the writers go on, recovers every commit
-//! the slot never delivered; the restarted sequencer resumes from the new slot. Every commit then has
-//! exactly one log row, positions are gap-free, and appends made after the resequence are sequenced after
-//! the recovered ones, in commit order.
+//! A live replication slot invalidated by the server (see docs/decisions/0007-halt-on-slot-loss.md): in a private
+//! PostgreSQL 18 container with `max_slot_wal_keep_size = 1MB`, the slot falls behind while the sequencer streams and
+//! writers keep appending, a checkpoint invalidates it (`wal_removed`) and ends the walsender, and the sequencer halts
+//! instead of recreating it. `resequence`, run while the writers go on, recovers every commit the slot never delivered;
+//! the restarted sequencer resumes from the new slot. Every commit then has exactly one log row, positions are
+//! gap-free, and appends made after the resequence are sequenced after the recovered ones, in commit order.
 //!
 //! The setting must not be used on the shared test server, where it would invalidate other tests' slots, so
 //! this test starts its own container (`pges-test-slot-loss-<uuid>`) and removes it at the end. It skips

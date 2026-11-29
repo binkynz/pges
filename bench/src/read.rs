@@ -1,5 +1,5 @@
-//! Spike 3, in part: the rate at which a subscription catches up by reading the log joined with `commits`,
-//! and `load` latency by stream length.
+//! Catch-up and load: the rate at which a subscription catches up by reading the log joined with `commits`, and `load`
+//! latency by stream length.
 //!
 //! Catch-up: `--events` single-event commits are appended and sequenced with the logical source, the
 //! sequencer stops, the database is vacuumed and analysed, and a subscription starts from the beginning. It
