@@ -96,6 +96,25 @@ async fn queries_match_their_registry_types() -> Result<()> {
     db.cleanup().await
 }
 
+/// A leaf's commit id bound is read from the catalog with a pattern that matches only the 8-4-4-4-12 shape of
+/// a UUID. The catalog filter can run before the joins that keep the store's leaves, so a looser pattern
+/// could take another table's bound (a log partition's position) and fail its cast to uuid.
+#[test]
+fn leaf_bounds_match_only_a_uuid() {
+    const UUID: &str = "''([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})''";
+
+    let mut checked = 0;
+    for file in statement::ALL.iter().flat_map(|statement| statement.files) {
+        for line in template::body(file.text).lines() {
+            if line.contains("relpartbound") && line.contains("::uuid") {
+                assert!(line.contains(UUID), "{}: {line}", file.path);
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 5, "{checked}");
+}
+
 #[test]
 fn every_query_is_typed() {
     let queries: BTreeSet<&str> = statement::ALL

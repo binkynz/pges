@@ -12,7 +12,7 @@ WHERE n.nspname = $1 AND c.relkind = 'r' AND NOT c.relispartition AND c.relname 
                    CASE WHEN length(substring(c.relname FROM '([0-9]+)$')) = 6
                         THEN 'YYYYMM' ELSE 'YYYYMMDD' END)
       < (SELECT min(uuid_extract_timestamp(
-                substring(pg_get_expr(p.relpartbound, p.oid) FROM 'FROM \(''([0-9a-f-]{36})''\)')::uuid))
+                substring(pg_get_expr(p.relpartbound, p.oid) FROM 'FROM \(''([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})''\)')::uuid))
          FROM pg_inherits i JOIN pg_class p ON p.oid = i.inhrelid
          WHERE i.inhparent = to_regclass($3))
 ORDER BY 1
