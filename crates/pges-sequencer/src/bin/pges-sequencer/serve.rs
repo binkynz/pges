@@ -1,15 +1,54 @@
 //! The gRPC watch server's options, and serving it.
 
-use std::net::SocketAddr;
 #[cfg(feature = "watch-grpc-tls")]
 use std::path::PathBuf;
+use std::{net::SocketAddr, num::NonZeroUsize};
 
 use clap::error::ErrorKind;
 
 use pges_core::non_empty;
 use pges_sequencer::{grpc, watch};
 
-use crate::{cli, run};
+use crate::cli;
+
+/// The gRPC watch server's options.
+#[derive(Debug, clap::Args)]
+pub(crate) struct Grpc {
+    /// Serve the gRPC watch (pges.watch.v1.Watch) on this address, for example `0.0.0.0:50051`, or on every
+    /// address a host name resolves to, for example `localhost:50051`.
+    #[arg(long, env = "PGES_GRPC_LISTEN", value_parser = listen_address)]
+    pub(crate) grpc_listen: Option<ListenAddress>,
+
+    /// Most gRPC watch streams open at once; more are refused with RESOURCE_EXHAUSTED. Default: 10000.
+    #[arg(long, env = "PGES_GRPC_MAX_STREAMS")]
+    grpc_max_streams: Option<NonZeroUsize>,
+
+    #[cfg(feature = "watch-grpc-tls")]
+    #[command(flatten)]
+    tls: GrpcTls,
+}
+
+/// The gRPC watch server's TLS files.
+#[cfg(feature = "watch-grpc-tls")]
+#[derive(Debug, clap::Args)]
+pub(crate) struct GrpcTls {
+    /// The gRPC watch's certificate chain, a PEM file. With --grpc-tls-key, the watch is served over TLS.
+    #[arg(long, env = "PGES_GRPC_TLS_CERT", requires = "grpc_tls_key")]
+    grpc_tls_cert: Option<PathBuf>,
+
+    /// The private key of --grpc-tls-cert, a PEM file.
+    #[arg(
+        long,
+        env = "PGES_GRPC_TLS_KEY",
+        requires = "grpc_tls_cert",
+        hide_env_values = true
+    )]
+    grpc_tls_key: Option<PathBuf>,
+
+    /// Require every gRPC client to present a certificate signed by this CA, a PEM file (mutual TLS).
+    #[arg(long, env = "PGES_GRPC_TLS_CLIENT_CA", requires = "grpc_tls_cert")]
+    grpc_tls_client_ca: Option<PathBuf>,
+}
 
 /// The gRPC watch server's address and settings.
 #[derive(Debug)]
@@ -24,14 +63,14 @@ pub(crate) struct ListenAddress(pub(crate) String);
 
 impl GrpcPlan {
     /// `None` without `--grpc-listen`; the gRPC options need it.
-    pub(crate) fn new(args: &run::Args) -> Result<Option<Self>, clap::Error> {
+    pub(crate) fn new(args: &Grpc) -> Result<Option<Self>, clap::Error> {
         let mut config = grpc::WatchConfig::default();
         if let Some(max_streams) = args.grpc_max_streams {
             config.max_streams = max_streams;
         }
         #[cfg(feature = "watch-grpc-tls")]
         {
-            config.tls = server_tls(args)?;
+            config.tls = server_tls(&args.tls)?;
         }
 
         let Some(listen) = args.grpc_listen.clone() else {
@@ -57,7 +96,7 @@ impl GrpcPlan {
 
 /// Reads and checks the TLS files, so a missing or invalid one exits with status 2 before anything connects.
 #[cfg(feature = "watch-grpc-tls")]
-fn server_tls(args: &run::Args) -> Result<Option<grpc::ServerTls>, clap::Error> {
+fn server_tls(args: &GrpcTls) -> Result<Option<grpc::ServerTls>, clap::Error> {
     let (Some(cert), Some(key)) = (&args.grpc_tls_cert, &args.grpc_tls_key) else {
         return Ok(None);
     };
