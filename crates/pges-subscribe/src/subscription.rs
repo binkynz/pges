@@ -1535,6 +1535,16 @@ impl Runner {
         };
         self.status
             .send_if_modified(|status| replace(&mut status.high_water, page.head));
+        if let Some(pause) = page.pause {
+            // A log row's commit is not visible yet: the page is empty, and the same page is read again.
+            let (waited, lease) =
+                renewing(&self.ctx, term, sleep_or_shutdown(pause, shutdown)).await;
+            return Ok(match (lease, waited) {
+                (Lease::Lost, _) => Step::LostLease,
+                (Lease::Held, Wait::Shutdown) => Step::Shutdown,
+                (Lease::Held, Wait::Elapsed) => Step::More,
+            });
+        }
 
         let cut = page.batch.last_position();
         if !page.batch.is_empty() {

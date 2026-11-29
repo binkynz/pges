@@ -2137,6 +2137,7 @@ dependencies = [
  "tokio",
  "tonic",
  "tracing",
+ "tracing-subscriber",
  "trybuild",
  "uuid",
 ]
