@@ -140,9 +140,12 @@ impl<S: Query> Rendered<S> {
     }
 
     fn new(sql: impl Into<Cow<'static, str>>) -> Self {
+        let sql = sql.into();
+        template::debug_assert_filled(S::STATEMENT.name, &sql);
+
         // The text is the registry's, with only validated placeholder values filled in. Shared,
         // so binding it does not copy it.
-        let sql = match sql.into() {
+        let sql = match sql {
             Cow::Borrowed(sql) => SqlStr::from_static(sql),
             Cow::Owned(sql) => AssertSqlSafe(Arc::<str>::from(sql)).into_sql_str(),
         };
