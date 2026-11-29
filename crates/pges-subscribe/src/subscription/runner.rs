@@ -12,7 +12,7 @@ use crate::{batch, handler, read, replica, subscription, waker};
 
 use super::{checkpoint, ctx, definition, deliver, lease, setup, shard};
 
-/// Runs `subscription` until `shutdown` resolves or a fatal error occurs; see
+/// Runs `configured` until `shutdown` resolves or a fatal error occurs; see
 /// [`subscription::Subscription::run_until`].
 pub(super) async fn run(
     configured: subscription::Subscription,
