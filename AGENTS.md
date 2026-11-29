@@ -43,7 +43,7 @@ Import groups, separated by a blank line:
 ## Comments and docs
 
 This is a published library, so every public item has a `///` doc and each crate root has `//!` docs; docs.rs
-is the user manual. Docs say what the item guarantees and when it fails, not how it is implemented.
+is the user manual. Public docs say what the item guarantees and how it fails, not how it is implemented.
 `#![warn(missing_docs)]` in every published crate.
 
 The workspace and each crate have a `README.md`. A hidden `#[cfg(doctest)]` item in the crate's `lib.rs`
@@ -51,10 +51,24 @@ includes it, so its code runs as doctests. The workspace README is outside every
 `pges-examples` (not published) includes it. README code follows these rules and must compile. Examples that
 need a database are `no_run`.
 
-Everywhere else, the code names things; if a name doesn't carry the meaning, rename it. Comments are only for:
+Everywhere else, the code names things; if a name doesn't carry the meaning, rename it. A private item gets a
+`///` only when its name is not enough. A `//` comment is only for:
 
-- a constraint invisible from the code (why an order, a lock, a sequence setting matters);
+- a constraint the code cannot show (why an order, a lock, a sequence setting matters);
 - TODOs and design questions.
+
+Comments say why, not what the next lines do: no step-by-step narration. Keep them plain and short.
+
+## Constants
+
+- Every tunable or protocol-relevant number (a timeout, a batch size, a SQLSTATE) is a named `const` in the
+  module that owns it, with a `///` saying why it has that value.
+- Fixed internal durations are `const Duration`; durations a user configures go through `interval::Interval`
+  and `interval!`.
+- A shared value (a backoff policy, a close timeout) is defined once and used everywhere it applies
+  (`admin::LockRetry`, `source::CLOSE_TIMEOUT`).
+- A literal `Duration::from_*` outside a `const` is allowed only in tests. `ci/literals.sh` checks `src/`,
+  treating everything after a file's first `#[cfg(test)]` as test code.
 
 ## Whitespace
 
@@ -235,7 +249,7 @@ PGES_TEST_BACKEND=docker cargo test
 nix develop -c pg-up             # optional local PostgreSQL 18
 ```
 
-Before opening a pull request, run what CI runs: `cargo fmt --all --check`,
+Before opening a pull request, run what CI runs: `cargo fmt --all --check`, `bash ci/literals.sh`,
 `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features`,
 `cargo test -p pges-core -p pges-postgres -p pges-subscribe -p pges-sequencer` (default features: the
 examples crate turns on `otel` and other optional features for every crate in a workspace run),
