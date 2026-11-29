@@ -149,6 +149,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 
 ### Fixed
 
+- A subscription whose waker read a corrupt log row (`WakeError::Corrupt`) stops with that error instead of
+  retrying it forever as `State::Recovering`; sharded subscriptions too. `Wakers` fails at once when one of
+  its wakers does so. `WakeError::is_retried` (new) says which waker errors a subscription retries.
 - `pges-sequencer bootstrap --help` and `resequence --help` describe `--database-url` as the database they
   act on, not "the database to sequence".
 - The logical source no longer sequences a commit before it is visible on the primary. A writer waiting for

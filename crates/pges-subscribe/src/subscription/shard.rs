@@ -545,7 +545,7 @@ impl waker::Waker for Fanned {
         self.seen = wake.generation;
 
         match wake.error {
-            Some(error) => Err(waker::WakeError::Other(Box::new(FannedError(error)))),
+            Some(error) => Err(fanned(error)),
             // The shard was busy through more than one wake and sees only the latest. Its LSN says nothing of
             // the ones it missed: an earlier wake's LSN can be higher (the replica may not have replayed what
             // it woke for, and the waker will not wake for it again), and the latest may be forged low. So
@@ -584,9 +584,17 @@ impl Drop for Registered<'_> {
     }
 }
 
-/// The subscription's waker failed; every shard sees the same error.
+/// The subscription's waker failed; every shard sees the same error. A corrupt row stays
+/// [`waker::WakeError::Corrupt`], so every shard stops on it.
+fn fanned(error: Arc<waker::WakeError>) -> waker::WakeError {
+    match *error {
+        waker::WakeError::Corrupt { reason } => waker::WakeError::Corrupt { reason },
+        _ => waker::WakeError::Other(Box::new(FannedError(error))),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
+#[error(transparent)]
 struct FannedError(Arc<waker::WakeError>);
 
 /// What the instance shows as its [`subscription::Status`]: its own phase and each shard's status.

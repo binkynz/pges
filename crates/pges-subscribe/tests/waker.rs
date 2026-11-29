@@ -11,7 +11,7 @@ use anyhow::{Result, ensure};
 
 use pges_core::{category, high_water, interval, non_empty, position, stream};
 use pges_subscribe::{
-    subscription::StoreExt,
+    subscription::{self, StoreExt},
     subscription_name,
     waker::{self, Waker, inproc, poll, recheck},
 };
@@ -181,5 +181,66 @@ async fn any_keeps_waking_after_one_waker_failed() -> Result<()> {
     }
     running.stop().await?;
 
+    f.finish().await
+}
+
+/// A waker that read a log row breaking the schema's invariants.
+struct Corrupt;
+
+impl Waker for Corrupt {
+    async fn changed(
+        &mut self,
+        _known: &high_water::HighWater,
+    ) -> Result<high_water::HighWater, waker::WakeError> {
+        Err(waker::WakeError::Corrupt {
+            reason: "a negative position",
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_corrupt_wake_stops_the_subscription() -> Result<()> {
+    let f = Fixture::new(pges_postgres::store::Outbox::Disabled).await?;
+    let running = common::Running::spawn(
+        f.store
+            .subscription(subscription_name!("corrupt-wake"))
+            .categories(non_empty![category!("jobs")])
+            .waker(Corrupt)
+            .run_pg(Recorder::new("corrupt-wake")),
+    );
+
+    let error = running.stopped().await?;
+
+    ensure!(
+        matches!(
+            error,
+            subscription::SubscribeError::Wake(waker::WakeError::Corrupt { .. })
+        ),
+        "stopped with {error}, not the corrupt wake"
+    );
+    f.finish().await
+}
+
+#[tokio::test]
+async fn a_corrupt_wake_stops_a_sharded_subscription() -> Result<()> {
+    let f = Fixture::new(pges_postgres::store::Outbox::Disabled).await?;
+    let running = common::Running::spawn(
+        f.store
+            .subscription(subscription_name!("corrupt-wake-sharded"))
+            .categories(non_empty![category!("jobs")])
+            .sharded(pges_subscribe::shards!(2))
+            .waker(Corrupt)
+            .run_pg(Recorder::new("corrupt-wake-sharded")),
+    );
+
+    let error = running.stopped().await?;
+
+    ensure!(
+        matches!(
+            error,
+            subscription::SubscribeError::Wake(waker::WakeError::Corrupt { .. })
+        ),
+        "stopped with {error}, not the corrupt wake"
+    );
     f.finish().await
 }

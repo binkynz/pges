@@ -1088,7 +1088,7 @@ pub enum SubscribeError {
         /// The schema version this crate needs for the scope.
         required: migrate::SchemaVersion,
     },
-    /// The waker failed. Retried.
+    /// The waker failed. Retried, unless it read a corrupt log row ([`waker::WakeError::is_retried`]).
     #[error(transparent)]
     Wake(waker::WakeError),
     /// A database error. Retried.
@@ -1102,7 +1102,11 @@ pub enum SubscribeError {
 impl SubscribeError {
     /// Whether the subscription retries after this error instead of stopping.
     pub fn is_retried(&self) -> bool {
-        matches!(self, Self::Database(_) | Self::Wake(_))
+        match self {
+            Self::Database(_) => true,
+            Self::Wake(error) => error.is_retried(),
+            _ => false,
+        }
     }
 }
 
