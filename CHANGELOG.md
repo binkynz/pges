@@ -74,6 +74,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   position, stops with `Corrupt` instead of overflowing or starting from the beginning.
 - `append_many` reports a commit id already in `commits` as `AppendError::DuplicateCommit`, as `append`
   does, instead of a database error.
+- The gRPC waker gives an `https` endpoint's TLS handshake the whole `GrpcConfig::connect_timeout`. A fixed
+  10 s handshake timeout cut attempts short when `connect_timeout` was longer.
 
 
 ## [0.1.0] - 2026-11-28

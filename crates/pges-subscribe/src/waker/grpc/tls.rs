@@ -2,7 +2,7 @@
 //! certificate from a failure that may pass.
 
 #[cfg(feature = "wake-grpc-tls")]
-use std::{fmt, time::Duration};
+use std::fmt;
 
 use crate::waker::grpc;
 #[cfg(feature = "wake-grpc-tls")]
@@ -14,9 +14,7 @@ impl grpc::ClientTls {
     /// with that reason.
     pub fn system_roots() -> Self {
         Self {
-            config: tonic::transport::ClientTlsConfig::new()
-                .with_native_roots()
-                .timeout(TLS_HANDSHAKE_TIMEOUT),
+            config: tonic::transport::ClientTlsConfig::new().with_native_roots(),
         }
     }
 
@@ -29,8 +27,7 @@ impl grpc::ClientTls {
 
         Self::checked(
             tonic::transport::ClientTlsConfig::new()
-                .ca_certificate(tonic::transport::Certificate::from_pem(ca))
-                .timeout(TLS_HANDSHAKE_TIMEOUT),
+                .ca_certificate(tonic::transport::Certificate::from_pem(ca)),
         )
     }
 
@@ -155,11 +152,6 @@ impl fmt::Debug for grpc::ClientTls {
         f.debug_struct("ClientTls").finish_non_exhaustive()
     }
 }
-
-/// How long a TLS handshake may take. It is set so that a stalled handshake ends; an attempt's own
-/// [`GrpcConfig::connect_timeout`](grpc::GrpcConfig::connect_timeout), 5 s by default, usually ends it first.
-#[cfg(feature = "wake-grpc-tls")]
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// [`Rejection::Tls`](grpc::Rejection::Tls) if `error`, or an error it wraps, is a TLS failure caused by a
 /// certificate.
