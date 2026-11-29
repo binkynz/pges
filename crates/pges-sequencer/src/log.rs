@@ -184,6 +184,10 @@ impl Logs {
     /// replay.
     pub(crate) fn persisted(&mut self) {
         for log in self.stores.values_mut() {
+            debug_assert!(
+                log.mark() >= log.persisted,
+                "the stored high-water mark of a store would move back"
+            );
             log.persisted = log.mark();
             log.dirty_categories.clear();
             log.window.trim();

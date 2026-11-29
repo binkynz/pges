@@ -81,6 +81,7 @@ impl ctx::Ctx {
         term: &lease::Term,
         to: position::Position,
     ) -> Result<Checkpoint, sqlx::Error> {
+        debug_assert!(to >= term.cursor, "a checkpoint would move the cursor back");
         let renewal = renewal(term.deadline, Instant::now(), self.lease.length);
         let updated = if renewal.is_some() {
             self.sql
@@ -166,6 +167,7 @@ impl ctx::Ctx {
         to: position::Position,
         xact: i64,
     ) -> Result<HeldCheckpoint, sqlx::Error> {
+        debug_assert!(to >= term.cursor, "a checkpoint would move the cursor back");
         let sent = Instant::now();
         let row = self
             .sql
