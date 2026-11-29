@@ -505,8 +505,9 @@ async fn snapshot_and_truncate_needs_a_snapshot_of_every_stream() -> Result<()> 
         &dropped(&report)[..2],
         [f.leaf(3).await?.as_str(), f.leaf(2).await?.as_str()]
     );
-    // The horizon covers the deleted commit's log row, so its record goes with the leaf.
-    assert_eq!(deleted_commits(&f.pool).await?, [late.commit_id.as_uuid()]);
+    // The horizon covers the deleted commit's log row, so its record goes with the leaf. The commit deleted
+    // before it was sequenced never got a row, and a later commit has one: no row can come for it any more.
+    assert!(deleted_commits(&f.pool).await?.is_empty());
 
     // Versions up to 2 are gone: a plain load or a read from the start fails, the snapshot loads.
     let error = f.store.load::<Job>(job).await.unwrap_err();
@@ -1064,6 +1065,67 @@ async fn leaf_bounds_are_read_under_any_join_plan() -> Result<()> {
     assert!(failed.is_empty(), "{failed:#?}");
 
     pool.close().await;
+    f.finish().await
+}
+
+/// A commit deleted before it was sequenced keeps its record while its log row may still come, after the
+/// horizon. Once a commit that started after the leaf's last one ended has a row, the deleted commit's row
+/// would have come before it: the sequencer never gives it one (as `resequence` after a lost slot does not),
+/// so the next leaf dropped forgets the record.
+#[tokio::test]
+async fn a_commit_deleted_before_it_was_sequenced_leaves_no_record() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    f.window(7 * DAY).await?;
+    let at = f.id_at(3, 2).await?;
+    f.job(
+        stream::StreamId::new_v7(),
+        version::ExpectedVersion::NoStream,
+        at,
+        JobEvent::created("kept"),
+    )
+    .await?;
+    f.sequence().await?;
+    let deleted = stream::StreamId::new_v7();
+    let at = f.id_at(3, 3).await?;
+    let gone = f
+        .job(
+            deleted,
+            version::ExpectedVersion::NoStream,
+            at,
+            JobEvent::created("gone"),
+        )
+        .await?;
+    f.store
+        .delete_stream::<JobEvent>(deleted, gone.last_version())
+        .await?;
+    // Unsequenced, like the stream's tombstone: the scan of the oldest leaf finds no row past it.
+    let at = f.id_at(2, 2).await?;
+    f.job(
+        stream::StreamId::new_v7(),
+        version::ExpectedVersion::NoStream,
+        at,
+        JobEvent::created("next"),
+    )
+    .await?;
+
+    let report = f.apply().await?;
+    assert_eq!(dropped(&report), [f.leaf(3).await?.as_str()], "{report:?}");
+    assert_eq!(
+        refused(&report),
+        [(
+            "jobs".into(),
+            Some(f.leaf(2).await?),
+            retention::RefusalReason::NotSequenced
+        )]
+    );
+    assert_eq!(deleted_commits(&f.pool).await?, [gone.commit_id.as_uuid()]);
+
+    // The next leaf's commit and the tombstone get rows; the deleted commit never does.
+    f.sequence().await?;
+    let report = f.apply().await?;
+    assert_eq!(dropped(&report)[0], f.leaf(2).await?.as_str(), "{report:?}");
+    assert!(deleted_commits(&f.pool).await?.is_empty());
+
     f.finish().await
 }
 

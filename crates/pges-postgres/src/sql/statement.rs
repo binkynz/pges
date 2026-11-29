@@ -1373,6 +1373,7 @@ crate::typed_query! {
             upper: Uuid,
             scan_from: i64,
             horizon: i64,
+            stopped_at_row: bool,
         },
         row {},
     }

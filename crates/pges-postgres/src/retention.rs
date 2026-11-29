@@ -600,6 +600,17 @@ struct Scan {
     first_kept: Option<i64>,
     sequenced: bool,
     next_scan_from: Option<i64>,
+    stop: Stop,
+}
+
+/// Where the scan of the log for one leaf stopped (`retention/scan_stop.sql`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// At the row of a commit that started after every commit of the leaf ended: each commit of the leaf
+    /// that will ever have a log row had it by then.
+    Row,
+    /// At the end of the log: a commit of the leaf deleted before it was sequenced may still get its row.
+    EndOfLog,
 }
 
 /// The outcome of one leaf.
@@ -787,13 +798,17 @@ async fn retire_leaf(
     if leaf.detaching {
         detach_and_drop(conn, store, parent, &leaf.name).await?;
         let raised = horizon_of(conn, admin, category.id).await?;
+        // The interrupted run's scan is not known, so it counts as one that stopped at the end of the log.
         forget_deleted(
             conn,
             admin,
             category.id,
             leaf.upper,
-            *retire.scan_from,
-            raised.horizon_position,
+            Covered {
+                scan_from: *retire.scan_from,
+                horizon: raised.horizon_position,
+                stop: Stop::EndOfLog,
+            },
         )
         .await?;
 
@@ -851,8 +866,11 @@ async fn retire_leaf(
         admin,
         category.id,
         leaf.upper,
-        *retire.scan_from,
-        horizon,
+        Covered {
+            scan_from: *retire.scan_from,
+            horizon,
+            stop: scan.stop,
+        },
     )
     .await?;
 
@@ -948,7 +966,15 @@ async fn raise_horizon(
     Ok(raised)
 }
 
-/// Forgets the deleted commits of a dropped leaf, whose log rows lie in (`scan_from`, `horizon`].
+/// The log rows a dropped leaf's scan covered, and where it stopped.
+struct Covered {
+    scan_from: i64,
+    horizon: i64,
+    stop: Stop,
+}
+
+/// Forgets the deleted commits of a dropped leaf whose log rows lie in (`scan_from`, `horizon`], and, once
+/// the scan stopped at a row, those that never got a log row: none can come any more.
 ///
 /// Only once the leaf is gone: until then `delete_stream` can still delete its commits and record them, and a
 /// record made after this ran would outlive its log row, which `prune_log` deletes once the scan start passes
@@ -958,8 +984,7 @@ async fn forget_deleted(
     admin: &admin::Admin,
     category_id: category::CategoryId,
     upper: Uuid,
-    scan_from: i64,
-    horizon: i64,
+    covered: Covered,
 ) -> Result<(), sqlx::Error> {
     admin
         .sql()
@@ -967,8 +992,9 @@ async fn forget_deleted(
         .bind(statement::forget_deleted::Params {
             category_id: category_id.get(),
             upper,
-            scan_from,
-            horizon,
+            scan_from: covered.scan_from,
+            horizon: covered.horizon,
+            stopped_at_row: covered.stop == Stop::Row,
         })
         .execute(&mut *conn)
         .await?;
@@ -1046,6 +1072,11 @@ async fn scan_log_in_snapshot(
         })
         .fetch_optional(&mut *conn)
         .await?;
+    let stopped = if stop.is_some() {
+        Stop::Row
+    } else {
+        Stop::EndOfLog
+    };
     let mut stop = stop.map_or(END_OF_LOG, |row| row.last_position);
     if resequenced.through > *retire.scan_from {
         stop = stop.max(resequenced.through);
@@ -1070,6 +1101,7 @@ async fn scan_log_in_snapshot(
         first_kept: row.first_kept,
         sequenced: row.sequenced,
         next_scan_from: row.next_scan_from,
+        stop: stopped,
     })
 }
 
