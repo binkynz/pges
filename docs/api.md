@@ -1037,7 +1037,7 @@ pub enum DecodeError {
 pub struct RawEvent {
     pub position: Position, pub stream_id: StreamId, pub category: CategoryName, pub category_id: CategoryId,
     pub version: Version, pub commit_id: CommitId, pub recorded_at: SystemTime,
-    pub metadata: Arc<Metadata>, pub type_name: Arc<str>, pub schema_version: SchemaVersion, pub data: Vec<u8>,
+    pub metadata: Arc<Metadata>, pub type_name: Arc<str>, pub schema_version: SchemaVersion, pub data: Bytes,
 }
 impl RawEvent {
     pub fn follow_up(&self) -> Metadata;   // metadata for commits this event causes (Metadata::follow_up)
@@ -2087,7 +2087,7 @@ They are ordinary subscribers, so they get leases, checkpoints and backfills for
   is a breaking pges release (a minor version before 1.0). sqlx 0.9 (`PgPool`, `PgConnection`, and
   `From<sqlx::Error>` for `DbError` and `HandlerError`), uuid 1 (`from_uuid`, `as_uuid`), serde 1 and
   serde_json 1 (`Snapshotted`, `codec::json::Upcaster`), tokio 1 (`tokio::sync::watch::Receiver` in
-  `Watch::status` and `InprocWaker`), bytes 1 (`pges-replication`'s pgoutput and
+  `Watch::status` and `InprocWaker`), bytes 1 (`RawEvent::data`, `pges-replication`'s pgoutput and
   XLogData), prost 0.14 and tonic 0.14 (`pges-watch-proto`, the
   sequencer's `grpc::WatchService`), and, behind `otel`, opentelemetry 0.33 (`opentelemetry::Context`
   from `trace_parent` and `to_context`). An application that names these types depends on the same
