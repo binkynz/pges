@@ -59,6 +59,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 - `Admin::apply_retention` forgets a leaf's `deleted_commits` rows after it drops the leaf. A
   `delete_stream` that ran while the leaf was being detached left rows behind that never matched a log row
   again once `prune_log` ran.
+- `Admin::apply_retention` forgets the record of a commit that `delete_stream` deleted before it was
+  sequenced and that never got a log row, such as one `resequence` skipped. Before, it stayed in
+  `deleted_commits` for good.
 - `Admin::apply_retention` and `Admin::freeze_closed_partitions` no longer fail with `invalid input syntax
   for type uuid` when PostgreSQL plans their catalog query to read a log partition's bound.
 

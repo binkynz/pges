@@ -1657,8 +1657,12 @@ matching CHECK constraint lets it skip the validation scan. Each attach still in
      a record made after it ran would outlive its log row once the scan start passes the row and
      `prune_log` deletes it. It runs before the scan start rises, so the log rows are still there to match;
      a run interrupted between the drop and it leaves the scan start unmoved, and the next leaf's
-     `forget_deleted.sql` covers the rows. A deleted commit whose log row is not written yet stays recorded,
-     because that row may land above the horizon.
+     `forget_deleted.sql` covers the rows. A deleted commit whose log row is not written yet stays recorded
+     while that row may still land above the horizon: when the scan stopped at the end of the log, and after
+     an interrupted detach. When the scan stopped at a row (`scan_stop.sql`), every record with a commit id
+     below the leaf's upper bound is forgotten: that row's commit started after every such commit ended, so
+     each one that will ever have a log row had it in the scan's snapshot, at or below the horizon, and one
+     without a row never gets one (`resequence` skips commits deleted before it ran).
 
      The detach is retried on 55P03 (8 attempts,
      backoff from 50 ms to 2 s), reading `inhdetachpending` before each attempt: a detach that failed in its

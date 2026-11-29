@@ -1889,7 +1889,10 @@ the halt, 43 recovered, 335 after.
     start rises (`retention/forget_deleted.sql`). Only rows whose log row lies in the leaf's scan range,
     (`retention_scan_from`, new horizon], are deleted, not every id within the leaf's bounds: a deleted commit
     sequenced after the drop would then reach a store-wide read unrecorded and stop it as `Corrupt`. Such a
-    late deletion, with a log row below a later scan start, stays recorded; rare and bounded.
+    late deletion, with a log row below a later scan start, stays recorded; rare and bounded. Once the leaf's
+    scan stopped at a row, every record below the leaf's bound is forgotten as well: no row of such a commit
+    can come after that one, so a commit deleted before it was sequenced that has no row by then never gets
+    one.
   - Listed reads take a mode, `read::BeforeHorizon` (crate-private): `Fail` for subscriptions, which must not
     skip events they have not handled (`CursorBeforeHorizon`, unchanged), and `Skip` for backfills, which read
     each category after max(cursor, its horizon). Events below a horizon are gone; a projection that needs
