@@ -347,7 +347,7 @@ pub async fn drop_database(admin_url: &str, name: &str) -> Result<()> {
     let mut admin = PgConnection::connect(admin_url)
         .await
         .context("connecting to the server")?;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + SLOT_DROP_TIMEOUT;
 
     loop {
         let slots = sql::statement::slots::Query::fixed()
@@ -381,7 +381,7 @@ pub async fn drop_database(admin_url: &str, name: &str) -> Result<()> {
             Some((slot, error)) if tokio::time::Instant::now() >= deadline => {
                 return Err(error).with_context(|| format!("dropping replication slot {slot}"));
             }
-            Some(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            Some(_) => tokio::time::sleep(SLOT_DROP_RETRY).await,
         }
     }
 
@@ -404,6 +404,13 @@ enum Cleanup {
     Pending,
     Done,
 }
+
+/// How long [`drop_database`] keeps retrying a slot whose process is slow to end: a terminated walsender
+/// usually exits within a second.
+const SLOT_DROP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The pause before [`drop_database`] tries its slots again.
+const SLOT_DROP_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// How old a `t_*` database must be before [`sweep`] drops it. Far longer than any test runs, because other
 /// test processes may share the server.
