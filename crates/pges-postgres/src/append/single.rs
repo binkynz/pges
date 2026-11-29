@@ -1,14 +1,13 @@
+//! Appending to one stream: on a pooled connection, on the caller's, with a snapshot.
+
 use sqlx::{Connection, PgConnection, Postgres, pool::PoolConnection};
 
-use crate::{error, load, sql::statement, store};
-
-use super::{
-    AppendError, AppendResult, Outcome,
-    classify::{Decision, decide, is_commit_key},
-    prepare::{Prepared, SnapshotWrite, expected_code, out_of_order, result_of},
-    retry::{LockWait, Retried, Retry, take_retry},
-    stream_row::{category_mismatch, classify, lock_for_retry},
-    to_i64,
+use crate::{
+    append,
+    append::{classify, prepare, retry, stream_row},
+    load,
+    sql::statement,
+    store,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,10 +21,10 @@ enum Mode {
 /// Appends on a pooled connection, retrying once on a new connection if the first is lost.
 pub(super) async fn append_pooled(
     store: &store::Store,
-    prepared: &mut Prepared,
-    snapshot: Option<&SnapshotWrite>,
-) -> Result<AppendResult, AppendError> {
-    let mut retried = Retried::No;
+    prepared: &mut prepare::Prepared,
+    snapshot: Option<&prepare::SnapshotWrite>,
+) -> Result<append::AppendResult, append::AppendError> {
+    let mut reconnect = retry::Reconnect::new();
 
     loop {
         let mut conn = store.inner.pool.acquire().await?;
@@ -35,12 +34,7 @@ pub(super) async fn append_pooled(
         };
 
         match result {
-            Err(AppendError::Database(error))
-                if error.is_connection_loss() && retried == Retried::No =>
-            {
-                conn.close_on_drop();
-                retried = Retried::Yes;
-            }
+            Err(error) if reconnect.after(&error) => conn.close_on_drop(),
             other => return other,
         }
     }
@@ -50,9 +44,9 @@ pub(super) async fn append_pooled(
 pub(super) async fn append_with_snapshot(
     store: &store::Store,
     conn: &mut PgConnection,
-    prepared: &mut Prepared,
-    snapshot: &SnapshotWrite,
-) -> Result<AppendResult, AppendError> {
+    prepared: &mut prepare::Prepared,
+    snapshot: &prepare::SnapshotWrite,
+) -> Result<append::AppendResult, append::AppendError> {
     let mut tx = conn.begin().await?;
     let result = append_in_transaction(store, &mut tx, prepared, Some(snapshot)).await;
 
@@ -61,11 +55,19 @@ pub(super) async fn append_with_snapshot(
             tx.commit().await?;
             Ok(result)
         }
-        Err(error @ (AppendError::DuplicateCommit(_) | AppendError::CommitIdSkew(_))) => {
+        Err(
+            error
+            @ (append::AppendError::DuplicateCommit(_) | append::AppendError::CommitIdSkew(_)),
+        ) => {
             tx.rollback().await?;
             // In autocommit these lead to a lookup: the id may belong to an append that already committed.
-            match decide(&classify(store, conn, prepared).await?, prepared) {
-                Decision::Done(last) => Ok(result_of(prepared, last, Outcome::Deduplicated)),
+            match classify::decide(
+                &stream_row::classify(store, conn, prepared).await?,
+                prepared,
+            ) {
+                classify::Decision::Done(last) => {
+                    Ok(prepared.result(last, append::Outcome::Deduplicated))
+                }
                 _ => Err(error),
             }
         }
@@ -78,16 +80,16 @@ pub(super) async fn append_with_snapshot(
 pub(crate) async fn append_in_transaction(
     store: &store::Store,
     conn: &mut PgConnection,
-    prepared: &mut Prepared,
-    snapshot: Option<&SnapshotWrite>,
-) -> Result<AppendResult, AppendError> {
+    prepared: &mut prepare::Prepared,
+    snapshot: Option<&prepare::SnapshotWrite>,
+) -> Result<append::AppendResult, append::AppendError> {
     let result = match attempt(store, conn, Mode::Transaction, prepared).await? {
         Attempt::Finished(result) => result,
         // A transaction never asks for the lock: it takes it itself.
-        Attempt::NeedsLock => return Err(out_of_order(prepared)),
+        Attempt::NeedsLock => return Err(prepared.out_of_order()),
     };
 
-    if let (Some(snapshot), Outcome::Appended) = (snapshot, result.outcome) {
+    if let (Some(snapshot), append::Outcome::Appended) = (snapshot, result.outcome) {
         write_snapshot(store, conn, prepared, &result, snapshot).await?;
     }
 
@@ -97,13 +99,17 @@ pub(crate) async fn append_in_transaction(
 async fn write_snapshot(
     store: &store::Store,
     conn: &mut PgConnection,
-    prepared: &Prepared,
-    result: &AppendResult,
-    snapshot: &SnapshotWrite,
-) -> Result<(), AppendError> {
+    prepared: &prepare::Prepared,
+    result: &append::AppendResult,
+    snapshot: &prepare::SnapshotWrite,
+) -> Result<(), append::AppendError> {
     let state = match &snapshot.state {
         Ok(state) => state.as_slice(),
-        Err(error) => return Err(AppendError::SnapshotEncode(error.to_string().into())),
+        Err(error) => {
+            return Err(append::AppendError::SnapshotEncode(
+                error.to_string().into(),
+            ));
+        }
     };
 
     // Not save_snapshot's statement: the append's own row lock already orders this against delete_stream, so
@@ -113,7 +119,7 @@ async fn write_snapshot(
         .sql
         .snapshot_upsert
         .bind(statement::snapshot_upsert::Params {
-            version: to_i64(result.last_version()),
+            version: append::to_i64(result.last_version()),
             stream_id: prepared.stream_id.as_uuid(),
             commit_id: result.commit_id.as_uuid(),
             category_id: prepared.category.id.get(),
@@ -135,8 +141,8 @@ async fn write_snapshot(
 async fn append_on(
     store: &store::Store,
     conn: &mut PoolConnection<Postgres>,
-    prepared: &mut Prepared,
-) -> Result<AppendResult, AppendError> {
+    prepared: &mut prepare::Prepared,
+) -> Result<append::AppendResult, append::AppendError> {
     match attempt(store, conn, Mode::Autocommit, prepared).await? {
         Attempt::Finished(result) => Ok(result),
         Attempt::NeedsLock => append_locked(store, conn, prepared).await,
@@ -144,7 +150,7 @@ async fn append_on(
 }
 
 enum Attempt {
-    Finished(AppendResult),
+    Finished(append::AppendResult),
     /// A generated commit id fell behind in autocommit: the next run needs a transaction holding the lock.
     NeedsLock,
 }
@@ -156,16 +162,14 @@ async fn attempt(
     store: &store::Store,
     conn: &mut PgConnection,
     mode: Mode,
-    prepared: &mut Prepared,
-) -> Result<Attempt, AppendError> {
+    prepared: &mut prepare::Prepared,
+) -> Result<Attempt, append::AppendError> {
     loop {
         match run_append(store, conn, prepared).await {
             Ok(Some(last)) => {
-                return Ok(Attempt::Finished(result_of(
-                    prepared,
-                    last,
-                    Outcome::Appended,
-                )));
+                return Ok(Attempt::Finished(
+                    prepared.result(last, append::Outcome::Appended),
+                ));
             }
             Ok(None) => {}
             Err(error) => {
@@ -175,36 +179,34 @@ async fn attempt(
             }
         }
 
-        let classified = classify(store, conn, prepared).await?;
-        match decide(&classified, prepared) {
-            Decision::Done(last) => {
-                return Ok(Attempt::Finished(result_of(
-                    prepared,
-                    last,
-                    Outcome::Deduplicated,
-                )));
+        let classified = stream_row::classify(store, conn, prepared).await?;
+        match classify::decide(&classified, prepared) {
+            classify::Decision::Done(last) => {
+                return Ok(Attempt::Finished(
+                    prepared.result(last, append::Outcome::Deduplicated),
+                ));
             }
-            Decision::Fail(error) => return Err(error),
-            Decision::CategoryMismatch(category_id) => {
-                return Err(category_mismatch(store, prepared, category_id).await);
+            classify::Decision::Fail(error) => return Err(error),
+            classify::Decision::CategoryMismatch(category_id) => {
+                return Err(stream_row::category_mismatch(store, prepared, category_id).await);
             }
-            Decision::Retry(Retry::NewCommitId) if mode == Mode::Autocommit => {
+            classify::Decision::Retry(retry::Retry::NewCommitId) if mode == Mode::Autocommit => {
                 return Ok(Attempt::NeedsLock);
             }
-            Decision::Retry(Retry::NewCommitId) => {
-                take_retry(prepared, Retry::NewCommitId, classified.version)?;
-                lock_for_retry(
+            classify::Decision::Retry(retry::Retry::NewCommitId) => {
+                retry::take_retry(prepared, retry::Retry::NewCommitId, classified.version)?;
+                stream_row::lock_for_retry(
                     store,
                     conn,
                     prepared,
-                    Retry::NewCommitId,
+                    retry::Retry::NewCommitId,
                     classified.last_commit_id,
-                    LockWait::Wait,
+                    retry::LockWait::Wait,
                 )
                 .await?;
             }
-            Decision::Retry(Retry::Rerun) => {
-                take_retry(prepared, Retry::Rerun, classified.version)?;
+            classify::Decision::Retry(retry::Retry::Rerun) => {
+                retry::take_retry(prepared, retry::Retry::Rerun, classified.version)?;
             }
         }
     }
@@ -215,24 +217,24 @@ async fn attempt(
 async fn append_locked(
     store: &store::Store,
     conn: &mut PoolConnection<Postgres>,
-    prepared: &mut Prepared,
-) -> Result<AppendResult, AppendError> {
-    take_retry(prepared, Retry::NewCommitId, None)?;
+    prepared: &mut prepare::Prepared,
+) -> Result<append::AppendResult, append::AppendError> {
+    retry::take_retry(prepared, retry::Retry::NewCommitId, None)?;
     let mut tx = conn.begin().await?;
-    lock_for_retry(
+    stream_row::lock_for_retry(
         store,
         &mut tx,
         prepared,
-        Retry::NewCommitId,
+        retry::Retry::NewCommitId,
         None,
-        LockWait::Wait,
+        retry::LockWait::Wait,
     )
     .await?;
 
     let result = match attempt(store, &mut tx, Mode::Transaction, prepared).await {
         Ok(Attempt::Finished(result)) => result,
         // A transaction never asks for the lock: it takes it itself.
-        Ok(Attempt::NeedsLock) => return Err(out_of_order(prepared)),
+        Ok(Attempt::NeedsLock) => return Err(prepared.out_of_order()),
         Err(error) => return Err(error),
     };
     tx.commit().await?;
@@ -246,28 +248,38 @@ async fn statement_failed(
     store: &store::Store,
     conn: &mut PgConnection,
     mode: Mode,
-    prepared: &Prepared,
+    prepared: &prepare::Prepared,
     error: sqlx::Error,
-) -> Result<AppendResult, AppendError> {
-    let mapped = match error::sqlstate(&error).as_deref() {
-        Some("PGE01") => AppendError::CommitIdSkew(prepared.commit_id),
-        Some("23505") if is_commit_key(&error) => AppendError::DuplicateCommit(prepared.commit_id),
-        _ => return Err(error.into()),
+) -> Result<append::AppendResult, append::AppendError> {
+    let mapped = match classify::StatementError::of(&error) {
+        classify::StatementError::CommitIdSkew => {
+            append::AppendError::CommitIdSkew(prepared.commit_id)
+        }
+        classify::StatementError::DuplicateCommit => {
+            append::AppendError::DuplicateCommit(prepared.commit_id)
+        }
+        classify::StatementError::LockNotAvailable | classify::StatementError::Other => {
+            return Err(error.into());
+        }
     };
     if mode == Mode::Transaction {
         return Err(mapped);
     }
 
-    match decide(&classify(store, conn, prepared).await?, prepared) {
-        Decision::Done(last) => Ok(result_of(prepared, last, Outcome::Deduplicated)),
+    match classify::decide(
+        &stream_row::classify(store, conn, prepared).await?,
+        prepared,
+    ) {
+        classify::Decision::Done(last) => Ok(prepared.result(last, append::Outcome::Deduplicated)),
         _ => Err(mapped),
     }
 }
 
+/// Runs the append statement: the stream's new version, or `None` when the append did not apply.
 async fn run_append(
     store: &store::Store,
     conn: &mut PgConnection,
-    prepared: &Prepared,
+    prepared: &prepare::Prepared,
 ) -> Result<Option<i64>, sqlx::Error> {
     let row = store
         .inner
@@ -276,7 +288,7 @@ async fn run_append(
         .bind(statement::append::Params {
             stream_id: prepared.stream_id.as_uuid(),
             category_id: prepared.category.id.get(),
-            expected: expected_code(prepared.expected),
+            expected: prepare::expected_code(prepared.expected),
             event_count: prepared.event_count,
             format: prepared.format.code(),
             payload: prepared.payload.as_slice(),

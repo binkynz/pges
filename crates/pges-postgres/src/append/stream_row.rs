@@ -1,37 +1,37 @@
+//! The statements an append runs on its stream's row after the append statement returned no row: the
+//! classification query and the row lock a retry takes.
+
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use pges_core::category;
 
-use crate::{admin, error, sql::statement, store};
-
-use super::{
-    AppendError,
-    classify::Classified,
-    commit_id::{commit_id_above, recent_last_commit},
-    prepare::Prepared,
-    retry::{Lock, LockWait, Retry},
+use crate::{
+    append,
+    append::{classify, commit_id, prepare, retry},
+    sql::statement,
+    store,
 };
 
-/// Locks the stream's row before the append runs again and, for [`Retry::NewCommitId`], replaces the
+/// Locks the stream's row before the append runs again and, for [`retry::Retry::NewCommitId`], replaces the
 /// generated commit id with one above the stream's last commit id. The lock lasts until the transaction
 /// ends, so no other append can move the stream past the new id. `seen` is the last commit id the
 /// classification read, used when the row is not locked.
 ///
-/// With [`LockWait::Skip`] a row another transaction holds is not waited for: the result is
-/// [`Lock::Busy`], and the commit id is moved above `seen`. The transaction may then be aborted (the lock
+/// With [`retry::LockWait::Skip`] a row another transaction holds is not waited for: the result is
+/// [`retry::Lock::Busy`], and the commit id is moved above `seen`. The transaction may then be aborted (the lock
 /// timed out), so the caller must roll it back.
 pub(super) async fn lock_for_retry(
     store: &store::Store,
     conn: &mut PgConnection,
-    prepared: &mut Prepared,
-    retry: Retry,
+    prepared: &mut prepare::Prepared,
+    retry: retry::Retry,
     seen: Option<Uuid>,
-    wait: LockWait,
-) -> Result<Lock, AppendError> {
+    wait: retry::LockWait,
+) -> Result<retry::Lock, append::AppendError> {
     let sql = match wait {
-        LockWait::Wait => &store.inner.sql.lock_stream,
-        LockWait::Skip => &store.inner.sql.try_lock_stream,
+        retry::LockWait::Wait => &store.inner.sql.lock_stream,
+        retry::LockWait::Skip => &store.inner.sql.try_lock_stream,
     };
     let locked = match sql
         .bind(statement::lock_stream::Params {
@@ -43,31 +43,34 @@ pub(super) async fn lock_for_retry(
         Ok(row) => row.map(|row| row.last_commit_id),
         // append/try_lock_stream.sql bounds the one wait SKIP LOCKED does not prevent with lock_timeout.
         Err(error)
-            if wait == LockWait::Skip
-                && error::sqlstate(&error).as_deref() == Some(admin::LOCK_NOT_AVAILABLE) =>
+            if wait == retry::LockWait::Skip
+                && classify::StatementError::of(&error)
+                    == classify::StatementError::LockNotAvailable =>
         {
             None
         }
         Err(error) => return Err(error.into()),
     };
 
-    if retry == Retry::NewCommitId
+    if retry == retry::Retry::NewCommitId
         && let Some(last) = locked.or(seen)
     {
-        prepared.commit_id = commit_id_above(last, recent_last_commit(store));
+        let recent = commit_id::recent_last_commit(store::duration(store.inner.max_clock_skew));
+        prepared.commit_id = commit_id::commit_id_above(last, recent);
     }
 
     Ok(match (wait, locked) {
-        (LockWait::Skip, None) => Lock::Busy,
-        _ => Lock::Held,
+        (retry::LockWait::Skip, None) => retry::Lock::Busy,
+        _ => retry::Lock::Held,
     })
 }
 
+/// Runs `append/classify.sql`, which reads why the append statement returned no row.
 pub(super) async fn classify(
     store: &store::Store,
     conn: &mut PgConnection,
-    prepared: &Prepared,
-) -> Result<Classified, sqlx::Error> {
+    prepared: &prepare::Prepared,
+) -> Result<classify::Classified, sqlx::Error> {
     let row = store
         .inner
         .sql
@@ -80,7 +83,7 @@ pub(super) async fn classify(
         .fetch_one(conn)
         .await?;
 
-    Ok(Classified {
+    Ok(classify::Classified {
         version: row.version,
         state: row.state,
         category_id: row.category_id.map(category::CategoryId::new),
@@ -89,33 +92,37 @@ pub(super) async fn classify(
     })
 }
 
+/// The error for a stream in the category `category_id`, which is not the events' one.
 pub(super) async fn category_mismatch(
     store: &store::Store,
-    prepared: &Prepared,
+    prepared: &prepare::Prepared,
     category_id: category::CategoryId,
-) -> AppendError {
+) -> append::AppendError {
     match store.category_by_id(category_id).await {
-        Ok(Some(stream_category)) => AppendError::CategoryMismatch {
+        Ok(Some(stream_category)) => append::AppendError::CategoryMismatch {
             stream_id: prepared.stream_id,
             stream_category: stream_category.name,
             event_category: prepared.category.name,
         },
         // Categories are never deleted, so the id is always found.
-        Ok(None) => AppendError::UnknownCategory(prepared.category.name),
+        Ok(None) => append::AppendError::UnknownCategory(prepared.category.name),
         Err(error) => error.into(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use sqlx::{Connection, Executor};
-
     use std::time::Duration;
+
+    use sqlx::{Connection, Executor};
 
     use pges_core::{stream, version};
 
     use super::*;
-    use crate::append::prepare::{CommitIdOrigin, prepared};
+    use crate::append::{
+        prepare::{CommitIdOrigin, prepared},
+        retry::{Lock, LockWait, Retry},
+    };
 
     /// The lock a pooled batch takes for a retry never waits for another transaction, even when the row's
     /// updater commits while the statement locks it: PostgreSQL then locks the newer row version and waits
