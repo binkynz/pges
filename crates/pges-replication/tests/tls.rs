@@ -120,7 +120,7 @@ async fn against_a_tls_server() -> Result<()> {
         .with_ssl_mode(config::SslMode::VerifyFull)
         .with_root_certificates(config::RootCertificates::File(pki.dir.join("missing.pem")));
     match connection::ReplicationConnection::connect(&missing).await {
-        Err(error::ConnectError::Tls(error::TlsError::RootCertificates(_))) => {}
+        Err(error::ConnectError::Tls(error::TlsConnectError::RootCertificates(_))) => {}
         other => panic!("expected a root certificate error, got {other:?}"),
     }
 
@@ -249,7 +249,7 @@ async fn require_fails_when_the_server_declines_tls() -> Result<()> {
 
     assert_eq!(request, [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f], "SSLRequest");
     match result {
-        Err(error::ConnectError::Tls(error::TlsError::NotOffered)) => Ok(()),
+        Err(error::ConnectError::Tls(error::TlsConnectError::NotOffered)) => Ok(()),
         other => panic!("expected NotOffered, got {other:?}"),
     }
 }
@@ -393,7 +393,7 @@ async fn expect(
 
 async fn assert_certificate_error(config: &config::Config, expected: error::CertificateError) {
     match connection::ReplicationConnection::connect(config).await {
-        Err(error::ConnectError::Tls(error::TlsError::Certificate(reason))) => {
+        Err(error::ConnectError::Tls(error::TlsConnectError::Certificate(reason))) => {
             assert_eq!(reason, expected, "{config:?}");
         }
         other => panic!("expected {expected:?} for {config:?}, got {other:?}"),

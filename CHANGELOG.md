@@ -115,6 +115,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   number: `RelationId(n)` -> `RelationId::new(n)`, `id.0` -> `id.get()`. `pgoutput::Tuple` hides its
   `Vec`: `tuple.0[i]` -> `tuple.get(i)`, and it gains `len`, `is_empty`, `iter` and `IntoIterator for
   &Tuple`. `pgoutput::Message`, `stream::ReplicationMessage` and `XLogData` implement `Eq`.
+- One `TlsError`: `pges_sequencer::grpc::TlsError` and `pges_subscribe::waker::grpc::TlsError` are gone;
+  `ServerTls` and `ClientTls` return `pges_core::tls::TlsError`, the type they already were
+  (`grpc::TlsError` -> `pges_core::tls::TlsError`). The replication client's connect-time TLS error is renamed
+  so it no longer shares the name: `pges_replication::error::TlsError` -> `error::TlsConnectError`
+  (`ConnectError::Tls` keeps its name).
 ### Removed
 
 - The `From<sqlx::Error>` impls of the operation error enums: `AppendError`, `ReadError`, `LoadError`,

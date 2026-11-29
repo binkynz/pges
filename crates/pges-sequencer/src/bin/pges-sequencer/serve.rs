@@ -108,7 +108,7 @@ fn server_tls(args: &GrpcTls) -> Result<Option<grpc::ServerTls>, clap::Error> {
             )
         })
     };
-    let invalid = |error: grpc::TlsError| {
+    let invalid = |error: pges_core::tls::TlsError| {
         cli::usage_error(
             ErrorKind::InvalidValue,
             format!("the gRPC watch's TLS files cannot be used: {error}"),

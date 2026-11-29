@@ -1,8 +1,9 @@
 //! [`TlsError`], why TLS settings could not be built from the PEM certificates and key given.
 //!
 //! The gRPC watch server's `ServerTls` (`pges-sequencer`, feature `watch-grpc-tls`) and the gRPC waker's
-//! `ClientTls` (`pges-subscribe`, feature `wake-grpc-tls`) return it, and re-export it as `grpc::TlsError`.
-//! This crate has no TLS code: the type lives here so that both return the same one.
+//! `ClientTls` (`pges-subscribe`, feature `wake-grpc-tls`) return it. This crate has no TLS code: the type
+//! lives here so that both return the same one. The replication client's TLS failures, when it connects,
+//! are `pges_replication::error::TlsConnectError`.
 
 /// TLS settings could not be built from the PEM certificates and key given. Each is checked when the
 /// settings are built, not when a connection is made.

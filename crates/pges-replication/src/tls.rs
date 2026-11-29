@@ -77,13 +77,13 @@ pub(crate) fn server_end_point(certificate: &[u8]) -> Option<Vec<u8>> {
     Some(digest)
 }
 
-fn client_config(config: &config::Config) -> Result<rustls::ClientConfig, error::TlsError> {
+fn client_config(config: &config::Config) -> Result<rustls::ClientConfig, error::TlsConnectError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier: Arc<dyn ServerCertVerifier> = match (config.ssl_mode(), roots(config)?) {
         (config::SslMode::VerifyFull, Some(roots)) => {
             rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
                 .build()
-                .map_err(|e| error::TlsError::RootCertificates(e.to_string()))?
+                .map_err(|e| error::TlsConnectError::RootCertificates(e.to_string()))?
         }
         (_, Some(roots)) => Arc::new(ChainOnly {
             roots,
@@ -96,7 +96,7 @@ fn client_config(config: &config::Config) -> Result<rustls::ClientConfig, error:
 
     let mut client_config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| error::TlsError::Handshake(e.to_string()))?
+        .map_err(|e| error::TlsConnectError::Handshake(e.to_string()))?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
@@ -106,7 +106,7 @@ fn client_config(config: &config::Config) -> Result<rustls::ClientConfig, error:
 }
 
 /// The roots that verify the server, or `None` when the certificate is not checked.
-fn roots(config: &config::Config) -> Result<Option<Arc<RootCertStore>>, error::TlsError> {
+fn roots(config: &config::Config) -> Result<Option<Arc<RootCertStore>>, error::TlsConnectError> {
     let verifies = matches!(
         config.ssl_mode(),
         config::SslMode::VerifyCa | config::SslMode::VerifyFull
@@ -119,9 +119,10 @@ fn roots(config: &config::Config) -> Result<Option<Arc<RootCertStore>>, error::T
     }
 }
 
-fn load_file(path: &Path) -> Result<Arc<RootCertStore>, error::TlsError> {
-    let failed =
-        |reason: String| error::TlsError::RootCertificates(format!("{}: {reason}", path.display()));
+fn load_file(path: &Path) -> Result<Arc<RootCertStore>, error::TlsConnectError> {
+    let failed = |reason: String| {
+        error::TlsConnectError::RootCertificates(format!("{}: {reason}", path.display()))
+    };
     let pem = std::fs::read(path).map_err(|e| failed(e.to_string()))?;
 
     let mut store = RootCertStore::empty();
@@ -135,7 +136,7 @@ fn load_file(path: &Path) -> Result<Arc<RootCertStore>, error::TlsError> {
     Ok(Arc::new(store))
 }
 
-fn system_roots() -> Result<Arc<RootCertStore>, error::TlsError> {
+fn system_roots() -> Result<Arc<RootCertStore>, error::TlsConnectError> {
     static SYSTEM_ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
     if let Some(roots) = SYSTEM_ROOTS.get() {
         return Ok(roots.clone());
@@ -151,18 +152,21 @@ fn system_roots() -> Result<Arc<RootCertStore>, error::TlsError> {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("; ");
-        return Err(error::TlsError::RootCertificates(format!(
+        return Err(error::TlsConnectError::RootCertificates(format!(
             "the platform trust store has no usable certificate ({errors})"
         )));
     }
     Ok(SYSTEM_ROOTS.get_or_init(|| Arc::new(store)).clone())
 }
 
-fn server_name(host: &str, mode: config::SslMode) -> Result<ServerName<'static>, error::TlsError> {
+fn server_name(
+    host: &str,
+    mode: config::SslMode,
+) -> Result<ServerName<'static>, error::TlsConnectError> {
     match ServerName::try_from(host.to_owned()) {
         Ok(name) => Ok(name),
         Err(_) if mode == config::SslMode::VerifyFull => {
-            Err(error::TlsError::InvalidServerName(host.to_owned()))
+            Err(error::TlsConnectError::InvalidServerName(host.to_owned()))
         }
         // The name is only used for SNI here, and an IP address sends none.
         Err(_) => Ok(ServerName::IpAddress(Ipv4Addr::UNSPECIFIED.into())),
@@ -179,7 +183,7 @@ fn handshake_error(e: std::io::Error) -> error::ConnectError {
 
     let certificate = match tls {
         rustls::Error::InvalidCertificate(certificate) => certificate,
-        other => return error::TlsError::Handshake(other.to_string()).into(),
+        other => return error::TlsConnectError::Handshake(other.to_string()).into(),
     };
     let reason = match certificate {
         rustls::CertificateError::UnknownIssuer => error::CertificateError::UnknownIssuer,
@@ -196,7 +200,7 @@ fn handshake_error(e: std::io::Error) -> error::ConnectError {
         }
         other => error::CertificateError::Other(other.to_string()),
     };
-    error::TlsError::Certificate(reason).into()
+    error::TlsConnectError::Certificate(reason).into()
 }
 
 /// Accepts any certificate, but still checks that the server holds its key. Used when the mode does not
@@ -568,7 +572,7 @@ mod tests {
     fn verify_full_needs_a_valid_server_name() {
         assert_eq!(
             server_name("bad name", config::SslMode::VerifyFull).unwrap_err(),
-            error::TlsError::InvalidServerName("bad name".into())
+            error::TlsConnectError::InvalidServerName("bad name".into())
         );
         assert!(server_name("bad name", config::SslMode::Require).is_ok());
         assert!(server_name("db.example", config::SslMode::VerifyFull).is_ok());
