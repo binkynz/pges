@@ -543,7 +543,7 @@ impl Drop for Registered<'_> {
 #[error("{0}")]
 struct FannedError(Arc<waker::WakeError>);
 
-/// What the instance shows as its [`Status`]: its own phase and each shard's status.
+/// What the instance shows as its [`subscription::Status`]: its own phase and each shard's status.
 struct Board {
     status: watch::Sender<subscription::Status>,
     shards: BTreeMap<i16, subscription::Status>,

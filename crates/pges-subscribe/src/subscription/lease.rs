@@ -11,7 +11,8 @@ use crate::{sql, subscription};
 
 use super::{checkpoint, ctx, runner};
 
-/// A failed side renewal is tried again after the lease divided by this.
+/// A failed side renewal is tried again after the lease divided by this: several tries fit in the half of
+/// the lease left when renewal is due, without hammering a database that just failed.
 pub(super) const RENEW_RETRY_FRACTION: u32 = 8;
 
 /// TCP keepalive settings for the session that holds a subscription's row or a backfill's lane, so the

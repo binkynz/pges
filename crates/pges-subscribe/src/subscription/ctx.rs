@@ -1,4 +1,4 @@
-//! `Ctx`: the subscription rows' statements, bound to one subscription name and lease owner.
+//! The context every part of the engine shares: the pool, and the statements of one subscription's rows.
 
 use std::{sync::Arc, time::Duration};
 
