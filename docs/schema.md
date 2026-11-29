@@ -1557,7 +1557,8 @@ matching CHECK constraint lets it skip the validation scan. Each attach still in
      land past rows of commits that stay. One that commits after the snapshot only adds rows past the log
      tail, which this scan does not see and the next run covers.
   2. In one transaction: `crates/pges-postgres/sql/retention/halted.sql` again (`SequencerHalted`), then the
-     policy check. The policy check reports at most `REPORTED_STREAMS` (100) streams. Window looks for long-lived streams (`crates/pges-postgres/sql/retention/live_streams.sql`,
+     policy check. The policy check reports at most `REPORTED_STREAMS` (100) streams. Window looks for
+     long-lived streams (`crates/pges-postgres/sql/retention/live_streams.sql`,
      `LiveStreams`); SnapshotAndTruncate for streams without a snapshot at or above their last version in the
      leaf (`crates/pges-postgres/sql/retention/missing_snapshots.sql`, `MissingSnapshots`). Any row refuses
      the leaf.
@@ -1592,9 +1593,9 @@ matching CHECK constraint lets it skip the validation scan. Each attach still in
      through its key; a hash join read every `streams` partition (43 s per leaf at 100M, 4.2 s against 0.5 s
      at 10M). A batch reads its part of the leaf through the leaf's `(stream_id, last_version)` index. The
      plan relies on realistic `streams` statistics: if `streams` is estimated at only a few thousand rows,
-     the planner puts it on the outer side of the nested loop (O(streams × leaf streams)). In the horizon's
-     transaction,
-     `crates/pges-postgres/sql/retention/forget_deleted.sql` deletes the category's `deleted_commits` rows
+     the planner puts it on the outer side of the nested loop (O(streams × leaf streams)).
+
+     In the horizon's transaction, `crates/pges-postgres/sql/retention/forget_deleted.sql` deletes the category's `deleted_commits` rows
      with a commit id below the leaf's upper bound whose log row lies in (`retention_scan_from`, the new
      horizon]. Once the horizon commits, no store-wide read reaches those log rows, except one started at
      `Start::Retained`, which skips missing commits at or below their category's horizon without consulting
