@@ -36,6 +36,17 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long [`check_released`] waits for a closed connection's server process to end.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long [`pool`] waits for a free connection. Runs hold few connections, so a longer wait means one
+/// leaked.
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The pause between [`check_released`]'s checks, each two queries, while connections close.
+const RELEASE_POLL: Duration = Duration::from_millis(10);
+
+/// The pause between checks for a waiting connection or a refilled pool: short, because both usually come
+/// within a few milliseconds and every run of [`drop_at_every_await`] waits for them.
+const SETTLE_POLL: Duration = Duration::from_millis(1);
+
 /// How long [`poll_then_drop`] waits after a wake-up before it polls.
 const QUIET: Duration = Duration::from_millis(2);
 
@@ -57,7 +68,7 @@ pub async fn pool(url: &str, connections: u32) -> Result<PgPool> {
     sqlx::postgres::PgPoolOptions::new()
         .max_connections(connections)
         .test_before_acquire(false)
-        .acquire_timeout(Duration::from_secs(10))
+        .acquire_timeout(ACQUIRE_TIMEOUT)
         .connect_with(options)
         .await
         .context("connecting the cancellation pool")
@@ -150,7 +161,7 @@ pub async fn check_released(pool: &PgPool) -> Result<()> {
                  and {locks} lock(s) are held"
             );
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(RELEASE_POLL).await;
     }
 }
 
@@ -172,7 +183,7 @@ pub async fn wait_until_waiting(conn: &mut sqlx::PgConnection, statement: &str) 
         if tokio::time::Instant::now() > deadline {
             bail!("after {RELEASE_TIMEOUT:?}, no connection waits after `{statement}`");
         }
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::time::sleep(SETTLE_POLL).await;
     }
 }
 
@@ -234,7 +245,7 @@ async fn settled(pool: &PgPool, deadline: tokio::time::Instant) -> Result<()> {
         if tokio::time::Instant::now() > deadline {
             bail!("the pool's connections did not come back within {RELEASE_TIMEOUT:?}");
         }
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::time::sleep(SETTLE_POLL).await;
     }
 
     Ok(())

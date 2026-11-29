@@ -114,7 +114,7 @@ impl Pair {
         let target: typed::PgLsn = lsn.parse()?;
         let mut replica = PgConnection::connect(&self.replica_url("postgres")?).await?;
 
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(WAIT_TIMEOUT, async {
             loop {
                 let reached = sql::statement::replayed::Query::fixed()
                     .bind(sql::statement::replayed::Params { lsn: target })
@@ -124,7 +124,7 @@ impl Pair {
                 if reached == Some(true) {
                     return anyhow::Ok(());
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(WAIT_POLL).await;
             }
         })
         .await
@@ -188,7 +188,7 @@ impl Pair {
     async fn synchronous(&self) -> Result<()> {
         let mut primary = PgConnection::connect(&self.primary_url("postgres")?).await?;
 
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(WAIT_TIMEOUT, async {
             loop {
                 let synchronous = sql::statement::synchronous::Query::fixed()
                     .bind(sql::statement::synchronous::Params {})
@@ -198,7 +198,7 @@ impl Pair {
                 if synchronous == Some(true) {
                     return anyhow::Ok(());
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(WAIT_POLL).await;
             }
         })
         .await
@@ -335,6 +335,16 @@ enum Servers {
 const ALLOW_REPLICATION: &str =
     "echo 'host replication all all trust' >> \"$PGDATA/pg_hba.conf\"\n";
 
+/// How long [`Pair::caught_up`] waits for replay, and the setup for the standby to become synchronous:
+/// generous, for a loaded CI runner.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The pause between checks of the replica's progress.
+const WAIT_POLL: Duration = Duration::from_millis(10);
+
+/// How long the replica container may take to start: it takes a `pg_basebackup` of the primary first.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+
 const LOCAL_PRIMARY_PORT: u16 = 54401;
 const LOCAL_REPLICA_PORT: u16 = 54402;
 
@@ -391,7 +401,7 @@ async fn start_docker(standby: Standby) -> Result<Pair> {
         .with_cmd(["-c", script.as_str()])
         .with_network(&network)
         .with_container_name(format!("pges-test-replica-{id}"))
-        .with_startup_timeout(Duration::from_secs(120))
+        .with_startup_timeout(STARTUP_TIMEOUT)
         .start()
         .await
         .context("starting the replica container")?;
