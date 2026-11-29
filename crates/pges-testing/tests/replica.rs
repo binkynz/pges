@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use sqlx::{Connection, Executor, PgConnection};
 
 use pges_testing::replica;
@@ -81,13 +81,27 @@ async fn a_synchronous_standby_holds_a_remote_apply_commit_invisible() -> Result
     });
     wait_for_sync_rep(&mut primary, writer_pid).await?;
 
-    let flushed: bool = sqlx::query_scalar(
-        "SELECT flush_lsn >= pg_current_wal_insert_lsn() FROM pg_stat_replication
-         WHERE application_name = 'pges_standby'",
-    )
-    .fetch_one(&mut primary)
-    .await?;
-    assert!(flushed, "the standby flushed the commit");
+    // The writer waits from before the standby reports its flush, and other WAL may follow the commit.
+    let written: String = sqlx::query_scalar("SELECT pg_current_wal_insert_lsn()::text")
+        .fetch_one(&mut primary)
+        .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let flushed: bool = sqlx::query_scalar(
+                "SELECT coalesce(bool_or(flush_lsn >= $1::pg_lsn), false) FROM pg_stat_replication
+                 WHERE application_name = 'pges_standby'",
+            )
+            .bind(&written)
+            .fetch_one(&mut primary)
+            .await?;
+            if flushed {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("the standby did not flush the commit")??;
     assert_eq!(
         count(&mut primary).await?,
         0,
