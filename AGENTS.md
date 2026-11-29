@@ -337,8 +337,7 @@ crates/
   pges-postgres/     Store, UnitOfWork, ambient metadata scope, migrations, Admin (categories, maintenance,
                      retention, writer limits), delete_stream; the hidden sql module (template, registry,
                      typed statements)
-    migrations/      SQL: pges/ (shared schema), store/ (each store, plus opt_outbox.sql, and opt_dcb.sql,
-                     which no public path applies, only a test)
+    migrations/      SQL: pges/ (shared schema), store/ (each store, plus opt_outbox.sql)
     sql/             one file per statement, sql/<group>/<name>.sql (also in pges-sequencer,
                      pges-subscribe, pges-testing and bench)
   pges-replication/  minimal logical replication client (pgoutput subset, optional TLS)

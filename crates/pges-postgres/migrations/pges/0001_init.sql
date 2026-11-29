@@ -47,8 +47,6 @@ CREATE TABLE pges.stores (
   retention     int2 NOT NULL DEFAULT 0         -- default retention of new categories; codes as
                 CHECK (retention BETWEEN 0 AND 3), -- <store>.categories.retention
   outbox        bool NOT NULL DEFAULT false,    -- appends also enqueue into <store>.pending (opt_outbox.sql)
-  dcb           bool NOT NULL DEFAULT false,    -- set by opt_dcb.sql, which no release applies; Store::open
-                                                -- refuses such a store (DCB appends are not implemented)
   retain_for    interval,                       -- with retention, as <store>.categories.retain_for
   schema_name   text NOT NULL UNIQUE,
   CONSTRAINT stores_retain_for CHECK ((retention = 0) = (retain_for IS NULL))

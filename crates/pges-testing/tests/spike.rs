@@ -129,12 +129,11 @@ async fn migrations_apply_with_every_option() -> Result<()> {
             "missing table {t}: {tables:?}"
         );
     }
-    let (outbox, dcb): (bool, bool) =
-        sqlx::query_as("SELECT outbox, dcb FROM pges.stores WHERE schema_name = $1")
-            .bind(STORE)
-            .fetch_one(&mut conn)
-            .await?;
-    assert!(outbox && !dcb);
+    let outbox: bool = sqlx::query_scalar("SELECT outbox FROM pges.stores WHERE schema_name = $1")
+        .bind(STORE)
+        .fetch_one(&mut conn)
+        .await?;
+    assert!(outbox);
     Fixture { conn, ..f }.finish().await
 }
 

@@ -85,40 +85,6 @@ async fn open_detects_edited_migrations() -> Result<()> {
     f.finish().await
 }
 
-/// No public option creates a DCB store; one created by another build is refused.
-#[tokio::test]
-async fn stores_that_need_dcb_are_refused() -> Result<()> {
-    let db = pges_testing::TestDb::new().await?;
-    let mut conn = db.connect().await?;
-    pges_testing::create_store(
-        &mut conn,
-        &pges_core::store_name!("tagged"),
-        &pges_testing::definition(pges_postgres::store::Outbox::Disabled),
-    )
-    .await?;
-    let mut tx = conn.begin().await?;
-    sqlx::query("SET LOCAL search_path TO tagged")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::raw_sql(include_str!("../migrations/store/opt_dcb.sql"))
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    let pool = db.pool().await?;
-
-    let error = store::Store::open(pool.clone(), store::StoreConfig::new(store_name!("tagged")))
-        .await
-        .unwrap_err();
-
-    assert!(
-        matches!(error, store::OpenError::StoreRequiresFeature("dcb")),
-        "{error}"
-    );
-    conn.close().await?;
-    pool.close().await;
-    db.cleanup().await
-}
-
 /// Event type registration is idempotent and committed outside the caller's transaction.
 #[tokio::test]
 async fn event_types_are_registered_once_outside_the_callers_transaction() -> Result<()> {
