@@ -271,10 +271,10 @@ impl ReplicationConnection {
         let mut wire = wire::Wire::connect(config, tls).await?;
         frontend::startup_message(
             [
-                ("user", config.get_user()),
-                ("database", config.get_database()),
+                ("user", config.user()),
+                ("database", config.database()),
                 ("replication", "database"),
-                ("application_name", config.get_application_name()),
+                ("application_name", config.application_name()),
                 ("client_encoding", "UTF8"),
             ],
             &mut wire.write_buf,
@@ -564,11 +564,11 @@ type Row = Vec<Option<String>>;
 /// The connection attempt to make first, and the one to make if it fails in a way that another transport
 /// might fix.
 fn attempts(config: &config::Config) -> (wire::Tls, Option<wire::Tls>) {
-    if matches!(config.get_host(), config::Host::Unix(_)) {
+    if matches!(config.host(), config::Host::Unix(_)) {
         return (wire::Tls::Off, None);
     }
 
-    match config.get_ssl_mode() {
+    match config.ssl_mode() {
         config::SslMode::Disable => (wire::Tls::Off, None),
         #[cfg(feature = "tls")]
         config::SslMode::Allow => (wire::Tls::Off, Some(wire::Tls::Required)),
@@ -602,7 +602,7 @@ async fn authenticate(
     wire: &mut wire::Wire,
     config: &config::Config,
 ) -> Result<Authentication, error::ConnectError> {
-    let binding_required = config.get_channel_binding() == config::ChannelBinding::Require;
+    let binding_required = config.channel_binding() == config::ChannelBinding::Require;
     let mut method = Authentication::WithoutPassword;
     let mut scram: Option<sasl::ScramSha256> = None;
     loop {
@@ -648,7 +648,7 @@ async fn authenticate(
                     .ok_or(error::ConnectError::PasswordRequired)?;
 
                 let hash =
-                    authentication::md5_hash(config.get_user().as_bytes(), password, body.salt());
+                    authentication::md5_hash(config.user().as_bytes(), password, body.salt());
                 frontend::password_message(hash.as_bytes(), &mut wire.write_buf)?;
                 method = Authentication::Md5;
             }
@@ -731,7 +731,7 @@ fn scram_mechanism(
     config: &config::Config,
 ) -> Result<(&'static str, sasl::ChannelBinding), error::ConnectError> {
     let offers = |mechanism: &str| offered.iter().any(|m| m == mechanism);
-    let binding = config.get_channel_binding();
+    let binding = config.channel_binding();
 
     if binding != config::ChannelBinding::Disable
         && offers(sasl::SCRAM_SHA_256_PLUS)

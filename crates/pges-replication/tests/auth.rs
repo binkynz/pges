@@ -33,7 +33,7 @@ async fn connects_to_the_test_server() -> Result<()> {
 async fn scram_over_tcp_on_the_test_server() -> Result<()> {
     let server = pges_testing::server().await?;
     let admin_config = config::Config::from_url(server.admin_url())?;
-    let config::Host::Tcp(host) = admin_config.get_host().clone() else {
+    let config::Host::Tcp(host) = admin_config.host().clone() else {
         eprintln!(
             "skipped: the test server is on a unix socket; run with PGES_TEST_BACKEND=docker for SCRAM over TCP"
         );
@@ -50,10 +50,10 @@ async fn scram_over_tcp_on_the_test_server() -> Result<()> {
         .await?;
 
     let result = async {
-        let base = config::Config::tcp(host.as_str(), admin_config.get_port(), role.as_str())
-            .database("postgres");
+        let base = config::Config::tcp(host.as_str(), admin_config.port(), role.as_str())
+            .with_database("postgres");
         let wrong =
-            connection::ReplicationConnection::connect(&base.clone().password("wrong")).await;
+            connection::ReplicationConnection::connect(&base.clone().with_password("wrong")).await;
         let Err(error) = wrong else {
             eprintln!("skipped: the test server trusts TCP connections; SCRAM was not exercised");
             return Ok(());
@@ -61,7 +61,7 @@ async fn scram_over_tcp_on_the_test_server() -> Result<()> {
 
         assert_invalid_password(error);
         let mut connection =
-            connection::ReplicationConnection::connect(&base.password("right horse battery"))
+            connection::ReplicationConnection::connect(&base.with_password("right horse battery"))
                 .await?;
         connection.identify_system().await?;
         connection.close().await?;
@@ -111,16 +111,17 @@ async fn methods_on_a_private_cluster() -> Result<()> {
         .await
         .context("trust over the unix socket")?;
     let tcp =
-        |role: &str| config::Config::tcp("127.0.0.1", cluster.port, role).database("postgres");
+        |role: &str| config::Config::tcp("127.0.0.1", cluster.port, role).with_database("postgres");
     identify(&tcp("trust_user"))
         .await
         .context("trust over TCP")?;
 
     for role in ["password_user", "md5_user", "scram_user"] {
-        identify(&tcp(role).password(format!("pw-{role}")))
+        identify(&tcp(role).with_password(format!("pw-{role}")))
             .await
             .with_context(|| format!("{role} with the right password"))?;
-        let wrong = connection::ReplicationConnection::connect(&tcp(role).password("wrong")).await;
+        let wrong =
+            connection::ReplicationConnection::connect(&tcp(role).with_password("wrong")).await;
         assert_invalid_password(
             wrong
                 .err()
@@ -149,7 +150,7 @@ async fn methods_on_a_private_cluster() -> Result<()> {
 async fn identify(config: &config::Config) -> Result<()> {
     let mut connection = connection::ReplicationConnection::connect(config).await?;
     let identity = connection.identify_system().await?;
-    ensure!(identity.database.as_deref() == Some(config.get_database()));
+    ensure!(identity.database.as_deref() == Some(config.database()));
     connection.close().await?;
     Ok(())
 }
