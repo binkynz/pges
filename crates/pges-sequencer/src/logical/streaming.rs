@@ -9,10 +9,6 @@ use pges_replication::stream;
 
 use crate::{logical, source};
 
-/// How long closing waits for the server to end streaming before it leaves the server to notice the closed
-/// socket.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
-
 /// The stream while the source is open, and when the last status update went out.
 #[derive(Debug)]
 pub(super) struct Streaming {
@@ -110,9 +106,9 @@ impl Streaming {
 }
 
 /// Ends streaming (`CopyDone`) and closes the replication connection, so the walsender lets go of the slot
-/// at once instead of after `wal_sender_timeout`. Gives up after [`CLOSE_TIMEOUT`].
+/// at once instead of after `wal_sender_timeout`. Gives up after [`source::CLOSE_TIMEOUT`].
 pub(super) async fn stop(stream: stream::ReplicationStream) {
-    let stopped = tokio::time::timeout(CLOSE_TIMEOUT, async {
+    let stopped = tokio::time::timeout(source::CLOSE_TIMEOUT, async {
         let connection = stream.stop().await.map_err(logical::transient)?;
         connection.close().await.map_err(logical::transient)
     })

@@ -1,6 +1,6 @@
 //! Where the sequencer learns which commits exist: the [`Source`] trait.
 
-use std::{error, fmt, future::Future, num::NonZeroUsize};
+use std::{error, fmt, future::Future, num::NonZeroUsize, time::Duration};
 
 use futures_util::future::BoxFuture;
 use sqlx::PgConnection;
@@ -356,3 +356,8 @@ impl From<sqlx::Error> for SourceError {
         Self::Database(error.into())
     }
 }
+
+/// How long a source's [`Source::close`] waits for its connection to the server to close, before it leaves
+/// the server to notice the closed socket. Closing runs when a term ends, so it must not hold up the next
+/// term for long.
+pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);

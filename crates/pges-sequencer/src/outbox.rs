@@ -360,14 +360,14 @@ struct Listener {
 }
 
 impl Listener {
-    /// Closes the connection, waiting at most a second.
+    /// Closes the connection, waiting at most [`source::CLOSE_TIMEOUT`].
     async fn close(self) {
         let Self { pool, listener } = self;
         let closing = pool.close();
         // Dropping the listener runs `UNLISTEN *` and hands the connection back to the closed pool, which
         // closes it.
         drop(listener);
-        let _ = tokio::time::timeout(Duration::from_secs(1), closing).await;
+        let _ = tokio::time::timeout(source::CLOSE_TIMEOUT, closing).await;
     }
 }
 
