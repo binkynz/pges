@@ -946,3 +946,288 @@ async fn a_schema_of_another_role_is_refused_with_its_migrations_applied() -> Re
     conn.close().await?;
     db.cleanup().await
 }
+
+/// The start of the transaction in which the session `pid` waits for a lock, if it waits for one.
+async fn waiting_since(observer: &mut sqlx::PgConnection, pid: i32) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT xact_start::text FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock'",
+    )
+    .bind(pid)
+    .fetch_optional(observer)
+    .await?
+    .flatten())
+}
+
+/// A migration statement that waits for a table lock gives up after `lock_timeout` (one second), and the
+/// runner rolls the migration back and tries it again in a new transaction, so it never queues the table's
+/// other users behind it for longer. The lock here is a reader's `SHARE` lock on `pges.stores`, which store
+/// creation's insert waits for.
+#[tokio::test]
+async fn a_migration_blocked_by_a_table_lock_is_rolled_back_and_retried() -> Result<()> {
+    let db = pges_testing::TestDb::new().await?;
+    let mut holder = db.connect().await?;
+    let mut tx = holder.begin().await?;
+    tx.execute("LOCK TABLE pges.stores IN SHARE MODE").await?;
+
+    let mut conn = db.connect().await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut conn)
+        .await?;
+    let runner = tokio::spawn(async move {
+        let result = migrate::run_store(
+            &mut conn,
+            &store_name!("blocked"),
+            &definition(store::Outbox::Disabled),
+            migrate::MigrateConfig::default(),
+        )
+        .await;
+        (result, conn)
+    });
+
+    // The first attempt waits for the lock; a later one waits again in a transaction that started after it.
+    let mut observer = db.connect().await?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut first = None;
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the migration never retried in a new transaction"
+        );
+        if let Some(started) = waiting_since(&mut observer, pid).await? {
+            match &first {
+                None => first = Some(started),
+                Some(first) if started != *first => break,
+                Some(_) => {}
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!runner.is_finished());
+
+    tx.commit().await?;
+    let (result, mut conn) = runner.await?;
+    result?;
+    assert_eq!(store_names(&mut conn).await?, ["blocked"]);
+
+    holder.close().await?;
+    observer.close().await?;
+    conn.close().await?;
+    db.cleanup().await
+}
+
+/// A table lock held for good makes the migration fail with the lock timeout's SQLSTATE after a bounded
+/// number of one-second attempts, instead of waiting with it, and nothing is created.
+#[tokio::test]
+async fn a_migration_gives_up_on_a_table_lock_that_is_never_released() -> Result<()> {
+    let db = pges_testing::TestDb::new().await?;
+    let mut holder = db.connect().await?;
+    let mut tx = holder.begin().await?;
+    tx.execute("LOCK TABLE pges.stores IN SHARE MODE").await?;
+
+    let mut conn = db.connect().await?;
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        migrate::run_store(
+            &mut conn,
+            &store_name!("blocked"),
+            &definition(store::Outbox::Disabled),
+            migrate::MigrateConfig::default(),
+        ),
+    )
+    .await
+    .expect("the migration waits for the table lock without a bound");
+    let elapsed = started.elapsed();
+
+    let error = result.unwrap_err();
+    let migrate::MigrateError::Failed { scope, source, .. } = &error else {
+        panic!("{error}");
+    };
+    assert_eq!(scope, "blocked");
+    assert_eq!(source.code().as_deref(), Some("55P03"));
+    // Eight attempts of one second each, and the pauses between them.
+    assert!(elapsed >= std::time::Duration::from_secs(8), "{elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
+    tx.rollback().await?;
+    assert!(store_names(&mut conn).await?.is_empty());
+
+    holder.close().await?;
+    conn.close().await?;
+    db.cleanup().await
+}
+
+/// A store migration holds the store's maintenance lock, so it never runs while an administration operation
+/// of the store does: it waits for the lock within its lock wait, then fails naming the holder.
+#[tokio::test]
+async fn a_store_migration_waits_for_the_maintenance_lock() -> Result<()> {
+    let db = pges_testing::TestDb::new().await?;
+    let mut holder = db.connect().await?;
+    let pid: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid()
+         FROM (SELECT pg_advisory_lock(hashtext('pges.maintain.' || 'kept'))) AS locked",
+    )
+    .fetch_one(&mut holder)
+    .await?;
+
+    let mut conn = db.connect().await?;
+    let error = migrate::run_store(
+        &mut conn,
+        &store_name!("kept"),
+        &definition(store::Outbox::Disabled),
+        waiting(pges_core::interval!(300 ms)),
+    )
+    .await
+    .unwrap_err();
+    let migrate::MigrateError::LockTimeout(timeout) = &error else {
+        panic!("{error}");
+    };
+    assert_eq!(
+        timeout.lock,
+        pges_postgres::lock::Lock::Maintenance(store_name!("kept"))
+    );
+    assert_eq!(timeout.holder.as_ref().map(|h| h.pid.get()), Some(pid));
+    assert!(store_names(&mut conn).await?.is_empty());
+    // It waited without holding the migration lock: another store can be created meanwhile.
+    migrate::run_store(
+        &mut conn,
+        &store_name!("other"),
+        &definition(store::Outbox::Disabled),
+        waiting(pges_core::interval!(300 ms)),
+    )
+    .await?;
+
+    holder.close().await?;
+    migrate::run_store(
+        &mut conn,
+        &store_name!("kept"),
+        &definition(store::Outbox::Disabled),
+        waiting(pges_core::interval!(300 ms)),
+    )
+    .await?;
+    assert_eq!(store_names(&mut conn).await?, ["kept", "other"]);
+
+    conn.close().await?;
+    db.cleanup().await
+}
+
+/// `run_all` migrates the shared scope and every store without their definitions, and `status` reports each
+/// scope, the shared one first, then the stores by name, each with its outbox scope.
+#[tokio::test]
+async fn run_all_migrates_every_scope_and_status_reports_them() -> Result<()> {
+    use migrate::{Scope, ScopeState};
+
+    let db = pges_testing::TestDb::new().await?;
+    let mut conn = db.connect().await?;
+    for name in [
+        store_name!("beta"),
+        store_name!("alpha"),
+        store_name!("gamma"),
+    ] {
+        run_with_outbox(&mut conn, name, store::Outbox::Enabled).await?;
+    }
+
+    let report = migrate::status(&mut conn).await?;
+    let scopes: Vec<(String, ScopeState)> = report
+        .iter()
+        .map(|status| (status.scope.to_string(), status.state))
+        .collect();
+    assert_eq!(
+        scopes,
+        [
+            ("pges".to_owned(), ScopeState::Current),
+            ("alpha".to_owned(), ScopeState::Current),
+            ("alpha.outbox".to_owned(), ScopeState::Current),
+            ("beta".to_owned(), ScopeState::Current),
+            ("beta.outbox".to_owned(), ScopeState::Current),
+            ("gamma".to_owned(), ScopeState::Current),
+            ("gamma.outbox".to_owned(), ScopeState::Current),
+        ]
+    );
+    assert_eq!(report[1].scope, Scope::Store(store_name!("alpha")));
+    assert_eq!(report[2].scope, Scope::Outbox(store_name!("alpha")));
+    for status in &report {
+        assert_eq!(status.schema_version, status.embedded);
+        assert_eq!(
+            status.min_compatible,
+            migrate::latest_version(migrate::STORE)
+        );
+        assert!(status.pending.is_empty());
+    }
+    migrate::run_all(&mut conn, migrate::MigrateConfig::default()).await?;
+
+    // A release ahead of this one migrated gamma further; an edited outbox script in alpha; a release that
+    // retired this one contracted beta.
+    conn.execute(
+        "UPDATE pges.scopes SET schema_version = 2 WHERE scope = 'gamma';
+         UPDATE pges.migrations SET checksum = '\\x00' WHERE scope = 'alpha.outbox';
+         UPDATE pges.scopes SET schema_version = 3, min_compatible = 3 WHERE scope = 'beta'",
+    )
+    .await?;
+    let report = migrate::status(&mut conn).await?;
+    let states: Vec<ScopeState> = report.iter().map(|status| status.state).collect();
+    assert_eq!(
+        states,
+        [
+            ScopeState::Current,
+            ScopeState::Current,
+            ScopeState::ChecksumMismatch(migrate::OUTBOX[0].version()),
+            ScopeState::CrateTooOld,
+            ScopeState::Current,
+            ScopeState::Ahead,
+            ScopeState::Current,
+        ]
+    );
+    assert_eq!(report[3].min_compatible.get(), 3);
+
+    let error = migrate::run_all(&mut conn, migrate::MigrateConfig::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, migrate::MigrateError::ChecksumMismatch { scope, .. } if scope == "alpha.outbox"),
+        "{error}"
+    );
+    conn.execute(sqlx::AssertSqlSafe(format!(
+        "UPDATE pges.migrations SET checksum = '\\x{}' WHERE scope = 'alpha.outbox'",
+        hex(&migrate::OUTBOX[0].checksum())
+    )))
+    .await?;
+    let error = migrate::run_all(&mut conn, migrate::MigrateConfig::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, migrate::MigrateError::CrateTooOld { scope, .. } if scope == "beta"),
+        "{error}"
+    );
+
+    conn.close().await?;
+    db.cleanup().await
+}
+
+/// On a database without the shared schema, `status` reports it missing and `run_all` creates it.
+#[tokio::test]
+async fn run_all_creates_the_shared_schema() -> Result<()> {
+    let db = pges_testing::TestDb::new().await?;
+    let mut conn = db.connect().await?;
+    conn.execute("DROP PUBLICATION pges; DROP SCHEMA pges CASCADE")
+        .await?;
+
+    let report = migrate::status(&mut conn).await?;
+    assert_eq!(report.len(), 1);
+    assert_eq!(report[0].scope, migrate::Scope::Shared);
+    assert_eq!(report[0].state, migrate::ScopeState::Missing);
+    assert_eq!(report[0].schema_version, migrate::SchemaVersion::NONE);
+    assert_eq!(report[0].pending, migrate::SHARED);
+
+    migrate::run_all(&mut conn, migrate::MigrateConfig::default()).await?;
+    let report = migrate::status(&mut conn).await?;
+    assert_eq!(report.len(), 1);
+    assert_eq!(report[0].state, migrate::ScopeState::Current);
+    assert!(report[0].pending.is_empty());
+
+    conn.close().await?;
+    db.cleanup().await
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}

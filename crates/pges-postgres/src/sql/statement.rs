@@ -566,6 +566,41 @@ crate::typed_query! {
 }
 
 crate::typed_query! {
+    /// Lists the stores by name.
+    pub LIST_STORES, mod list_stores {
+        name: "migrate/stores",
+        files: [sql_file!("migrate/stores.sql")],
+        params {},
+        row {
+            schema_name: String,
+        },
+    }
+}
+
+crate::typed_query! {
+    /// Tries to take a store's maintenance lock for the migration's transaction.
+    pub MIGRATE_MAINTAIN_LOCK, mod migrate_maintain_lock {
+        name: "migrate/maintain_lock",
+        files: [sql_file!("migrate/maintain_lock.sql")],
+        params<'q> {
+            store: &'q str,
+        },
+        row {
+            pg_try_advisory_xact_lock: bool,
+        },
+    }
+}
+
+/// Sets a migration's transaction up: a one-second `lock_timeout` and UTC.
+pub const MIGRATE_SESSION: template::Statement = template::Statement {
+    name: "migrate/session",
+    files: &[sql_file!("migrate/session.sql")],
+    kind: template::Kind::Ddl,
+    params: &[],
+    columns: &[],
+};
+
+crate::typed_query! {
     /// Whether a store exists.
     pub STORE_EXISTS, mod store_exists {
         name: "migrate/store_exists",
@@ -1508,6 +1543,9 @@ pub const ALL: &[&template::Statement] = &[
     &APPLIED_MIGRATIONS,
     &STORES_TABLE_EXISTS,
     &STORE_EXISTS,
+    &LIST_STORES,
+    &MIGRATE_MAINTAIN_LOCK,
+    &MIGRATE_SESSION,
     &CREATE_SCHEMA,
     &INSERT_STORE,
     &SET_STREAM_PARTITIONS,
@@ -1616,6 +1654,8 @@ pub const TYPED: &[typed::Shape] = &[
     typed::Shape::of::<applied_migrations::Query>(),
     typed::Shape::of::<stores_table_exists::Query>(),
     typed::Shape::of::<store_exists::Query>(),
+    typed::Shape::of::<list_stores::Query>(),
+    typed::Shape::of::<migrate_maintain_lock::Query>(),
     typed::Shape::of::<insert_store::Query>(),
     typed::Shape::of::<set_stream_partitions::Query>(),
     typed::Shape::of::<record_migration::Query>(),

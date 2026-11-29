@@ -29,6 +29,11 @@ async fn operations_run_on_spawned_tasks() -> Result<()> {
         )
         .await
         .unwrap();
+        migrate::run_all(&mut conn, migrate::MigrateConfig::default())
+            .await
+            .unwrap();
+        migrate::status(&mut conn).await.unwrap();
+        drop(conn);
         store::Store::open(pool, store::StoreConfig::new(common::STORE_NAME)).await
     })
     .await??;

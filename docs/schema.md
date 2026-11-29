@@ -125,8 +125,9 @@ autovacuum after 4.7M updates, 33% of them non-HOT.
 
 The migrations are embedded in `pges-postgres` (`migrate::SHARED`, `migrate::STORE`, `migrate::OUTBOX`) and
 applied by its runner
-(`migrate::run_shared`, `migrate::run_store`, `migrate::run`, or `StoreConfig::migrate` with
-`AutoMigrate::CreateOrMigrate`). The migration texts are in `crates/pges-postgres/migrations/`, the runner's
+(`migrate::run_shared`, `migrate::run_store`, `migrate::run`, `migrate::run_all`, `pges-sequencer migrate`,
+or `StoreConfig::migrate` with `AutoMigrate::CreateOrMigrate`). `migrate::status` reports each scope against
+the embedded migrations. The migration texts are in `crates/pges-postgres/migrations/`, the runner's
 own statements in `crates/pges-postgres/sql/migrate/`.
 
 - Each migration runs in its own transaction holding the migration lock, so concurrent runners apply it
@@ -149,6 +150,21 @@ own statements in `crates/pges-postgres/sql/migrate/`.
   the savepoint's subtransaction, whose id `pg_locks` no longer lists, though the lock lasts until the outer
   transaction ends. `migrate::run` on a connection already in a transaction leaves its lock that way after
   each migration. `LockTimeout::holder` is then `None`.
+- Each migration's transaction sets `lock_timeout = '1s'` and `TimeZone = 'UTC'`
+  (`crates/pges-postgres/sql/migrate/session.sql`). A statement that waits longer for a table lock fails
+  with `55P03`; the runner rolls the migration back and runs it again in a new transaction, up to 8 attempts
+  with a pause from 50 ms doubling up to 2 s, as maintenance retries its DDL (`admin::LockRetry`). Then it
+  fails with `MigrateError::Failed`. So a migration queues the table's other users behind it for at most a
+  second at a time, and gives up after about 13 seconds.
+- A migration of a store's scopes (the store's, and its outbox scope) also holds the store's maintenance
+  lock, `pg_try_advisory_xact_lock(hashtext('pges.maintain.' || store))`
+  (`crates/pges-postgres/sql/migrate/maintain_lock.sql`), the key administration operations hold for their
+  session. Maintenance then never adds a leaf while a migration changes the store. A busy lock is tried as
+  the migration lock is: the runner rolls back, so it holds neither lock while it waits, and fails with
+  `LockTimeout` naming the holder once `lock_wait` runs out.
+- `migrate::run_all` runs the shared migrations, then each store's and its outbox scope's, stores in name
+  order (`crates/pges-postgres/sql/migrate/stores.sql`), and creates no store. `migrate::status` reads
+  `pges.scopes` and `pges.migrations` and takes no lock.
 - Store migrations run with `SET LOCAL search_path` set to the store (and `pg_temp` last), so their SQL uses
   unqualified names.
 - Every function the migrations create (`pges.check_one_source_kind`, `pges.uuidv7_floor`,
@@ -220,10 +236,31 @@ own statements in `crates/pges-postgres/sql/migrate/`.
   its subscription's row (Checkpoint (Postgres projections)), which holds a `RowShareLock` on the table for
   the whole batch, however long the handler takes. A later `ALTER TABLE <store>.subscriptions` (most forms
   take `AccessExclusiveLock`) waits behind the longest batch running, and every new batch's lock, and every
-  acquire, renewal and status read of the table, queues behind the waiting `ALTER`. Such a migration should
-  set a short `lock_timeout` and retry, or run while subscriptions are stopped; prefer forms that take a
-  weaker lock (`ADD COLUMN` without a volatile default is quick once it has the lock, but still needs it).
+  acquire, renewal and status read of the table, queues behind the waiting `ALTER`. The runner's
+  `lock_timeout` bounds that queue to a second per attempt, but while batches run longer than that, every
+  attempt fails: run such a migration while subscriptions are stopped, and prefer forms that take a weaker
+  lock (`ADD COLUMN` without a volatile default is quick once it has the lock, but still needs it).
   Backfills lock their lane's `backfills` row the same way.
+
+**Migrations that change partitions.** Every migration runs in one transaction. Columns need nothing more:
+`ALTER TABLE` on `commits` reaches every attached leaf, and new leaves are created `LIKE commits`. Two kinds
+of change need more, and are not supported yet. TODO, before the first migration that needs one:
+
+- Non-transactional steps, such as an index on `commits` built without blocking appends. A partitioned
+  index takes a `SHARE` lock on every leaf for the whole build. The plan: give `Migration` a private kind
+  (its fields are private, so this is not a breaking change). Such a migration runs outside a transaction,
+  holding the migration lock and the store's maintenance lock for its session (advisory locks, since a row
+  lock lasts only a transaction). It creates the index `ON ONLY` the parent (invalid), then for each leaf
+  runs `CREATE INDEX CONCURRENTLY` and `ALTER INDEX ... ATTACH PARTITION`. Each step is idempotent, so a run
+  that crashed resumes where it stopped. The migration is recorded in `pges.migrations` only when the parent
+  index is valid.
+- A new per-leaf shape: an index, a storage parameter or a trigger on each leaf. `Admin` creates leaves
+  from the crate's templates (`crates/pges-postgres/sql/leaf/`) and never revisits an attached leaf. Such a
+  change must update existing leaves in the migration (under the maintenance lock) and the templates in the
+  same release. A maintainer of the previous release that still runs during the rollout keeps creating
+  leaves of the old shape. The plan: `Admin::maintain` reconciles every leaf, creating missing per-leaf
+  objects with `IF NOT EXISTS` after a catalog check, so the first run of the new release fixes them. Until
+  then, stop the previous release's maintainers before such a migration runs.
 
 **One source kind per database.** A database holds stores of one kind: all with the outbox or none. A trigger,
 `pges.check_one_source_kind` in `crates/pges-postgres/migrations/pges/0001_init.sql`, right after `CREATE

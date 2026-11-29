@@ -1,6 +1,7 @@
 //! The locks pges waits for, and the error when a wait runs out.
 //!
-//! Migrations take the migration lock, and every administration operation a store's maintenance lock.
+//! Migrations take the migration lock, and every administration operation, and every store migration, a
+//! store's maintenance lock.
 //! Neither waits for longer than its lock wait
 //! ([`migrate::MigrateConfig::lock_wait`](crate::migrate::MigrateConfig::lock_wait),
 //! [`admin::Admin::with_lock_wait`](crate::admin::Admin::with_lock_wait), [`DEFAULT_WAIT`] by default) in
