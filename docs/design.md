@@ -1066,8 +1066,9 @@ the halt, 43 recovered, 335 after.
 - Migrations were edited in place until the first publish (0.1.0), because nothing was released.
   `pges/0001_init.sql` gained the one-source-kind trigger this way, and the store's `streams` autovacuum
   settings were folded into store migration 0001 (2026-11-26). Databases built from an older text fail with
-  `ChecksumMismatch` and must be recreated. Since 0.1.0 the 0001 migrations are frozen: every schema change
-  is a new migration. (2026-11-25)
+  `ChecksumMismatch` and must be recreated. The 0001 migrations were frozen at 0.1.0, then reopened for 0.2.0
+  (0.1.x was a preview, with no upgrade path), and are frozen from 0.2.0 on: every schema change is a new
+  migration. (2026-11-25; reopened 2026-11-28)
 - Logical source (2026-11-25):
   - Slot `pges_<database oid>` (or `LogicalConfig::slot`), publication `pges`. Both are created if missing,
     and the publication is repaired: `ALTER PUBLICATION` adds missing non-outbox stores, with a warning.
