@@ -557,9 +557,10 @@ Two more jobs guard releases:
   (`ci/upgrade`, outside the workspace: a store with the outbox, two commits, sequenced, and a `run_pg`
   subscription that handled them), then runs `crates/pges/tests/upgrade.rs` on it with `--ignored`: it
   migrates, reads the stream, appends, and the sequencer and subscription resume from the stored token and
-  cursor. To run it locally, run `ci/upgrade` with `DATABASE_URL` set to an empty database, then
-  `cargo test -p pges --features wake-inproc,sequencer-outbox --test upgrade -- --ignored` with
-  `PGES_UPGRADE_DATABASE_URL` set to the same database.
+  cursor. `ci/upgrade.sh` runs both steps; to run it locally, set `DATABASE_URL` to an empty database.
+  0.2.0 replaced migration 0001 and has no upgrade path from 0.1.x, so the script skips the check (and
+  passes, with a notice) while `ci/upgrade` pins a release older than 0.2.0 and the workspace is at 0.2.0.
+  Past 0.2.0, such a pin fails the job, so the skip cannot outlive the release.
 
 `.github/workflows/release.yml` runs this workflow on the tagged commit and publishes only when it passes
 (AGENTS.md, Releasing).

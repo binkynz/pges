@@ -90,7 +90,8 @@ jobs:
           feature-group: all-features
 
   # Builds a database with the previous release from crates.io (ci/upgrade), then runs this code on it:
-  # migrate, read, append, sequence and subscribe (crates/pges/tests/upgrade.rs).
+  # migrate, read, append, sequence and subscribe (crates/pges/tests/upgrade.rs). ci/upgrade.sh skips it while
+  # the pinned release is older than 0.2.0, which replaced migration 0001, and the workspace is at 0.2.0.
   upgrade:
     runs-on: ubuntu-latest
     services:
@@ -114,9 +115,6 @@ jobs:
           workspaces: |
             . -> target
             ci/upgrade -> target
-      - run: cargo run --locked --manifest-path ci/upgrade/Cargo.toml
+      - run: bash ci/upgrade.sh
         env:
           DATABASE_URL: postgres://postgres:pges@localhost:5432/postgres
-      - run: cargo test -p pges --features wake-inproc,sequencer-outbox --test upgrade -- --ignored
-        env:
-          PGES_UPGRADE_DATABASE_URL: postgres://postgres:pges@localhost:5432/postgres
