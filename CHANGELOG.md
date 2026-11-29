@@ -135,6 +135,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   their message (`source failed`, `source failed permanently`, `sequencing halted`), so the cause of a
   `Status::Recovering` or `Status::Halted` error is in its chain. Print the chain to see it.
   `pges.sequencer.halted` still records the halting error's own text.
+- `pges-replication`: `ConnectError::UnsupportedAuthentication` carries the new `error::UnsupportedMethod`
+  enum (`KerberosV5`, `Gssapi`, `Sspi`, `ScmCredential`, `Sasl { mechanisms }`) instead of a `String`; match
+  the variant instead of its text. `error::Severity` displays as PostgreSQL writes it (`FATAL`), so a
+  `ServerError` reads `FATAL: ... (57P01)` instead of `Fatal: ...`.
 ### Removed
 
 - The `From<sqlx::Error>` impls of the operation error enums: `AppendError`, `ReadError`, `LoadError`,

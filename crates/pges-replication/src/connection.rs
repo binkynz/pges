@@ -719,23 +719,23 @@ async fn authenticate(
             backend::Message::NoticeResponse(_) => {}
             backend::Message::AuthenticationKerberosV5 => {
                 return Err(error::ConnectError::UnsupportedAuthentication(
-                    "Kerberos V5".to_owned(),
+                    error::UnsupportedMethod::KerberosV5,
                 ));
             }
             backend::Message::AuthenticationGss
             | backend::Message::AuthenticationGssContinue(_) => {
                 return Err(error::ConnectError::UnsupportedAuthentication(
-                    "GSSAPI".to_owned(),
+                    error::UnsupportedMethod::Gssapi,
                 ));
             }
             backend::Message::AuthenticationSspi => {
                 return Err(error::ConnectError::UnsupportedAuthentication(
-                    "SSPI".to_owned(),
+                    error::UnsupportedMethod::Sspi,
                 ));
             }
             backend::Message::AuthenticationScmCredential => {
                 return Err(error::ConnectError::UnsupportedAuthentication(
-                    "SCM credentials".to_owned(),
+                    error::UnsupportedMethod::ScmCredential,
                 ));
             }
             _ => {
@@ -770,10 +770,11 @@ fn scram_mechanism(
         return Err(error::ConnectError::ChannelBindingRequired);
     }
     if !offers(sasl::SCRAM_SHA_256) {
-        return Err(error::ConnectError::UnsupportedAuthentication(format!(
-            "SASL mechanisms {}",
-            offered.join(", ")
-        )));
+        return Err(error::ConnectError::UnsupportedAuthentication(
+            error::UnsupportedMethod::Sasl {
+                mechanisms: offered.to_vec(),
+            },
+        ));
     }
 
     // `y`: the client could bind but the server did not offer it. A server that did offer it treats `y` as
