@@ -335,18 +335,20 @@ pub enum SourceError {
     #[error(transparent)]
     Database(#[from] pges_postgres::error::DbError),
     /// A failure that may pass, such as a lost connection to a broker. The sequencer retries after a
-    /// pause, reopening the source.
-    #[error("source failed: {0}")]
-    Transient(BoxError),
-    /// A failure that needs an operator, such as a missing grant. The sequencer stops.
-    #[error("source failed permanently: {0}")]
-    Fatal(BoxError),
+    /// pause, reopening the source. The error is the [`source`](std::error::Error::source).
+    #[error("source failed")]
+    Transient(#[source] BoxError),
+    /// A failure that needs an operator, such as a missing grant. The sequencer stops. The error is the
+    /// [`source`](std::error::Error::source).
+    #[error("source failed permanently")]
+    Fatal(#[source] BoxError),
     /// A failure after which sequencing must not resume by itself, such as a lost replication slot: commits
     /// may have been skipped. The sequencer records the error in `pges.sequencer.halted`, releases the lease
     /// and stops; every sequencer then refuses to start ([`RunError::Halted`](crate::sequencer::RunError))
-    /// until an operator recovers and clears it.
-    #[error("sequencing halted: {0}")]
-    Halt(BoxError),
+    /// until an operator recovers and clears it. The error is the [`source`](std::error::Error::source);
+    /// its text is what `pges.sequencer.halted` records.
+    #[error("sequencing halted")]
+    Halt(#[source] BoxError),
     /// The source delivered something that cannot be sequenced, such as a malformed row. The sequencer
     /// stops.
     #[error("source delivered an invalid commit: {0}")]
@@ -371,3 +373,30 @@ mod sealed {
 /// the server to notice the closed socket. Closing runs when a term ends, so it must not hold up the next
 /// term for long.
 pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[cfg(test)]
+mod tests {
+    use std::{error::Error as _, io};
+
+    use super::*;
+
+    #[test]
+    fn a_source_error_carries_its_cause_as_its_source() {
+        let cause = || Box::new(io::Error::other("broker gone"));
+        let errors = [
+            (SourceError::Transient(cause()), "source failed"),
+            (SourceError::Fatal(cause()), "source failed permanently"),
+            (SourceError::Halt(cause()), "sequencing halted"),
+        ];
+
+        for (error, message) in errors {
+            let run = crate::sequencer::RunError::Source(error);
+
+            assert_eq!(run.to_string(), message);
+            assert_eq!(
+                run.source().map(ToString::to_string).as_deref(),
+                Some("broker gone")
+            );
+        }
+    }
+}
