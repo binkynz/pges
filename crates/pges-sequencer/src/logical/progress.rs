@@ -211,6 +211,18 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_moves_the_token_to_its_newest_transaction() {
+        let mut progress = Progress::new(Some(at(0x100)), Instant::now());
+
+        progress.deliver(at(0x200));
+        assert_eq!(progress.delivered(), at(0x200));
+        assert_eq!(progress.token(), encode_token(at(0x200)));
+
+        progress.deliver(at(0x150));
+        assert_eq!(progress.delivered(), at(0x200));
+    }
+
+    #[test]
     fn an_empty_or_invalid_ack_confirms_nothing() {
         let mut progress = Progress::new(Some(at(0x100)), Instant::now());
 

@@ -221,6 +221,10 @@ mod tests {
         assert_eq!(EventCount::new(32767), Some(EventCount::MAX));
         assert_eq!(EventCount::new(32768), None);
         assert_eq!(EventCount::from_len(0), None);
+        assert_eq!(EventCount::from_len(1), Some(EventCount::ONE));
+        assert_eq!(EventCount::from_len(32768), None);
+        // Above u16::MAX: a truncating cast would wrap it to a valid count.
+        assert_eq!(EventCount::from_len(65_537), None);
         assert_eq!(EventCount::from_len(32767), Some(EventCount::MAX));
         assert_eq!(EventCount::from_len(usize::MAX), None);
         assert_eq!(usize::from(EventCount::MAX.get()), crate::frame::MAX_EVENTS);

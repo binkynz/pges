@@ -187,6 +187,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn category_ids_keep_their_number() {
+        assert_eq!(CategoryId::new(-3).get(), -3);
+        assert_eq!(CategoryId::new(42).get(), 42);
+        assert_eq!(crate::category!("jobs").to_string(), "jobs");
+    }
+
+    #[test]
     fn validates_names() {
         assert!(CategoryName::new("jobs").is_ok());
         assert!(CategoryName::new("job_items_2").is_ok());

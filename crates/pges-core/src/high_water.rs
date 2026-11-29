@@ -360,6 +360,24 @@ mod tests {
     }
 
     #[test]
+    fn a_payload_of_exactly_the_limit_keeps_its_categories() {
+        // "1;1;;" then 1142 entries "dddd:1" joined by commas, the last "dddd:10": 5 + 7 * 1142 - 1 + 1.
+        let mut categories: Vec<_> = (1000..2142).map(|n| (id(n), at(1))).collect();
+        if let Some(last) = categories.last_mut() {
+            last.1 = at(10);
+        }
+        let notice = Notice {
+            store: at(1),
+            lsn: None,
+            categories: NoticeCategories::Listed(categories),
+        };
+        let payload = notice.encode();
+
+        assert_eq!(payload.len(), Notice::MAX_LEN);
+        assert_eq!(Notice::decode(&payload), Ok(notice));
+    }
+
+    #[test]
     fn malformed_notices_and_unknown_versions_are_rejected() {
         assert_eq!(
             Notice::decode("2;1;;"),

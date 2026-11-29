@@ -364,6 +364,13 @@ mod tests {
     }
 
     #[test]
+    fn store_ids_keep_their_number() {
+        assert_eq!(StoreId::new(-3).get(), -3);
+        assert_eq!(StoreId::new(42).to_string(), "42");
+        assert_eq!(StoreName::parse("orders").unwrap().as_ref(), "orders");
+    }
+
+    #[test]
     fn validates_static_names() {
         assert!(StoreName::new("ops_es").is_ok());
         assert!(StoreName::new("pgx").is_ok());

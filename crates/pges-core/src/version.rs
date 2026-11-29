@@ -134,6 +134,7 @@ mod tests {
         assert_eq!(Version::new(i64::MAX.unsigned_abs()), Some(Version::MAX));
         assert_eq!(Version::new(i64::MAX.unsigned_abs() + 1), None);
         assert_eq!(Version::from_i64(0), None);
+        assert_eq!(Version::from_i64(1), Some(Version::FIRST));
         assert_eq!(Version::from_i64(-3), None);
         assert_eq!(Version::from_i64(2).map(Version::get), Some(2));
         assert_eq!(Version::MAX.to_i64(), i64::MAX);

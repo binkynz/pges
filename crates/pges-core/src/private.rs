@@ -137,6 +137,33 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "twice")]
+    fn a_repeated_type_name_fails_the_check() {
+        check_types(&["created", "renamed", "created"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "empty")]
+    fn an_empty_type_name_fails_the_check() {
+        check_types(&["created", ""]);
+    }
+
+    #[test]
+    #[should_panic(expected = "system")]
+    fn a_system_type_name_fails_the_check() {
+        check_types(&["created", "$deleted"]);
+    }
+
+    #[test]
+    fn compares_bytes_whole() {
+        assert!(same_bytes(b"ab", b"ab"));
+        assert!(!same_bytes(b"ab", b"ac"));
+        assert!(!same_bytes(b"ab", b"abc"));
+        assert!(is_valid_store_name("ops"));
+        assert!(!is_valid_store_name("Ops"));
+    }
+
+    #[test]
     fn builds_valid_store_names() {
         const OPS: store::StoreName = super::store_name("ops");
 
