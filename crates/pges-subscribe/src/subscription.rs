@@ -289,6 +289,7 @@ mod sealed {
 
     impl Store for super::store::Store {}
 
+    /// A tuple of event types: [`Categories`](super::Categories) is implemented for them only.
     pub trait Tuple {}
 }
 
