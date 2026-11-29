@@ -14,7 +14,7 @@ help: the trait `From<ExpectedVersion>` is not implemented for `DeleteExpected`
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   = help: for that trait implementation, expected `Version`, found `ExpectedVersion`
   = note: required for `ExpectedVersion` to implement `Into<DeleteExpected>`
-note: required by a bound in `delete::<impl Store>::delete_stream`
+note: required by a bound in `delete::<impl pges_postgres::store::Store>::delete_stream`
  --> src/delete.rs
   |
   |     pub async fn delete_stream<E: event::Event>(
@@ -39,7 +39,7 @@ help: the trait `From<ExpectedVersion>` is not implemented for `DeleteExpected`
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   = help: for that trait implementation, expected `Version`, found `ExpectedVersion`
   = note: required for `ExpectedVersion` to implement `Into<DeleteExpected>`
-note: required by a bound in `delete::<impl Store>::delete_stream`
+note: required by a bound in `delete::<impl pges_postgres::store::Store>::delete_stream`
  --> src/delete.rs
   |
   |     pub async fn delete_stream<E: event::Event>(
@@ -62,7 +62,7 @@ help: the trait `From<ExpectedVersion>` is not implemented for `DeleteExpected`
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   = help: for that trait implementation, expected `Version`, found `ExpectedVersion`
   = note: required for `ExpectedVersion` to implement `Into<DeleteExpected>`
-note: required by a bound in `delete::<impl Store>::delete_stream`
+note: required by a bound in `delete::<impl pges_postgres::store::Store>::delete_stream`
  --> src/delete.rs
   |
   |     pub async fn delete_stream<E: event::Event>(
