@@ -1885,8 +1885,8 @@ the halt, 43 recovered, 335 after.
     precondition and operators see the halt. Rejected: letting resequence also accept "no token and no
     slot". Bootstrap still does not record `Missing` or `Invalidated`: they arise only after a sequencer ran,
     and it records them itself.
-  - `deleted_commits` is cleaned up when retention drops a commits leaf, in the transaction that raises the
-    horizon (`retention/forget_deleted.sql`). Only rows whose log row lies in the leaf's scan range,
+  - `deleted_commits` is cleaned up when retention drops a commits leaf, after the drop and before the scan
+    start rises (`retention/forget_deleted.sql`). Only rows whose log row lies in the leaf's scan range,
     (`retention_scan_from`, new horizon], are deleted, not every id within the leaf's bounds: a deleted commit
     sequenced after the drop would then reach a store-wide read unrecorded and stop it as `Corrupt`. Such a
     late deletion, with a log row below a later scan start, stays recorded; rare and bounded.

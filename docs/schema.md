@@ -98,7 +98,7 @@ types travel inside the payload frame instead, and subscribers filter after deco
 | `commits` | append path | one row per append, LIST(category) → RANGE(commit_id) | the events |
 | `log` | sequencer | one row per commit, RANGE(last_position) | store order |
 | `pending` | append path, sequencer | queue, outbox stores only | drained by the sequencer |
-| `deleted_commits` | `delete_stream`, retention | one row per deleted commit, key (`category_id`, `commit_id`) | lets reads tell a deleted commit's log row from corruption; retention forgets the rows whose log rows its horizon covers when it drops a leaf (Partition maintenance, retention step 4) |
+| `deleted_commits` | `delete_stream`, retention | one row per deleted commit, key (`category_id`, `commit_id`) | lets reads tell a deleted commit's log row from corruption; retention forgets the rows whose log rows its horizon covers when it drops a leaf (Partition maintenance, retention step 5) |
 | `snapshots` | append path (`snapshot_after`), `save_snapshot` | latest per stream, HASH(`stream_partitions`) | upserted |
 | `subscriptions` | subscribers | one row per shard (one, shard 0, for an unsharded subscription) | cursor, lease, fence, definition (categories, number of shards), `skip_through` (`Start::Retained`: the greater of the head and the highest horizon at creation; 0 otherwise); rows with `shard >= shards` are retired |
 | `subscription_members` | sharded subscriptions | one row per running instance | liveness, for each instance's fair share of the shards |
@@ -694,7 +694,7 @@ in `postgresql.conf`, which non-superusers cannot read; a value above `max_txn_a
 - `deleted_commits` is keyed like `commits`, by category and commit id, so caller-chosen commit ids reused in
   two categories cannot collide. Its rows are about 44 bytes and hold no payload. Retention deletes them when
   it drops the leaf that held the commits, once its horizon covers their log rows (Partition maintenance,
-  retention step 4). A deleted commit sequenced after that, with a log row below a later scan start, stays
+  retention step 5). A deleted commit sequenced after that, with a log row below a later scan start, stays
   recorded (not yet addressed).
 
 ### Read a category from a cursor
@@ -1634,23 +1634,28 @@ matching CHECK constraint lets it skip the validation scan. Each attach still in
      plan relies on realistic `streams` statistics: if `streams` is estimated at only a few thousand rows,
      the planner puts it on the outer side of the nested loop (O(streams × leaf streams)).
 
-     In the horizon's transaction, `crates/pges-postgres/sql/retention/forget_deleted.sql` deletes the category's `deleted_commits` rows
-     with a commit id below the leaf's upper bound whose log row lies in (`retention_scan_from`, the new
-     horizon]. Once the horizon commits, no store-wide read reaches those log rows, except one started at
-     `Start::Retained`, which skips missing commits at or below their category's horizon without consulting
-     `deleted_commits`. A deleted commit whose log row is not written yet stays recorded, because that row
-     may land above the horizon.
-
      A row lock that stays held past the session's `lock_timeout` (1 s), or a deadlock, in steps 3 or 4
      refuses the leaf with `Busy`. A long writer transaction on one of the leaf's streams then delays only
      that category; the run goes on with the next category and the log partitions. The next run tries the
      leaf again.
-  5. Detach without blocking writers, then drop, then raise the scan start (only when `next_scan_from` is not
-     null): `crates/pges-postgres/sql/partition/detach_pending.sql` (no row: already detached),
-     `crates/pges-postgres/sql/partition/detach_concurrently.sql`
+  5. Detach without blocking writers, then drop, then forget the leaf's deleted commits, then raise the scan
+     start (only when `next_scan_from` is not null): `crates/pges-postgres/sql/partition/detach_pending.sql`
+     (no row: already detached), `crates/pges-postgres/sql/partition/detach_concurrently.sql`
      (`crates/pges-postgres/sql/partition/detach_finalize.sql` if the detach is pending),
-     `crates/pges-postgres/sql/partition/drop.sql`, then
-     `crates/pges-postgres/sql/retention/raise_scan_from.sql`.
+     `crates/pges-postgres/sql/partition/drop.sql`, `crates/pges-postgres/sql/retention/forget_deleted.sql`,
+     then `crates/pges-postgres/sql/retention/raise_scan_from.sql`. A run that finds the leaf's detach pending
+     finishes it, drops the leaf and forgets its deleted commits the same way.
+
+     `forget_deleted.sql` deletes the category's `deleted_commits` rows with a commit id below the leaf's
+     upper bound whose log row lies in (`retention_scan_from`, the horizon]. No store-wide read reaches those
+     log rows once the horizon is raised, except one started at `Start::Retained`, which skips missing
+     commits at or below their category's horizon without consulting `deleted_commits`. It runs only after
+     the drop: until the leaf is detached, `delete_stream` can still delete its commits and record them, and
+     a record made after it ran would outlive its log row once the scan start passes the row and
+     `prune_log` deletes it. It runs before the scan start rises, so the log rows are still there to match;
+     a run interrupted between the drop and it leaves the scan start unmoved, and the next leaf's
+     `forget_deleted.sql` covers the rows. A deleted commit whose log row is not written yet stays recorded,
+     because that row may land above the horizon.
 
      The detach is retried on 55P03 (8 attempts,
      backoff from 50 ms to 2 s), reading `inhdetachpending` before each attempt: a detach that failed in its

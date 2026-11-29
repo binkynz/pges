@@ -1019,6 +1019,174 @@ async fn a_run_interrupted_before_the_drop_is_finished_by_the_next() -> Result<(
     f.finish().await
 }
 
+/// The `deleted_commits` rows whose log row is gone. Nothing can match them any more.
+async fn leaked_deleted_commits(pool: &PgPool) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT d.commit_id FROM es.deleted_commits d
+         WHERE NOT EXISTS (SELECT 1 FROM es.log l WHERE l.commit_id = d.commit_id)
+         ORDER BY d.commit_id",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+/// A leaf with a stream to delete, sequenced, and a session holding a lock on the leaf that keeps
+/// retention's detach from starting. Returns the stream, its append, the leaf and the session with its pid.
+async fn leaf_held_before_its_detach(
+    f: &mut Fixture,
+) -> Result<(
+    stream::StreamId,
+    append::AppendResult,
+    String,
+    sqlx::PgConnection,
+    i32,
+)> {
+    f.window(7 * DAY).await?;
+    let deleted = stream::StreamId::new_v7();
+    let at = f.id_at(3, 2).await?;
+    let appended = f
+        .job(
+            deleted,
+            version::ExpectedVersion::NoStream,
+            at,
+            JobEvent::created("gone"),
+        )
+        .await?;
+    let at = f.id_at(3, 3).await?;
+    f.job(
+        stream::StreamId::new_v7(),
+        version::ExpectedVersion::NoStream,
+        at,
+        JobEvent::created("kept"),
+    )
+    .await?;
+    f.sequence().await?;
+    let leaf = f.leaf(3).await?;
+
+    let mut holder = f.db.connect().await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut holder)
+        .await?;
+    holder.execute("BEGIN").await?;
+    holder
+        .execute(sqlx::AssertSqlSafe(format!(
+            "LOCK TABLE es.{leaf} IN SHARE UPDATE EXCLUSIVE MODE"
+        )))
+        .await?;
+
+    Ok((deleted, appended, leaf, holder, pid))
+}
+
+/// A stream deleted after retention raised the horizon but before the leaf's detach began still has its
+/// commits in the leaf, so `delete_stream` records them. Retention forgets them once the leaf is gone, before
+/// it raises the scan start: `prune_log` then removes their log rows, and a record left behind would never
+/// match a log row again.
+#[tokio::test]
+async fn a_stream_deleted_while_its_leaf_is_detached_leaves_no_record() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    let (deleted, appended, leaf, mut holder, holder_pid) =
+        leaf_held_before_its_detach(&mut f).await?;
+
+    f.limits(MAX_TXN_AGE).await?;
+    let applying = {
+        let (admin, config) = (f.admin.clone(), f.config.clone());
+        tokio::spawn(async move { admin.apply_retention(&config).await })
+    };
+    wait_blocked(&f.pool, None, holder_pid, "the detach never waited").await?;
+    assert_eq!(f.horizon("jobs").await?, (2, 0));
+
+    f.store
+        .delete_stream::<JobEvent>(deleted, appended.last_version())
+        .await?;
+    assert_eq!(
+        deleted_commits(&f.pool).await?,
+        [appended.commit_id.as_uuid()]
+    );
+    holder.execute("ROLLBACK").await?;
+
+    let report = applying.await??;
+    assert_eq!(dropped(&report)[0], leaf.as_str(), "{report:?}");
+    assert_eq!(f.horizon("jobs").await?, (2, 2));
+    assert_eq!(f.admin.prune_log(common::JOBS).await?.rows, 2);
+    let leaked = leaked_deleted_commits(&f.pool).await?;
+    assert!(leaked.is_empty(), "records without a log row: {leaked:?}");
+    assert!(deleted_commits(&f.pool).await?.is_empty());
+
+    f.finish().await
+}
+
+/// The same when the detach is interrupted after its first transaction: the next run finishes it and then
+/// forgets the records.
+#[tokio::test]
+async fn a_stream_deleted_before_an_interrupted_detach_leaves_no_record() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    // An older transaction on the category partition, which the detach's second transaction waits for.
+    let mut reader = f.db.connect().await?;
+    let reader_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut reader)
+        .await?;
+    let (deleted, appended, leaf, mut holder, holder_pid) =
+        leaf_held_before_its_detach(&mut f).await?;
+    // Keeps the next leaf: the records must go with their own leaf, not with a later one.
+    let at = f.id_at(2, 2).await?;
+    f.job(
+        stream::StreamId::new_v7(),
+        version::ExpectedVersion::NoStream,
+        at,
+        JobEvent::created("unsequenced"),
+    )
+    .await?;
+    reader.execute("BEGIN").await?;
+    reader
+        .execute("LOCK TABLE es.commits_jobs IN ACCESS SHARE MODE")
+        .await?;
+
+    f.limits(MAX_TXN_AGE).await?;
+    let applying = {
+        let (admin, config) = (f.admin.clone(), f.config.clone());
+        tokio::spawn(async move { admin.apply_retention(&config).await })
+    };
+    wait_blocked(&f.pool, None, holder_pid, "the detach never waited").await?;
+    f.store
+        .delete_stream::<JobEvent>(deleted, appended.last_version())
+        .await?;
+    holder.execute("ROLLBACK").await?;
+
+    // The detach's first transaction commits; its second keeps timing out waiting for the reader.
+    wait_blocked(&f.pool, None, reader_pid, "the detach never waited again").await?;
+    let error = applying.await?.unwrap_err();
+    assert!(
+        matches!(error, retention::RetentionError::Database(_)),
+        "{error:?}"
+    );
+    reader.execute("ROLLBACK").await?;
+    let pending: bool = sqlx::query_scalar(
+        "SELECT inhdetachpending FROM pg_inherits WHERE inhrelid = to_regclass('es.' || $1)",
+    )
+    .bind(&leaf)
+    .fetch_one(&f.pool)
+    .await?;
+    assert!(pending, "the detach's first transaction did not commit");
+    assert_eq!(
+        deleted_commits(&f.pool).await?,
+        [appended.commit_id.as_uuid()]
+    );
+
+    let report = f.apply().await?;
+    assert_eq!(dropped(&report), [leaf.as_str()], "{report:?}");
+    assert_eq!(
+        refused(&report),
+        [(
+            "jobs".into(),
+            Some(f.leaf(2).await?),
+            retention::RefusalReason::NotSequenced
+        )]
+    );
+    assert!(deleted_commits(&f.pool).await?.is_empty());
+
+    f.finish().await
+}
+
 /// A writer that holds a stream's row for longer than the maintenance session's lock wait refuses that
 /// stream's leaf, and only it: the run goes on with the next category and the log partitions, and the next
 /// run drops the leaf.
