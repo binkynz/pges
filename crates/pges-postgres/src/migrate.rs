@@ -148,14 +148,28 @@ pub const STORE: &[Migration] = &[Migration {
 }];
 
 /// Migrations of the outbox of a store created with [`store::Outbox::Enabled`], scope `<store>.outbox`,
-/// in order. The first is applied with the store, in the transaction that creates it; a store created without
-/// the outbox never gets them.
+/// in order. They are applied with the store, in the transaction that creates it; a store created without the
+/// outbox never gets them.
 pub const OUTBOX: &[Migration] = &[Migration {
     version: SchemaVersion(1),
     name: "opt_outbox",
     sql: include_str!("../migrations/store/opt_outbox.sql"),
     min_compatible: SchemaVersion(1),
 }];
+
+/// The migrations the runner applies to each kind of scope: [`SHARED`], [`STORE`] and [`OUTBOX`], or a test's.
+#[derive(Debug, Clone, Copy)]
+struct Catalog {
+    shared: &'static [Migration],
+    store: &'static [Migration],
+    outbox: &'static [Migration],
+}
+
+const EMBEDDED: Catalog = Catalog {
+    shared: SHARED,
+    store: STORE,
+    outbox: OUTBOX,
+};
 
 /// The scope of a store's outbox migrations: `<store>.outbox`. Store names cannot contain a `.`, so it is
 /// never a store's own scope.
@@ -180,7 +194,7 @@ pub fn run_shared<'a>(
 ) -> BoxFuture<'a, Result<(), MigrateError>> {
     Box::pin(async move {
         let mut wait = lock::LockWait::new(config.lock_wait);
-        migrate_scope(conn, Target::Shared, &mut wait).await
+        migrate_scope(conn, Target::Shared, EMBEDDED, &mut wait).await
     })
 }
 
@@ -188,8 +202,9 @@ pub fn run_shared<'a>(
 /// does not have yet, and every [`OUTBOX`] migration of a store with the outbox. [`run_shared`] must have run
 /// first.
 ///
-/// Store creation is one transaction: the schema, its `pges.stores` row, the first migration and the
-/// options in `definition` (with the outbox, the first [`OUTBOX`] migration). The definition of an existing
+/// Store creation is one transaction: the schema, its `pges.stores` row, every [`STORE`] migration and the
+/// options in `definition` (with the outbox, every [`OUTBOX`] migration), so a store never exists part-way
+/// migrated. The definition of an existing
 /// store is never changed, and `definition` is then not read. A database holds stores of one outbox kind; a
 /// store whose [`store::StoreDefinition::outbox`] differs from the existing stores' fails with
 /// [`MigrateError::OutboxMismatch`]. Creating a store without the outbox fails with [`MigrateError::Failed`]
@@ -218,7 +233,7 @@ pub fn run_store<'a>(
 ) -> BoxFuture<'a, Result<(), MigrateError>> {
     Box::pin(async move {
         let mut wait = lock::LockWait::new(config.lock_wait);
-        migrate_store(conn, name, Some(definition), &mut wait).await
+        migrate_store(conn, name, Some(definition), EMBEDDED, &mut wait).await
     })
 }
 
@@ -236,8 +251,8 @@ pub fn run<'a>(
 ) -> BoxFuture<'a, Result<(), MigrateError>> {
     Box::pin(async move {
         let mut wait = lock::LockWait::new(config.lock_wait);
-        migrate_scope(conn, Target::Shared, &mut wait).await?;
-        migrate_store(conn, name, Some(definition), &mut wait).await
+        migrate_scope(conn, Target::Shared, EMBEDDED, &mut wait).await?;
+        migrate_store(conn, name, Some(definition), EMBEDDED, &mut wait).await
     })
 }
 
@@ -262,9 +277,9 @@ pub fn run_all(
 ) -> BoxFuture<'_, Result<(), MigrateError>> {
     Box::pin(async move {
         let mut wait = lock::LockWait::new(config.lock_wait);
-        migrate_scope(conn, Target::Shared, &mut wait).await?;
+        migrate_scope(conn, Target::Shared, EMBEDDED, &mut wait).await?;
         for store_name in store_names(conn).await.map_err(MigrateError::database)? {
-            migrate_store(conn, &store_name, None, &mut wait).await?;
+            migrate_store(conn, &store_name, None, EMBEDDED, &mut wait).await?;
         }
 
         Ok(())
@@ -723,11 +738,11 @@ impl Target<'_> {
         }
     }
 
-    fn migrations(&self) -> &'static [Migration] {
+    fn migrations(&self, catalog: Catalog) -> &'static [Migration] {
         match self {
-            Self::Shared => SHARED,
-            Self::Store(..) => STORE,
-            Self::Outbox(_) => OUTBOX,
+            Self::Shared => catalog.shared,
+            Self::Store(..) => catalog.store,
+            Self::Outbox(_) => catalog.outbox,
         }
     }
 
@@ -743,6 +758,8 @@ impl Target<'_> {
 enum Attempt {
     /// Applied, or found applied.
     Done,
+    /// Created the store with every migration of its scopes.
+    Created,
     /// A lock was taken by another session; nothing was done.
     Busy(lock::Lock),
 }
@@ -752,10 +769,11 @@ async fn migrate_store(
     conn: &mut PgConnection,
     store_name: &core_store::StoreName,
     definition: Option<&store::StoreDefinition>,
+    catalog: Catalog,
     wait: &mut lock::LockWait,
 ) -> Result<(), MigrateError> {
-    migrate_scope(conn, Target::Store(store_name, definition), wait).await?;
-    migrate_scope(conn, Target::Outbox(store_name), wait).await
+    migrate_scope(conn, Target::Store(store_name, definition), catalog, wait).await?;
+    migrate_scope(conn, Target::Outbox(store_name), catalog, wait).await
 }
 
 /// Applies the migrations of one scope that are missing, each in a transaction of its own. A migration whose
@@ -763,10 +781,11 @@ async fn migrate_store(
 async fn migrate_scope(
     conn: &mut PgConnection,
     target: Target<'_>,
+    catalog: Catalog,
     wait: &mut lock::LockWait,
 ) -> Result<(), MigrateError> {
     let scope = target.scope();
-    let migrations = target.migrations();
+    let migrations = target.migrations(catalog);
     let latest = latest_version(migrations);
 
     if let Target::Shared = target {
@@ -800,8 +819,9 @@ async fn migrate_scope(
     for migration in migrations {
         let mut retry = admin::LockRetry::new();
         loop {
-            match migrate_one(conn, target, &scope, migration, latest, wait).await {
+            match migrate_one(conn, target, catalog, &scope, migration, latest, wait).await {
                 Ok(Attempt::Done) => break,
+                Ok(Attempt::Created) => return Ok(()),
                 Ok(Attempt::Busy(busy)) => {
                     wait.busy();
                     if wait.exhausted() {
@@ -820,12 +840,14 @@ async fn migrate_scope(
     Ok(())
 }
 
-/// Applies one migration in a transaction of its own, unless it is applied already. The transaction holds
-/// the migration lock and, for a store's scopes, the store's maintenance lock; it is rolled back as soon as
-/// either is taken by another session, so a waiting runner holds neither.
+/// Applies one migration in a transaction of its own, unless it is applied already, or creates a missing
+/// store with all of its migrations. The transaction holds the migration lock and, for a store's scopes, the
+/// store's maintenance lock; it is rolled back as soon as either is taken by another session, so a waiting
+/// runner holds neither.
 async fn migrate_one(
     conn: &mut PgConnection,
     target: Target<'_>,
+    catalog: Catalog,
     scope: &str,
     migration: &Migration,
     latest: SchemaVersion,
@@ -847,11 +869,12 @@ async fn migrate_one(
     if let Target::Store(store_name, definition) = target
         && !store_exists(&mut tx, scope).await?
     {
-        if let Some(definition) = definition {
-            create_store(&mut tx, store_name, definition, migration).await?;
-            tx.commit().await.map_err(MigrateError::database)?;
-        }
-        return Ok(Attempt::Done);
+        let Some(definition) = definition else {
+            return Ok(Attempt::Done);
+        };
+        create_store(&mut tx, store_name, definition, catalog).await?;
+        tx.commit().await.map_err(MigrateError::database)?;
+        return Ok(Attempt::Created);
     }
 
     let applied = applied_migrations(&mut tx, scope)
@@ -1120,13 +1143,18 @@ async fn store_exists(conn: &mut PgConnection, store: &str) -> Result<bool, Migr
     Ok(row.exists)
 }
 
+/// Creates a store and applies every migration of its scope, and with the outbox every migration of its
+/// outbox scope, in the caller's transaction: a store exists only at the crate's version, never part-way.
 async fn create_store(
     conn: &mut PgConnection,
     store_name: &core_store::StoreName,
     definition: &store::StoreDefinition,
-    first: &Migration,
+    catalog: Catalog,
 ) -> Result<(), MigrateError> {
     let store = store_name.as_str();
+    let Some(first) = catalog.store.first() else {
+        return Ok(());
+    };
     let values = template::Values::new().store(store_name);
 
     conn.execute(statement::CREATE_SCHEMA.render_text(&values))
@@ -1157,12 +1185,14 @@ async fn create_store(
         .await
         .map_err(|e| failed(store, first, e))?;
 
-    apply(conn, store, first).await?;
-
-    if definition.outbox == store::Outbox::Enabled
-        && let Some(outbox) = OUTBOX.first()
-    {
-        apply(conn, &outbox_scope(store_name), outbox).await?;
+    for migration in catalog.store {
+        apply(conn, store, migration).await?;
+    }
+    if definition.outbox == store::Outbox::Enabled {
+        let scope = outbox_scope(store_name);
+        for migration in catalog.outbox {
+            apply(conn, &scope, migration).await?;
+        }
     }
 
     Ok(())
@@ -1245,6 +1275,131 @@ mod tests {
 
         assert_eq!(checksum.len(), 32);
         assert_ne!(checksum, STORE[0].checksum());
+    }
+
+    /// Store and outbox scopes with a second migration each, as a later release has.
+    const TWO_EACH: Catalog = Catalog {
+        shared: SHARED,
+        store: &[
+            STORE[0],
+            Migration {
+                version: SchemaVersion(2),
+                name: "0002_second",
+                sql: "CREATE TABLE second_store ()",
+                min_compatible: SchemaVersion(1),
+            },
+        ],
+        outbox: &[
+            OUTBOX[0],
+            Migration {
+                version: SchemaVersion(2),
+                name: "0002_second",
+                sql: "CREATE TABLE second_outbox ()",
+                min_compatible: SchemaVersion(1),
+            },
+        ],
+    };
+
+    /// A second store migration that fails.
+    const SECOND_FAILS: Catalog = Catalog {
+        store: &[
+            STORE[0],
+            Migration {
+                version: SchemaVersion(2),
+                name: "0002_fails",
+                sql: "SELECT 1 / 0",
+                min_compatible: SchemaVersion(1),
+            },
+        ],
+        ..TWO_EACH
+    };
+
+    async fn create(conn: &mut PgConnection, catalog: Catalog) -> Result<(), MigrateError> {
+        let definition = store::StoreDefinition {
+            outbox: store::Outbox::Enabled,
+            ..store::StoreDefinition::default()
+        };
+        let mut wait = lock::LockWait::new(lock::DEFAULT_WAIT);
+
+        migrate_store(
+            conn,
+            &pges_core::store_name!("es"),
+            Some(&definition),
+            catalog,
+            &mut wait,
+        )
+        .await
+    }
+
+    /// Store creation applies every migration of the store's scope and of its outbox scope, in the
+    /// transaction that creates it.
+    #[tokio::test]
+    async fn a_new_store_gets_every_migration() -> anyhow::Result<()> {
+        let db = pges_testing::TestDb::new().await?;
+        let mut conn = db.connect().await?;
+
+        create(&mut conn, TWO_EACH).await?;
+
+        let applied: Vec<(String, i32, String)> = sqlx::query_as(
+            "SELECT scope, version, name FROM pges.migrations WHERE scope <> 'pges' ORDER BY 1, 2",
+        )
+        .fetch_all(&mut conn)
+        .await?;
+        assert_eq!(
+            applied,
+            [
+                ("es".into(), 1, "0001_init".into()),
+                ("es".into(), 2, "0002_second".into()),
+                ("es.outbox".into(), 1, "opt_outbox".into()),
+                ("es.outbox".into(), 2, "0002_second".into()),
+            ]
+        );
+        let versions: Vec<(String, i32)> = sqlx::query_as(
+            "SELECT scope, schema_version FROM pges.scopes WHERE scope <> 'pges' ORDER BY 1",
+        )
+        .fetch_all(&mut conn)
+        .await?;
+        assert_eq!(versions, [("es".into(), 2), ("es.outbox".into(), 2)]);
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT relname::text FROM pg_class
+             WHERE relnamespace = 'es'::regnamespace AND relname LIKE 'second_%' ORDER BY 1",
+        )
+        .fetch_all(&mut conn)
+        .await?;
+        assert_eq!(tables, ["second_outbox", "second_store"]);
+
+        conn.close().await?;
+        db.cleanup().await
+    }
+
+    /// A store whose later migration fails is not created at all: no schema, no `pges.stores` row, no
+    /// recorded migration. Before, the first migration was committed on its own, which left the store behind.
+    #[tokio::test]
+    async fn a_store_is_never_created_part_way() -> anyhow::Result<()> {
+        let db = pges_testing::TestDb::new().await?;
+        let mut conn = db.connect().await?;
+
+        let error = create(&mut conn, SECOND_FAILS).await.unwrap_err();
+
+        let MigrateError::Failed { scope, version, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!((scope.as_str(), *version), ("es", SchemaVersion(2)));
+        let (schemas, stores, migrations): (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM pg_namespace WHERE nspname = 'es'),
+                    (SELECT count(*) FROM pges.stores),
+                    (SELECT count(*) FROM pges.migrations WHERE scope <> 'pges')",
+        )
+        .fetch_one(&mut conn)
+        .await?;
+        assert_eq!((schemas, stores, migrations), (0, 0, 0));
+
+        create(&mut conn, TWO_EACH).await?;
+        let status = scope_status(&mut conn, Scope::Store(pges_core::store_name!("es"))).await?;
+        assert_eq!(status.schema_version, SchemaVersion(2));
+
+        conn.close().await?;
+        db.cleanup().await
     }
 
     #[test]
