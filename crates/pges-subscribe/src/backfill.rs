@@ -795,11 +795,9 @@ impl LaneCtx<'_> {
                 // Without this, the checkpoint would move in autocommit and the commit do nothing. The
                 // handler's statements after the rollback committed on their own: a retry could apply them
                 // twice.
-                Ok(()) if !tx.is_in_transaction() => {
-                    handler::HandlerError::Fatal(Box::new(subscription::EndedTransaction {
-                        after: None,
-                    }))
-                }
+                Ok(()) if !tx.is_in_transaction() => handler::HandlerError::Fatal(Box::new(
+                    subscription::deliver::EndedTransaction { after: None },
+                )),
                 Ok(()) => {
                     // sqlx does not see a raw COMMIT or ROLLBACK the handler sent: the checkpoint checks it
                     // runs in the transaction the hold began, or it would move the cursor in autocommit.
@@ -820,7 +818,7 @@ impl LaneCtx<'_> {
                         Ok((Some(false), _)) => {
                             let _ = tx.rollback().await;
                             handler::HandlerError::Fatal(Box::new(
-                                subscription::HandlerEndedTransaction { after: None },
+                                subscription::deliver::HandlerEndedTransaction { after: None },
                             ))
                         }
                         Ok((Some(true), Some(false))) => {
@@ -840,11 +838,11 @@ impl LaneCtx<'_> {
                         }
                         // Also when the handler began another transaction after a raw COMMIT and left
                         // that one aborted.
-                        Err(error) if subscription::is_aborted_transaction(&error) => {
+                        Err(error) if subscription::deliver::is_aborted_transaction(&error) => {
                             let error = handler::HandlerError::Transient(Box::new(
-                                subscription::AbortedTransaction,
+                                subscription::deliver::AbortedTransaction,
                             ));
-                            let error = subscription::unless_ended(&mut tx, error).await?;
+                            let error = subscription::deliver::unless_ended(&mut tx, error).await?;
                             let _ = tx.rollback().await;
                             error
                         }
@@ -852,7 +850,7 @@ impl LaneCtx<'_> {
                     }
                 }
                 Err(error) => {
-                    let error = subscription::unless_ended(&mut tx, error).await?;
+                    let error = subscription::deliver::unless_ended(&mut tx, error).await?;
                     let _ = tx.rollback().await;
                     error
                 }
@@ -877,7 +875,7 @@ impl LaneCtx<'_> {
 
 /// The TCP keepalives of a lane batch's session: as for a subscription with the default 15 s lease (probes
 /// after 5 s idle, every 2 s, 3 of them).
-const LANE_KEEPALIVE: subscription::Keepalive = subscription::Keepalive {
+const LANE_KEEPALIVE: subscription::lease::Keepalive = subscription::lease::Keepalive {
     idle: 5,
     interval: 2,
     count: 3,

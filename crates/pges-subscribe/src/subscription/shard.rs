@@ -22,15 +22,17 @@ use pges_core::{category, high_water, position};
 
 use crate::{read, sql::statement, subscription, waker};
 
+use super::{ctx, definition, lease, runner, setup};
+
 /// Runs a sharded subscription until `shutdown` resolves or a shard stops with a fatal error.
 pub(super) async fn run(
-    setup: subscription::Setup,
-    delivery: subscription::Delivery,
+    setup: setup::Setup,
+    delivery: setup::Delivery,
     waker: Box<dyn waker::DynWaker>,
     status: watch::Sender<subscription::Status>,
-    shutdown: &mut subscription::Shutdown,
+    shutdown: &mut runner::Shutdown,
 ) -> Result<(), subscription::SubscribeError> {
-    let ctx = subscription::Ctx::new(&setup);
+    let ctx = ctx::Ctx::new(&setup);
     let board = Arc::new(Mutex::new(Board {
         status,
         shards: BTreeMap::new(),
@@ -38,12 +40,12 @@ pub(super) async fn run(
     }));
 
     let (reader, requested) = loop {
-        match subscription::prepare(&ctx, &setup).await {
+        match definition::prepare(&ctx, &setup).await {
             Ok(prepared) => break prepared,
             Err(error) if error.is_retried() => {
                 lock(&board).set_phase(Phase::Recovering(Arc::new(error)));
-                if subscription::sleep_or_shutdown(setup.retry_interval, shutdown).await
-                    == subscription::Wait::Shutdown
+                if runner::sleep_or_shutdown(setup.retry_interval, shutdown).await
+                    == runner::Wait::Shutdown
                 {
                     return Ok(());
                 }
@@ -110,16 +112,16 @@ pub(super) async fn run(
 type Joined = (
     i16,
     i64,
-    Result<subscription::Ended, subscription::SubscribeError>,
+    Result<runner::Ended, subscription::SubscribeError>,
 );
 
 struct Coordinator {
-    ctx: subscription::Ctx,
+    ctx: ctx::Ctx,
     tick: std::time::Duration,
-    setup: Arc<subscription::Setup>,
+    setup: Arc<setup::Setup>,
     requested: Arc<Vec<category::CategoryId>>,
     reader: read::Reader,
-    delivery: subscription::Shared,
+    delivery: setup::Shared,
     woken: watch::Receiver<Wake>,
     waiting: watch::Sender<Waiting>,
     board: Arc<Mutex<Board>>,
@@ -189,7 +191,7 @@ impl Coordinator {
     }
 
     /// Leads `term` on a task of its own.
-    fn start(&mut self, term: subscription::Term) {
+    fn start(&mut self, term: lease::Term) {
         let (shard, fence) = (term.shard, term.fence);
         let (stop, stopped) = oneshot::channel::<()>();
         let (status, _) = watch::channel(subscription::Status {
@@ -200,9 +202,9 @@ impl Coordinator {
         });
         lock(&self.board).update(shard, status.borrow().clone());
 
-        let runner = subscription::Runner {
+        let runner = runner::Runner {
             ctx: self.ctx.clone(),
-            delivery: subscription::Delivery::Shared(self.delivery.clone()),
+            delivery: setup::Delivery::Shared(self.delivery.clone()),
             waker: Box::new(Fanned {
                 seen: self.woken.borrow().generation,
                 woken: self.woken.clone(),
@@ -215,7 +217,7 @@ impl Coordinator {
             max_idle: self.setup.max_idle,
             replica: self.setup.replica(),
         };
-        let shutdown: subscription::Shutdown = Box::pin(
+        let shutdown: runner::Shutdown = Box::pin(
             async move {
                 let _ = stopped.await;
             }
@@ -296,12 +298,12 @@ impl Coordinator {
 
 /// Leads one shard's term, forwarding its status to the board.
 async fn lead(
-    setup: Arc<subscription::Setup>,
-    mut runner: subscription::Runner,
-    mut term: subscription::Term,
+    setup: Arc<setup::Setup>,
+    mut runner: runner::Runner,
+    mut term: lease::Term,
     mut reader: read::Reader,
     requested: Arc<Vec<category::CategoryId>>,
-    mut shutdown: subscription::Shutdown,
+    mut shutdown: runner::Shutdown,
     board: Arc<Mutex<Board>>,
 ) -> Joined {
     let (shard, fence) = (term.shard, term.fence);
