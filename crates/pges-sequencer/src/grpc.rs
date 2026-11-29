@@ -23,14 +23,12 @@ use std::{future::Future, num::NonZeroUsize, pin::Pin, sync::Arc, time::Duration
 use futures_util::{StreamExt, stream};
 use tokio::time::Instant;
 
+#[cfg(feature = "watch-grpc-tls")]
+use pges_core::tls;
 use pges_core::{high_water, non_empty, store};
 use pges_watch_proto::v1;
 
 use crate::{sequencer, watch};
-
-/// Why a [`ServerTls`] could not be built: the same type as [`pges_core::tls::TlsError`].
-#[cfg(feature = "watch-grpc-tls")]
-pub use pges_core::tls::TlsError;
 
 /// Serves `pges.watch.v1.Watch` from a sequencer's [`watch::Watch`].
 ///
@@ -174,7 +172,7 @@ impl Default for WatchConfig {
 /// (feature `watch-grpc-tls`; rustls with the ring provider). All PEM.
 ///
 /// ```
-/// # fn example(cert: &[u8], key: &[u8], clients_ca: &[u8]) -> Result<(), pges_sequencer::grpc::TlsError> {
+/// # fn example(cert: &[u8], key: &[u8], clients_ca: &[u8]) -> Result<(), pges_core::tls::TlsError> {
 /// use pges_sequencer::grpc;
 ///
 /// let mut config = grpc::WatchConfig::default();
@@ -193,9 +191,9 @@ impl ServerTls {
     /// Serves with the certificate chain `cert` and its private key `key`, both PEM. Clients need no
     /// certificate.
     ///
-    /// Fails with [`TlsError`] when they cannot be used: no certificate or no private key, more than one
+    /// Fails with [`tls::TlsError`] when they cannot be used: no certificate or no private key, more than one
     /// key, unreadable PEM, an invalid certificate, or a key that does not match it.
-    pub fn new(cert: impl AsRef<[u8]>, key: impl AsRef<[u8]>) -> Result<Self, TlsError> {
+    pub fn new(cert: impl AsRef<[u8]>, key: impl AsRef<[u8]>) -> Result<Self, tls::TlsError> {
         certificates(cert.as_ref())?;
         private_key(key.as_ref())?;
         let identity = tonic::transport::Identity::from_pem(cert, key);
@@ -209,9 +207,9 @@ impl ServerTls {
     /// Also requires every client to present a certificate signed by `ca` (PEM): mutual TLS. A client
     /// without one, or with one signed by another CA, cannot connect.
     ///
-    /// Fails with [`TlsError`] when `ca` holds no certificate, unreadable PEM, or a certificate that
+    /// Fails with [`tls::TlsError`] when `ca` holds no certificate, unreadable PEM, or a certificate that
     /// cannot be a trust anchor.
-    pub fn client_ca(self, ca: impl AsRef<[u8]>) -> Result<Self, TlsError> {
+    pub fn client_ca(self, ca: impl AsRef<[u8]>) -> Result<Self, tls::TlsError> {
         ca_certificates(ca.as_ref())?;
         let config = self
             .config
@@ -221,7 +219,7 @@ impl ServerTls {
     }
 
     /// Builds the rustls configuration once, so a bad certificate or key fails here, not when serving.
-    fn checked(config: tonic::transport::ServerTlsConfig) -> Result<Self, TlsError> {
+    fn checked(config: tonic::transport::ServerTlsConfig) -> Result<Self, tls::TlsError> {
         tonic::transport::Server::builder()
             .tls_config(config.clone())
             .map_err(|error| refused(&error))?;
@@ -475,11 +473,11 @@ async fn expired(expiry: &mut Option<Pin<Box<tokio::time::Sleep>>>) {
 
 /// Checks that `pem` holds certificates, and only readable ones: tonic accepts text with none.
 #[cfg(feature = "watch-grpc-tls")]
-fn certificates(pem: &[u8]) -> Result<(), TlsError> {
+fn certificates(pem: &[u8]) -> Result<(), tls::TlsError> {
     match pem_certificates(pem) {
-        Ok(certificates) if certificates.is_empty() => Err(TlsError::NoCertificate),
+        Ok(certificates) if certificates.is_empty() => Err(tls::TlsError::NoCertificate),
         Ok(_) => Ok(()),
-        Err(error) => Err(TlsError::UnreadableCertificate {
+        Err(error) => Err(tls::TlsError::UnreadableCertificate {
             reason: error.to_string(),
         }),
     }
@@ -487,20 +485,20 @@ fn certificates(pem: &[u8]) -> Result<(), TlsError> {
 
 /// Checks that `pem` holds certificates that can all be trust anchors: tonic skips those that cannot.
 #[cfg(feature = "watch-grpc-tls")]
-fn ca_certificates(pem: &[u8]) -> Result<(), TlsError> {
+fn ca_certificates(pem: &[u8]) -> Result<(), tls::TlsError> {
     let certificates =
-        pem_certificates(pem).map_err(|error| TlsError::UnreadableCaCertificate {
+        pem_certificates(pem).map_err(|error| tls::TlsError::UnreadableCaCertificate {
             reason: error.to_string(),
         })?;
     if certificates.is_empty() {
-        return Err(TlsError::NoCaCertificate);
+        return Err(tls::TlsError::NoCaCertificate);
     }
 
     let mut roots = rustls::RootCertStore::empty();
     for certificate in certificates {
         roots
             .add(certificate)
-            .map_err(|error| TlsError::InvalidCaCertificate {
+            .map_err(|error| tls::TlsError::InvalidCaCertificate {
                 reason: error.to_string(),
             })?;
     }
@@ -510,19 +508,19 @@ fn ca_certificates(pem: &[u8]) -> Result<(), TlsError> {
 
 /// Checks that `pem` holds exactly one private key: tonic takes the first and ignores the rest.
 #[cfg(feature = "watch-grpc-tls")]
-fn private_key(pem: &[u8]) -> Result<(), TlsError> {
+fn private_key(pem: &[u8]) -> Result<(), tls::TlsError> {
     use rustls_pki_types::pem::PemObject as _;
 
     let keys = rustls_pki_types::PrivateKeyDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| TlsError::UnreadablePrivateKey {
+        .map_err(|error| tls::TlsError::UnreadablePrivateKey {
             reason: error.to_string(),
         })?;
 
     match keys.len() {
-        0 => Err(TlsError::NoPrivateKey),
+        0 => Err(tls::TlsError::NoPrivateKey),
         1 => Ok(()),
-        count => Err(TlsError::MultiplePrivateKeys { count }),
+        count => Err(tls::TlsError::MultiplePrivateKeys { count }),
     }
 }
 
@@ -539,15 +537,15 @@ fn pem_certificates(
 /// Why tonic refused the settings, from the rustls error it wraps. The PEM was checked before, so what is
 /// left is the key and the certificate themselves.
 #[cfg(feature = "watch-grpc-tls")]
-fn refused(error: &tonic::transport::Error) -> TlsError {
+fn refused(error: &tonic::transport::Error) -> tls::TlsError {
     let mut source = std::error::Error::source(error);
     while let Some(cause) = source {
         match cause.downcast_ref::<rustls::Error>() {
             Some(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch)) => {
-                return TlsError::KeyMismatch;
+                return tls::TlsError::KeyMismatch;
             }
             Some(tls @ rustls::Error::InvalidCertificate(_)) => {
-                return TlsError::InvalidCertificate {
+                return tls::TlsError::InvalidCertificate {
                     reason: tls.to_string(),
                 };
             }
@@ -556,7 +554,7 @@ fn refused(error: &tonic::transport::Error) -> TlsError {
         }
     }
 
-    TlsError::Rejected {
+    tls::TlsError::Rejected {
         reason: chain(error),
     }
 }
@@ -605,38 +603,38 @@ mod tests {
 
         assert_eq!(
             refused("not a certificate", &pki.server_key),
-            TlsError::NoCertificate
+            tls::TlsError::NoCertificate
         );
         assert!(matches!(
             refused(UNTERMINATED, &pki.server_key),
-            TlsError::UnreadableCertificate { .. }
+            tls::TlsError::UnreadableCertificate { .. }
         ));
         assert!(matches!(
             refused(GARBAGE_CERTIFICATE, &pki.server_key),
-            TlsError::InvalidCertificate { .. }
+            tls::TlsError::InvalidCertificate { .. }
         ));
         assert_eq!(
             refused(&pki.server_cert, &pki.server_cert),
-            TlsError::NoPrivateKey
+            tls::TlsError::NoPrivateKey
         );
         assert!(matches!(
             refused(&pki.server_cert, "-----BEGIN PRIVATE KEY-----\nAAAA\n"),
-            TlsError::UnreadablePrivateKey { .. }
+            tls::TlsError::UnreadablePrivateKey { .. }
         ));
         assert_eq!(
             refused(
                 &pki.server_cert,
                 &format!("{}{}", pki.server_key, pki.client_key)
             ),
-            TlsError::MultiplePrivateKeys { count: 2 }
+            tls::TlsError::MultiplePrivateKeys { count: 2 }
         );
         assert_eq!(
             refused(&pki.server_cert, &pki.client_key),
-            TlsError::KeyMismatch
+            tls::TlsError::KeyMismatch
         );
         assert!(matches!(
             refused(&pki.server_cert, GARBAGE_KEY),
-            TlsError::Rejected { .. }
+            tls::TlsError::Rejected { .. }
         ));
     }
 
@@ -646,15 +644,15 @@ mod tests {
         let tls = ServerTls::new(&pki.server_cert, &pki.server_key).unwrap();
         let refused = |ca: &str| tls.clone().client_ca(ca).unwrap_err();
 
-        assert_eq!(refused("not a certificate"), TlsError::NoCaCertificate);
-        assert_eq!(refused(&pki.server_key), TlsError::NoCaCertificate);
+        assert_eq!(refused("not a certificate"), tls::TlsError::NoCaCertificate);
+        assert_eq!(refused(&pki.server_key), tls::TlsError::NoCaCertificate);
         assert!(matches!(
             refused(UNTERMINATED),
-            TlsError::UnreadableCaCertificate { .. }
+            tls::TlsError::UnreadableCaCertificate { .. }
         ));
         assert!(matches!(
             refused(&format!("{}{GARBAGE_CERTIFICATE}", pki.ca)),
-            TlsError::InvalidCaCertificate { .. }
+            tls::TlsError::InvalidCaCertificate { .. }
         ));
     }
 }

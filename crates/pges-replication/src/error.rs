@@ -36,7 +36,7 @@ pub enum ConnectError {
     InvalidConfig(#[from] config::ConfigError),
     /// TLS was required and could not be established, or the server's certificate was rejected.
     #[error(transparent)]
-    Tls(#[from] TlsError),
+    Tls(#[from] TlsConnectError),
     /// `channel_binding=require`, and the server would authenticate without channel binding: the connection
     /// is not TLS, the server does not offer `SCRAM-SHA-256-PLUS`, it asks for another method, or it accepts
     /// the client without SCRAM. No password was sent.
@@ -44,10 +44,11 @@ pub enum ConnectError {
     ChannelBindingRequired,
 }
 
-/// TLS could not be established (part of [`ConnectError`]).
+/// TLS could not be established (part of [`ConnectError`]). Not to be confused with
+/// [`pges_core::tls::TlsError`], which the gRPC TLS settings of the sequencer and the subscriber return.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
-pub enum TlsError {
+pub enum TlsConnectError {
     /// The `sslmode` requires TLS and the server does not offer it (it answered the `SSLRequest` with `N`).
     #[error("the server does not offer TLS, and the sslmode requires it")]
     NotOffered,

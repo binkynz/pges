@@ -138,7 +138,7 @@ fn replication_errors_and_handles() {
 
     error::<config::ConfigError>();
     error::<error::ConnectError>();
-    error::<error::TlsError>();
+    error::<error::TlsConnectError>();
     error::<error::CertificateError>();
     error::<error::CommandError>();
     error::<error::StreamError>();

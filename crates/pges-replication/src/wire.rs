@@ -60,7 +60,7 @@ impl Wire {
                                 Transport::Tcp(stream)
                             }
                             tls::Negotiated::Declined(_) => {
-                                return Err(error::TlsError::NotOffered.into());
+                                return Err(error::TlsConnectError::NotOffered.into());
                             }
                         }
                     }

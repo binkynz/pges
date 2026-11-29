@@ -44,7 +44,7 @@ use TLS.
 - With channel binding, the SCRAM-SHA-256-PLUS hash follows the server certificate's signature algorithm
   (SHA-384 for a P-384 CA). An Ed25519 certificate has no defined hash: the client then does not bind under
   `prefer` and fails under `require`.
-- A TLS handshake failure (`TlsError::Handshake` or `TlsError::Certificate`) or SQLSTATE 28000 makes `prefer`
+- A TLS handshake failure (`TlsConnectError::Handshake` or `TlsConnectError::Certificate`) or SQLSTATE 28000 makes `prefer`
   retry without TLS and `allow` retry with it. Other errors, including I/O errors during the handshake and a
   wrong password (28P01), are not retried.
 - Client certificates (`sslcert`, `sslkey`, `sslpassword`), `sslcrl`, `sslsni=0` and
@@ -258,8 +258,8 @@ impl Interval {
 }
 #[non_exhaustive] pub enum IntervalError { TooShort, TooLong }
 
-// pges_core::tls: no TLS code; re-exported as pges_sequencer::grpc::TlsError (watch-grpc-tls) and
-// pges_subscribe::waker::grpc::TlsError (wake-grpc-tls), the same type
+// pges_core::tls: no TLS code; returned by pges_sequencer::grpc::ServerTls (watch-grpc-tls) and
+// pges_subscribe::waker::grpc::ClientTls (wake-grpc-tls)
 #[non_exhaustive] pub enum TlsError { /* table below */ }   // Clone, PartialEq, Eq
 
 // pges_core::non_empty
@@ -1219,7 +1219,7 @@ The first `.categories(..)` takes a `NonEmpty<CategoryName>`, later ones any ite
 |---|---|
 | `subscription::SubscribeError` | `PoolTooSmall { max_connections, needed }`, `UnknownCategory(CategoryName)`, `DefinitionChanged { stored, requested }`, `ShardsChanged { stored, requested }`, `CursorBeforeHorizon { category, cursor, horizon }`, `HandlerFailed { first, last, source }`, `UnknownEventType { position, category, type_id }`, `Frame { position, source }`, `Corrupt { position, reason }`, `CrateTooOld { scope, min_compatible, crate_version }`, `SchemaBehind { scope, database, required }`, `Wake(WakeError)`, `Database(DbError)`, `Aborted` |
 | `waker::WakeError` | `Closed`, `Database(DbError)`, `Other(BoxError)`, `Corrupt { reason }` |
-| `waker::grpc::TlsError` (`pges_core::tls::TlsError`) | `NoCertificate`, `UnreadableCertificate { reason }`, `InvalidCertificate { reason }`, `NoPrivateKey`, `UnreadablePrivateKey { reason }`, `MultiplePrivateKeys { count }`, `KeyMismatch`, `NoCaCertificate`, `UnreadableCaCertificate { reason }`, `InvalidCaCertificate { reason }`, `Rejected { reason }` (Core types) |
+| `pges_core::tls::TlsError` | `NoCertificate`, `UnreadableCertificate { reason }`, `InvalidCertificate { reason }`, `NoPrivateKey`, `UnreadablePrivateKey { reason }`, `MultiplePrivateKeys { count }`, `KeyMismatch`, `NoCaCertificate`, `UnreadableCaCertificate { reason }`, `InvalidCaCertificate { reason }`, `Rejected { reason }` (Core types) |
 | `backfill::BackfillError` | `PoolTooSmall { max_connections, needed }`, `UnknownCategory(CategoryName)`, `UnknownSubscription(SubscriptionName)`, `DefinitionChanged { stored, requested: Definition }`, `UntilAhead { until, head }`, `Overtaken`, `HandlerFailed { first, last, source }`, `UnknownEventType { position, category, type_id }`, `Frame { position, source }`, `Corrupt { position, reason }`, `Database(DbError)` |
 
 `SubscribeError::is_retried()` is true for `Database` and `Wake`: those are retried every `retry_interval`
@@ -1430,10 +1430,9 @@ pub struct WatchConfig {                     // pges_sequencer::grpc; Default
     pub tls: Option<ServerTls>,              // watch-grpc-tls; None: plain HTTP/2; used by serve and serve_all
 }
 impl ServerTls {                             // watch-grpc-tls; Clone, Debug; all PEM
-    pub fn new(cert: impl AsRef<[u8]>, key: impl AsRef<[u8]>) -> Result<Self, TlsError>;
-    pub fn client_ca(self, ca: impl AsRef<[u8]>) -> Result<Self, TlsError>;   // mutual TLS
-}
-pub use pges_core::tls::TlsError;            // watch-grpc-tls; Core types
+    pub fn new(cert: impl AsRef<[u8]>, key: impl AsRef<[u8]>) -> Result<Self, tls::TlsError>;
+    pub fn client_ca(self, ca: impl AsRef<[u8]>) -> Result<Self, tls::TlsError>;   // mutual TLS
+}                                            // tls::TlsError: pges_core::tls, Core types
 ```
 
 `WatchService` serves `pges.watch.v1.Watch` (Watch protocol, below) from the in-process `Watch`.
@@ -1845,10 +1844,10 @@ pub struct GrpcConfig {                  // pges_subscribe::waker::grpc; Default
 
 impl ClientTls {                         // pges_subscribe::waker::grpc; wake-grpc-tls; Clone; all PEM
     pub fn system_roots() -> Self;       // the operating system's roots
-    pub fn ca(ca: impl AsRef<[u8]>) -> Result<Self, TlsError>;   // trust only this CA
-    pub fn identity(self, cert: impl AsRef<[u8]>, key: impl AsRef<[u8]>) -> Result<Self, TlsError>;
+    pub fn ca(ca: impl AsRef<[u8]>) -> Result<Self, tls::TlsError>;   // trust only this CA
+    pub fn identity(self, cert: impl AsRef<[u8]>, key: impl AsRef<[u8]>) -> Result<Self, tls::TlsError>;
 }                                        // identity: a client certificate, for mutual TLS
-pub use pges_core::tls::TlsError;        // wake-grpc-tls; Core types
+                                         // tls::TlsError: pges_core::tls, Core types
 
 pub struct Rejected { /* private */ }    // an endpoint refused in a way retrying does not fix
 impl Rejected {

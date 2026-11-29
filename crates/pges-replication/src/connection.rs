@@ -613,7 +613,7 @@ fn attempts(config: &config::Config) -> (wire::Tls, Option<wire::Tls>) {
 fn worth_another_attempt(error: &error::ConnectError) -> bool {
     match error {
         error::ConnectError::Tls(
-            error::TlsError::Certificate(_) | error::TlsError::Handshake(_),
+            error::TlsConnectError::Certificate(_) | error::TlsConnectError::Handshake(_),
         ) => true,
         error::ConnectError::Server(server) => {
             server.code == error::SqlState::INVALID_AUTHORIZATION_SPECIFICATION

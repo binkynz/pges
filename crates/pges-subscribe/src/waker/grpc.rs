@@ -14,10 +14,6 @@ mod connect;
 mod seen;
 mod tls;
 
-/// Why a [`ClientTls`] could not be built: the same type as [`pges_core::tls::TlsError`].
-#[cfg(feature = "wake-grpc-tls")]
-pub use pges_core::tls::TlsError;
-
 /// Streams a store's high-water mark from the leading sequencer's gRPC watch (its `watch-grpc` feature,
 /// `pges-sequencer --grpc-listen`).
 ///
@@ -257,7 +253,7 @@ impl Default for GrpcConfig {
 /// one (mutual TLS). The server's certificate must name the endpoint's host.
 ///
 /// ```
-/// # fn example(ca: &[u8], cert: &[u8], key: &[u8]) -> Result<(), pges_subscribe::waker::grpc::TlsError> {
+/// # fn example(ca: &[u8], cert: &[u8], key: &[u8]) -> Result<(), pges_core::tls::TlsError> {
 /// use pges_subscribe::waker::grpc;
 ///
 /// let mut config = grpc::GrpcConfig::default();
