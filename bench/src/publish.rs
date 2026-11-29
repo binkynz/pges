@@ -4,8 +4,8 @@
 //! The directory holds `machine.json` (the machine, the PostgreSQL version and settings), `steps.txt` (the
 //! steps in the order they ran), and for each step `<step>.cmd` (the exact command) and `<step>.jsonl` (its
 //! JSON lines, the environment first). Each step becomes a section with its command and a table: one row
-//! per result and latency, with the result's throughput and its p50, p99 and max latency. A field of a
-//! result that is not a latency or a throughput shows only in the raw JSON lines.
+//! per result and latency, with the result's throughput, its p50, p99 and max latency, and a few other
+//! results such as takeover times. Every other field shows only in the raw JSON lines.
 
 use std::{
     fmt::Write as _,
@@ -46,12 +46,12 @@ pub fn pending() -> String {
     let mut page = String::new();
     page.push_str(TITLE);
     page.push_str(
-        "Results are pending: no run has been published yet. `bench/run.sh` produces them on a dedicated \
+        "Results are pending: no run is published. `bench/run.sh` produces them on a dedicated \
          machine, and `pges-bench report` writes this page from them \
          ([Published run](../bench/README.md#published-run)).\n\n\
          Each section will give the exact command, the commit, the machine, the PostgreSQL version and \
-         settings, and whether a standby was synchronous. Its table will give each case's throughput and \
-         its p50, p99 and max latency.\n\n",
+         settings, and whether a standby was synchronous. Its table will give each case's throughput, \
+         its p50, p99 and max latency, and results such as takeover times and missing events.\n\n",
     );
     page.push_str(NOT_SHOWN);
     page
@@ -202,7 +202,7 @@ fn section(page: &mut String, dir: &Path, step: &str, commit: &str) -> Result<()
         cell(&server)
     );
 
-    let rows: Vec<[String; 6]> = records
+    let rows: Vec<[String; 7]> = records
         .iter()
         .filter(|record| record["bench"] != "environment")
         .flat_map(rows)
@@ -211,8 +211,8 @@ fn section(page: &mut String, dir: &Path, step: &str, commit: &str) -> Result<()
         page.push_str("No results.\n\n");
         return Ok(());
     }
-    page.push_str("| Case | Measure | Throughput | p50 ms | p99 ms | max ms |\n");
-    page.push_str("|---|---|---:|---:|---:|---:|\n");
+    page.push_str("| Case | Measure | Throughput | p50 ms | p99 ms | max ms | Other results |\n");
+    page.push_str("|---|---|---:|---:|---:|---:|---|\n");
     for row in rows {
         let cells: Vec<String> = row.iter().map(|value| cell(value)).collect();
         let _ = writeln!(page, "| {} |", cells.join(" | "));
@@ -278,8 +278,22 @@ const THROUGHPUTS: &[&str] = &[
     "drain_commits_per_s",
 ];
 
+/// Results that are neither a latency nor the throughput, shown in the last column of a record's first row.
+const OTHER_RESULTS: &[&str] = &[
+    "sequenced_events_per_s",
+    "drain_events_per_s",
+    "stop_seconds",
+    "takeover_seconds",
+    "first_new_seconds",
+    "gap_seconds",
+    "missing",
+    "duplicates",
+    "recovering",
+    "errors",
+];
+
 /// One table row per latency of `record`, or one row without latencies.
-fn rows(record: &Value) -> Vec<[String; 6]> {
+fn rows(record: &Value) -> Vec<[String; 7]> {
     let Some(fields) = record.as_object() else {
         return Vec::new();
     };
@@ -303,7 +317,9 @@ fn rows(record: &Value) -> Vec<[String; 6]> {
             },
         );
 
-    let latencies: Vec<[String; 6]> = fields
+    let other = other_results(fields);
+
+    let mut latencies: Vec<[String; 7]> = fields
         .iter()
         .filter(|(_, value)| value.get("p50_us").is_some())
         .map(|(name, latency)| {
@@ -314,10 +330,11 @@ fn rows(record: &Value) -> Vec<[String; 6]> {
                 millis(&latency["p50_us"]),
                 millis(&latency["p99_us"]),
                 millis(&latency["max_us"]),
+                String::new(),
             ]
         })
         .collect();
-    if latencies.is_empty() {
+    let Some(first) = latencies.first_mut() else {
         return vec![[
             case,
             "-".to_owned(),
@@ -325,10 +342,28 @@ fn rows(record: &Value) -> Vec<[String; 6]> {
             "-".to_owned(),
             "-".to_owned(),
             "-".to_owned(),
+            other,
         ]];
-    }
+    };
+    first[6] = other;
 
     latencies
+}
+
+/// The [`OTHER_RESULTS`] that `fields` has, as `name=value`; fractions get two decimals.
+fn other_results(fields: &Map<String, Value>) -> String {
+    OTHER_RESULTS
+        .iter()
+        .filter_map(|name| {
+            let text = match fields.get(*name)? {
+                Value::Null => return None,
+                Value::Number(number) if number.is_f64() => format!("{:.2}", number.as_f64()?),
+                other => scalar(other),
+            };
+            Some(format!("{name}={text}"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The fields that tell `fields` apart from the other results of its step.
@@ -440,6 +475,7 @@ mod tests {
             "appended_events_per_s": 1999.6,
             "append_latency": { "count": 5000, "p50_us": 1500, "p99_us": 4000, "p999_us": 9000, "max_us": 12000 },
             "lag": { "count": 5000, "p50_us": 800, "p99_us": 2500, "p999_us": 3000, "max_us": 7100 },
+            "recovering": 0,
             "first_error": null,
         });
 
@@ -448,9 +484,11 @@ mod tests {
         assert_eq!(rows[0][0], "payload_bytes=100, source=logical");
         assert_eq!(rows[0][1], "append latency");
         assert_eq!(rows[0][2], "2000 appended events/s");
-        assert_eq!(rows[0][3..], ["1.50", "4.00", "12.00"]);
+        assert_eq!(rows[0][3..6], ["1.50", "4.00", "12.00"]);
         assert_eq!(rows[1][1], "lag");
         assert_eq!(rows[1][5], "7.10");
+        assert_eq!(rows[0][6], "recovering=0");
+        assert_eq!(rows[1][6], "");
     }
 
     #[test]
@@ -465,7 +503,8 @@ mod tests {
                 "-".to_owned(),
                 "-".to_owned(),
                 "-".to_owned(),
-                "-".to_owned()
+                "-".to_owned(),
+                String::new()
             ]]
         );
     }
@@ -496,7 +535,7 @@ mod tests {
             dir.join("failover.jsonl"),
             [
                 json!({ "bench": "environment", "server": { "synchronous_standby_names": "", "fsync": "on" } }),
-                json!({ "bench": "failover", "target": "sequencer", "stop": "crash", "variant": { "source": "logical" }, "appended_events_per_s": 1000.0, "lag": { "p50_us": 900, "p99_us": 11_000_000, "max_us": 12_500_000 } }),
+                json!({ "bench": "failover", "target": "sequencer", "stop": "crash", "variant": { "source": "logical" }, "appended_events_per_s": 1000.0, "takeover_seconds": 10.512, "missing": null, "lag": { "p50_us": 900, "p99_us": 11_000_000, "max_us": 12_500_000 } }),
             ]
             .map(|line| line.to_string())
             .join("\n"),
@@ -514,7 +553,7 @@ mod tests {
         );
         assert!(
             page.contains(
-                "| stop=crash, target=sequencer, source=logical | lag | 1000 appended events/s | 0.90 | 11000.00 | 12500.00 |"
+                "| stop=crash, target=sequencer, source=logical | lag | 1000 appended events/s | 0.90 | 11000.00 | 12500.00 | takeover_seconds=10.51 |"
             ),
             "{page}"
         );

@@ -156,7 +156,8 @@ configure() {
 		printf "effective_cache_size = '%sMB'\n" "$effective"
 		for setting in ${PGES_BENCH_SET:-}; do
 			[[ $setting == *=* ]] || die "PGES_BENCH_SET takes name=value, not $setting"
-			printf "%s = '%s'\n" "${setting%%=*}" "${setting#*=}"
+			value=${setting#*=}
+			printf "%s = '%s'\n" "${setting%%=*}" "${value//\'/\'\'}"
 		done
 	} >"$settings_file.tmp"
 	chmod 0644 "$settings_file.tmp"
@@ -180,12 +181,16 @@ configure() {
 # step, so it neither replays the other steps' WAL nor holds WAL while stopped.
 standby_up() {
 	standby_down
+	if [[ $(sql "SELECT count(*) FROM pg_database WHERE datname = 'pges_scale'") != 0 && -z ${PGES_BENCH_STANDBY_WITH_SCALE:-} ]]; then
+		die "pges_scale exists and the standby's base backup would copy it; drop it first, or set PGES_BENCH_STANDBY_WITH_SCALE=1"
+	fi
 	log "starting the standby"
 	sql "SELECT pg_create_physical_replication_slot('pges_standby', true)" >/dev/null
 	as_client "$pg_bin/pg_basebackup" -h "$socket" -p "$pg_port" -U postgres -d "dbname=postgres" \
 		-S pges_standby -D "$standby_dir" -R -X stream -c fast
 	as_client tee "$standby_dir/postgresql.conf" >/dev/null <<EOF
 include '$settings_file'
+shared_buffers = '$(($(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) / 1024 / 8))MB'
 port = $standby_port
 listen_addresses = ''
 unix_socket_directories = '$socket'
@@ -216,7 +221,14 @@ standby_down() {
 		as_client "$pg_bin/pg_ctl" -D "$standby_dir" -m fast -w stop || true
 	fi
 	rm -rf -- "$standby_dir"
+	# The walsender may take a moment to exit after the standby stops; the slot stays active until then.
+	for _ in $(seq 30); do
+		[[ $(sql "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'pges_standby' AND active") == 0 ]] && break
+		sleep 1
+	done
 	sql "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = 'pges_standby' AND NOT active" >/dev/null
+	[[ $(sql "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'pges_standby'") == 0 ]] ||
+		die "the slot pges_standby is still in use"
 }
 
 describe_machine() {
@@ -230,8 +242,9 @@ describe_machine() {
 		echo "$commit"
 		echo "## date"
 		date -u +%FT%TZ
-		echo "## uname -a"
-		uname -a
+		# Not uname -a: the host name stays out of the results.
+		echo "## uname -srvmo"
+		uname -srvmo
 		echo "## /etc/os-release"
 		cat /etc/os-release
 		echo "## lscpu"
@@ -239,7 +252,8 @@ describe_machine() {
 		echo "## free -g"
 		free -g
 		echo "## lsblk"
-		lsblk -o NAME,SIZE,TYPE,ROTA,MODEL,MOUNTPOINTS
+		# No MODEL column: a cloud disk's model names its provider.
+		lsblk -o NAME,SIZE,TYPE,ROTA,MOUNTPOINTS
 		echo "## data directory: $data_dir on $device"
 		df -h "$data_dir"
 		echo "## PostgreSQL"
@@ -252,7 +266,7 @@ describe_machine() {
 	local settings disk
 	settings=$(sql "SELECT coalesce(json_object_agg(name, current_setting(name) ORDER BY name), '{}')
 	                FROM pg_settings WHERE source NOT IN ('default', 'override', 'client', 'session')")
-	disk=$(lsblk -n -d -o NAME,SIZE,ROTA,MODEL "$(lsblk -n -o PKNAME -p "$device" 2>/dev/null | head -1 || true)" 2>/dev/null |
+	disk=$(lsblk -n -d -o NAME,SIZE,ROTA "$(lsblk -n -o PKNAME -p "$device" 2>/dev/null | head -1 || true)" 2>/dev/null |
 		awk '{ $3 = ($3 == "1" ? "rotational" : "SSD"); print }' || true)
 	jq -n \
 		--arg commit "$commit" --argjson dirty "$dirty" --arg date "$(date -u +%FT%TZ)" \
@@ -271,9 +285,8 @@ describe_machine() {
 		  client: $client, standby: $standby}' >"$out/machine.json"
 }
 
-# Each step's arguments: the published run's, or tiny ones with --quick. The commands of the other
-# benchmark track (command, run-pg, retention-load) run with their defaults unless PGES_BENCH_ARGS_* says
-# otherwise.
+# Each step's arguments: the published run's, or tiny ones with --quick. A step whose command this
+# pges-bench lacks is skipped.
 scale_streams=${PGES_BENCH_SCALE_STREAMS:-$( ((quick)) && echo 2000 || echo 100000000)}
 declare -A full=(
 	[append]="append --concurrency 16 --duration 60s --warmup 5s"
@@ -282,12 +295,12 @@ declare -A full=(
 	[read]="read --events 1000000 --duration 30s"
 	[partitions]="partitions --duration 30s"
 	[wake]="wake --subscriptions 1,100 --duration 30s"
-	[command]="command"
-	[run-pg]="run-pg"
-	[retention-load]="retention-load"
+	[command]="command --concurrency 1,4,16,64 --streams 1000 --length 200 --duration 10s --warmup 2s"
+	[run-pg]="run-pg --events 1000000 --batch-sizes 16,256,1024 --shards 4 --lag-batch-size 256 --rate 2000 --concurrency 16 --duration 30s --warmup 5s --streams 10000"
+	[retention-load]="retention-load --days 30 --events 1000000 --runs 5 --rate 1000 --load-rate 500 --concurrency 8 --streams 10000 --load-streams 100 --length 20 --duration 30s --warmup 5s"
 	[sync-replica]="sync-replica --standby-host same-host --payloads 100,4000 --duration 60s --backlog 100000"
 	[failover]="failover"
-	[scale-fill]="scale fill --streams $scale_streams --workers 12 --stream-workers 4"
+	[scale-fill]="scale fill --streams $scale_streams --workers $(($(nproc) * 3 / 4)) --stream-workers 4"
 	[scale-append]="scale append --concurrency 1,16,64 --duration 60s"
 	[scale-append-new]="scale append --streams new --concurrency 1,16,64 --duration 60s"
 	[scale-load]="scale load --concurrency 1,16 --duration 30s"
@@ -302,9 +315,9 @@ declare -A tiny=(
 	[read]="read --events 2000 --lengths 10,100 --load-streams 3 --duration 500ms --warmup 200ms"
 	[partitions]="partitions --leaves 3,10 --events 2000 --streams 50 --readers 2 --duration 500ms"
 	[wake]="wake --subscriptions 2 --rate 200 --concurrency 4 --duration 1s --warmup 200ms"
-	[command]="command"
-	[run-pg]="run-pg"
-	[retention-load]="retention-load"
+	[command]="command --concurrency 1,4 --streams 20 --length 150 --duration 500ms --warmup 100ms"
+	[run-pg]="run-pg --events 2000 --batch-sizes 16,256 --shards 2 --lag-batch-size 64 --rate 200 --concurrency 4 --duration 1s --warmup 200ms --streams 200"
+	[retention-load]="retention-load --days 6 --events 2000 --runs 2 --rate 100 --load-rate 50 --concurrency 2 --streams 100 --load-streams 5 --length 5 --duration 1s --warmup 200ms"
 	[sync-replica]="sync-replica --standby-host same-host --rate 200 --concurrency 2 --duration 1s --backlog 200 --streams 100"
 	[failover]="failover --shards 1,2 --rate 200 --concurrency 2 --streams 100 --before 500ms --after 2s --sequencer-lease 1s --subscription-lease 1s --acquire-interval 100ms"
 	[scale-fill]="scale fill --streams $scale_streams --months 3 --days 5 --chunk 300 --log-window 700"
@@ -335,7 +348,8 @@ done
 failed=()
 skipped=()
 
-# Runs one step into <step>.jsonl, unless that file exists. Failures are collected, not fatal.
+# Runs one step into <step>.jsonl, unless that file exists. A failing pges-bench is collected, not fatal; a
+# failing setup around it (the standby, psql) stops the run, and the EXIT trap removes the standby.
 run_step() {
 	local step=$1 variable args
 	variable="PGES_BENCH_ARGS_${step^^}"
@@ -389,7 +403,7 @@ run_step() {
 	scale-fill)
 		if ((status == 0)); then
 			# Drain and retention check that the writer role caps its transactions; only in this database.
-			sql "ALTER ROLE postgres IN DATABASE pges_scale SET transaction_timeout = '1h'" >/dev/null
+			sql "ALTER ROLE CURRENT_USER IN DATABASE pges_scale SET transaction_timeout = '1h'" >/dev/null
 			sql "SELECT 'pges_scale: ' || pg_size_pretty(pg_database_size('pges_scale'))" >>"$out/$step.log"
 		fi
 		;;
@@ -425,7 +439,11 @@ main() {
 	trap on_exit EXIT
 	standby_down
 	describe_machine
-	printf '%s\n' "${steps[@]}" >"$out/steps.txt"
+	# Earlier runs' steps stay listed, so retrying one step keeps the others on the page.
+	touch "$out/steps.txt"
+	for step in "${steps[@]}"; do
+		grep -qxF "$step" "$out/steps.txt" || echo "$step" >>"$out/steps.txt"
+	done
 
 	for step in "${steps[@]}"; do
 		run_step "$step"

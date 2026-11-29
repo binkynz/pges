@@ -16,7 +16,8 @@
 //!   handler writes a row per event to `bench_handled`: in the batch's transaction for `run-pg`, after it
 //!   for `run`. Missing events are appended ones with no row; duplicates are rows beyond one per event. The
 //!   lag of an event is the time from its append returning to its first delivery whose row committed. The
-//!   handling gap is the longest time between two such deliveries.
+//!   handling gap is the longest time between two such deliveries. With shards, the second instance keeps
+//!   delivering its own, so only the lag of the events appended after the stop shows the handover.
 //!
 //! Every lag is reported for all events, and for the events appended after the stop.
 
@@ -208,10 +209,11 @@ struct Measured {
     /// From the stop until the other holds what the stopped one held.
     takeover: Duration,
     /// Sequencer: from the stop until the new leader announced a position it logged. Subscription: from
-    /// the stop until the other instance first delivered an event (of any shard).
+    /// the stop until the other instance first delivered an event; `None` with shards.
     first_new: Option<Duration>,
     /// The longest time with no delivery (subscription) or no announcement (sequencer) between two.
-    gap: Duration,
+    /// Subscription: `None` with shards, as the second instance's own shards fill the gap.
+    gap: Option<Duration>,
     /// The lag of every event, and of those appended after the stop.
     lag: measure::Latency,
     lag_after_stop: measure::Latency,
@@ -262,7 +264,7 @@ fn push(report: &mut report::Report, args: &Args, stop: Stop, measured: &Measure
         "stop_seconds": seconds(measured.stopping),
         "takeover_seconds": seconds(measured.takeover),
         "first_new_seconds": measured.first_new.map(seconds),
-        "gap_seconds": seconds(measured.gap),
+        "gap_seconds": measured.gap.map(seconds),
         "lag": lag.json(),
         "lag_after_stop": after.json(),
         "missing": measured.missing,
@@ -283,7 +285,9 @@ fn push(report: &mut report::Report, args: &Args, stop: Stop, measured: &Measure
             measured
                 .first_new
                 .map_or_else(|| "-".to_owned(), |first| format!("{:.2}", seconds(first))),
-            format!("{:.2}", seconds(measured.gap)),
+            measured
+                .gap
+                .map_or_else(|| "-".to_owned(), |gap| format!("{:.2}", seconds(gap))),
             report::ms(lag.p50),
             report::ms(lag.p99),
             report::ms(lag.max),
@@ -307,7 +311,7 @@ async fn sequencer_failover(
 
     let leader = Running::start(scratch, args.source, config.clone(), Bootstrap::Slot).await?;
     sequencer::leading(&leader.watch, limit).await?;
-    let standby = Running::start(scratch, args.source, config, Bootstrap::None).await?;
+    let standby = Running::start(scratch, args.source, config, Bootstrap::Existing).await?;
     wait_status(&standby.watch, limit, |status| {
         matches!(status, seq::Status::Standby)
     })
@@ -419,7 +423,7 @@ async fn measure_sequencers(
         stopping,
         takeover: took_over_at.saturating_duration_since(stopped_at),
         first_new,
-        gap,
+        gap: Some(gap),
         lag,
         lag_after_stop,
         missing: None,
@@ -485,10 +489,7 @@ async fn measure_instances(
         delivery,
     } = case;
     let all = usize::from(shards.get());
-    let holds_all = move |status: &subscription::Status| match all {
-        1 => matches!(status.state, subscription::State::Running),
-        _ => status.shards.len() == all,
-    };
+    let holds_all = holds_all(shards);
     let first = Instance::start(scratch, store, watch, 0, shards, delivery, args).await?;
     wait_instance(&first, limit, holds_all).await?;
     let second = Instance::start(scratch, store, watch, 1, shards, delivery, args).await?;
@@ -500,7 +501,7 @@ async fn measure_instances(
     .await
     .context("waiting for the second instance to stand by or take its shards")?;
 
-    let measured = measure_takeover(store, &first, &second, stop, args, limit, holds_all).await;
+    let measured = measure_takeover(store, &first, &second, stop, args, limit, shards).await;
 
     let first_ended = first.stop(Stop::Clean).await;
     let second_ended = second.stop(Stop::Clean).await;
@@ -522,8 +523,9 @@ async fn measure_takeover(
     stop: Stop,
     args: &Args,
     limit: Duration,
-    holds_all: impl Fn(&subscription::Status) -> bool + Send + Sync + 'static,
+    shards: subscription::Shards,
 ) -> Result<Measured> {
+    let holds_all = holds_all(shards);
     let returned = Arc::new(Mutex::new(Vec::new()));
     let writers = spawn_writers(store, &returned, args);
 
@@ -570,7 +572,8 @@ async fn measure_takeover(
         }
     }
 
-    // A run_pg delivery recorded in memory whose transaction did not commit (a crash) does not count.
+    // An instance's delivery counts only if its row committed, and then its last attempt is the one that
+    // did: a run_pg attempt rolled back by a crash or a retry came earlier.
     let mut delivered: HashMap<Uuid, Instant> = HashMap::new();
     let mut deliveries = Vec::new();
     let mut first_new = None;
@@ -579,10 +582,13 @@ async fn measure_takeover(
             .delivered
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let mut last: HashMap<i64, Received> = HashMap::new();
         for record in records.iter() {
-            if !committed.contains(&(instance.number, record.position)) {
-                continue;
+            if committed.contains(&(instance.number, record.position)) {
+                last.insert(record.position, *record);
             }
+        }
+        for record in last.values() {
             deliveries.push(record.at);
             delivered
                 .entry(record.commit_id)
@@ -594,6 +600,9 @@ async fn measure_takeover(
         }
     }
     deliveries.sort();
+    // With shards, the second instance keeps delivering its own shards through the handover, so neither
+    // measure shows it; the lag of the events appended after the stop does.
+    let sharded = shards.get() > 1;
 
     let mut lag = measure::Latency::new()?;
     let mut lag_after_stop = measure::Latency::new()?;
@@ -614,14 +623,25 @@ async fn measure_takeover(
         load,
         stopping,
         takeover: took_over_at.saturating_duration_since(stopped_at),
-        first_new: first_new.map(|at| at.saturating_duration_since(stopped_at)),
-        gap: longest_gap(&deliveries),
+        first_new: first_new
+            .filter(|_| !sharded)
+            .map(|at| at.saturating_duration_since(stopped_at)),
+        gap: (!sharded).then(|| longest_gap(&deliveries)),
         lag,
         lag_after_stop,
         missing: Some(missing),
         duplicates: Some(duplicates),
         recovering: first.recovering() + second.recovering(),
     })
+}
+
+/// Whether an instance holds the whole subscription: the lease, or every shard.
+fn holds_all(shards: subscription::Shards) -> impl Fn(&subscription::Status) -> bool + Copy + Send {
+    let all = usize::from(shards.get());
+    move |status| match all {
+        1 => matches!(status.state, subscription::State::Running),
+        _ => status.shards.len() == all,
+    }
 }
 
 /// The writers' pool and store; the store has the outbox for the outbox source.
@@ -675,7 +695,7 @@ fn spawn_writers(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Bootstrap {
     Slot,
-    None,
+    Existing,
 }
 
 /// A sequencer's run, on its own task.
@@ -919,7 +939,6 @@ impl Recorder {
         executor: impl sqlx::PgExecutor<'c>,
         batch: &batch::Batch,
     ) -> Result<(), handler::HandlerError> {
-        let at = Instant::now();
         let mut positions = Vec::new();
         let mut seen = Vec::new();
         for recorded in batch.iter() {
@@ -928,11 +947,7 @@ impl Recorder {
             };
             let position = event.position.to_i64();
             positions.push(position);
-            seen.push(Received {
-                commit_id: event.commit_id.as_uuid(),
-                position,
-                at,
-            });
+            seen.push((event.commit_id.as_uuid(), position));
         }
         self.record
             .bind(sql::statement::record_handled::Params {
@@ -941,10 +956,16 @@ impl Recorder {
             })
             .execute(executor)
             .await?;
+        // After the row is written: a run_pg batch still commits after this, a run batch already has.
+        let at = Instant::now();
         self.delivered
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .extend(seen);
+            .extend(seen.into_iter().map(|(commit_id, position)| Received {
+                commit_id,
+                position,
+                at,
+            }));
 
         Ok(())
     }
