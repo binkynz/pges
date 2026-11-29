@@ -56,6 +56,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   `DecodeError::Codec` and the replication errors' `Io` variants say what failed and leave the cause to
   `source()`. Print the chain to see it.
 - `pges-sequencer` logs an error with its sources.
+- Migration 0001 of the shared schema changed for 0.2.0, which has no upgrade path from 0.1.x: a database
+  created by 0.1.x fails with `MigrateError::ChecksumMismatch` (`Store::open`: `OpenError::ChecksumMismatch`)
+  for scope `pges`. Recreate it with 0.2.0. From 0.2.0 on, the 0001 migrations are frozen again.
+- `pges.migrations` has a `crate_version` column: the pges-postgres release that applied each migration.
 
 ### Fixed
 

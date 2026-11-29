@@ -88,7 +88,7 @@ types travel inside the payload frame instead, and subscribers filter after deco
 
 | Table | Written by | Shape | Notes |
 |---|---|---|---|
-| `pges.migrations` | migration runner | one row per applied migration per scope | checksums detect edited migrations |
+| `pges.migrations` | migration runner | one row per applied migration per scope | checksums detect edited migrations; `crate_version` is the pges-postgres release that applied each |
 | `pges.scopes` | migration runner | one row per scope | `schema_version`, `min_compatible` |
 | `pges.stores` | runner, sequencer, admin | one row per store | coarse store high-water mark, `outbox` and `dcb` flags, default retention for new categories (`retention`, `retain_for`), writer limits `max_clock_skew` and `max_txn_age` (recorded at creation, only raised, by `Admin::set_writer_limits`; Writer limits); all stores of a database share one `outbox` value (Migrations) |
 | `pges.sequencer` | sequencer, resequence | single row | lease, fence, `source_token`, `halted` (cleared by `pges-sequencer resequence`) |
@@ -190,8 +190,9 @@ own statements in `crates/pges-postgres/sql/migrate/`.
 - An applied migration is compared with the embedded text by its SHA-256 checksum; an edited one fails with
   `ChecksumMismatch`. A runner whose newest migration is below the scope's `min_compatible` fails with
   `CrateTooOld`.
-- After each migration the runner sets `pges.scopes.schema_version` and `min_compatible` from the embedded
-  migration.
+- After each migration the runner records it in `pges.migrations`, with its checksum and the version of
+  the pges-postgres crate that applied it (`crate_version`), and sets `pges.scopes.schema_version` and
+  `min_compatible` from the embedded migration.
 - Store creation is a single transaction: `CREATE SCHEMA`, the `pges.stores` row
   (`crates/pges-postgres/sql/migrate/insert_store.sql`, with the final outbox flag and
   `StoreDefinition::max_clock_skew` and `max_txn_age`), every store migration, and every outbox migration
