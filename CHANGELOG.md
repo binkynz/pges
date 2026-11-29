@@ -9,6 +9,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 ### Added
 
 - `pges-testing`: `replica::Pair::start_synchronous`, a production-like primary with a synchronous standby.
+- A `failpoints` feature in `pges-postgres`, `pges-sequencer` and `pges-subscribe`: named fail points (the
+  `fail` crate) where crash tests stop the process, after a batch is read or written, before an append's
+  commit, before a subscription's checkpoint. For tests only; without the feature they compile to nothing.
 - `Snapshotted::upcast_snapshot`: reads a snapshot of a lower state version, so raising `SNAPSHOT_VERSION`
   does not strand streams that retention truncated. It defaults to ignoring the snapshot.
 - `RetentionConfig::snapshot_versions` (and `with_snapshot_version`): the lowest snapshot state version

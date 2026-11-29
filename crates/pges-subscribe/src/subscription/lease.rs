@@ -208,6 +208,7 @@ impl ctx::Ctx {
         shard: i16,
         fence: i64,
     ) -> Result<Option<Instant>, sqlx::Error> {
+        fail_point!("subscribe-renew");
         let sent = Instant::now();
         let updated = self
             .sql

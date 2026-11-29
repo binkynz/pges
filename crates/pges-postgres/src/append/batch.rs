@@ -61,6 +61,7 @@ pub(super) async fn append_many_in_own_transaction(
         let mut tx = conn.begin_with(statement::BEGIN_MANY.sql()).await?;
         match append_many_on(store, &mut tx, prepared, retry::LockWait::Skip).await? {
             Batch::Written(results) => {
+                fail_point!("append-before-commit");
                 tx.commit().await?;
                 return Ok(results);
             }

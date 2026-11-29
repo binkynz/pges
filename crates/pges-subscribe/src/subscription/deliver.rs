@@ -114,6 +114,7 @@ pub(super) async fn deliver_pg(
         handler::roll_back(tx).await;
         return Err(Failure::Handler(error));
     }
+    fail_point!("subscribe-handled");
     // Without this, the checkpoint would move in autocommit and the commit below do nothing. The handler's
     // statements after the rollback committed on their own: retrying could apply them twice.
     if !tx.is_in_transaction() {
@@ -183,6 +184,7 @@ pub(super) async fn deliver_external(
         return Ok(Delivered::LostLease);
     }
     handled.map_err(Failure::Handler)?;
+    fail_point!("subscribe-handled");
 
     let mut conn = ctx.pool.acquire().await.map_err(database)?;
     match ctx

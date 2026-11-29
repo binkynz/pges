@@ -417,6 +417,25 @@ impl Running {
         Ok(())
     }
 
+    /// Waits until the run ended without returning: its task panicked or was aborted.
+    pub async fn wait_abandoned(&self) -> Result<()> {
+        let mut status = self.watch.status();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            status.wait_for(|s| matches!(s, sequencer::Status::Abandoned)),
+        )
+        .await
+        .context("waiting for the run to be abandoned")??;
+        Ok(())
+    }
+
+    /// Asks for a graceful shutdown without waiting for it.
+    pub fn request_stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+
     /// Errors the sequencer recovered from so far.
     pub fn errors(&self) -> Vec<String> {
         self.errors.lock().unwrap().clone()

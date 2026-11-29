@@ -658,6 +658,7 @@ async fn incompatible(ctx: &Ctx<'_>) -> Option<RunError> {
 
 /// Gives the lease up, on the term's connection or, if that one failed, on a new one.
 async fn release(ctx: &Ctx<'_>, term: &mut Term) {
+    fail_point!("sequencer-release");
     let _ = lease::end(&mut term.conn, ctx.pool, term.fence, lease::End::Release).await;
 }
 
@@ -885,11 +886,13 @@ async fn batch<S: source::Source>(
     }
 
     let batch = source.next(&mut tx, ctx.config.batch_size).await?;
+    fail_point!("sequencer-batch-read");
     let kind = source.kind();
     let fence = term.fence;
     let write = async {
         leader.logs.load_missing(&mut tx, &batch.commits).await?;
         let touched = leader.logs.write(&mut tx, &batch.commits).await?;
+        fail_point!("sequencer-batch-written");
         leader.latest = Some(batch.token);
 
         let persist_now = leader
@@ -906,6 +909,7 @@ async fn batch<S: source::Source>(
     let Some((touched, persist_now)) = while_busy(source, write).await? else {
         return Ok(false);
     };
+    fail_point!("sequencer-batch-committed");
 
     if persist_now {
         persisted(source, leader).await?;

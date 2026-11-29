@@ -18,10 +18,14 @@ all-features = true
 workspace = true
 
 [features]
+# Named fail points (the `fail` crate) where tests crash the process on purpose. For tests only: a fail point
+# configured through `fail::cfg` panics or returns there. Without the feature they compile to nothing.
+failpoints = ["dep:fail", "fail/failpoints"]
 # Appends whose metadata has no trace record the current tracing span's W3C trace context.
 otel = ["pges-core/otel"]
 
 [dependencies]
+fail = { version = "0.5.1", optional = true }
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
 pges-core = { path = "../pges-core", version = "=0.1.0" }
 serde = "1"
@@ -46,3 +50,7 @@ tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
 trybuild = "1.0.105"
 uuid = { version = "1.26.1", features = ["serde", "v7"] }
+
+[[test]]
+name = "failpoint"
+required-features = ["failpoints"]

@@ -142,6 +142,21 @@
 )]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+/// A named point where a test can make this process fail, through the `fail` crate (feature `failpoints`):
+/// `fail::cfg("<name>", "panic")` crashes the task that reaches it. Without the feature it expands to nothing.
+/// docs/testing.md (Fail points) lists the points.
+#[cfg(feature = "failpoints")]
+macro_rules! fail_point {
+    ($name:literal) => {
+        ::fail::fail_point!($name)
+    };
+}
+
+#[cfg(not(feature = "failpoints"))]
+macro_rules! fail_point {
+    ($name:literal) => {};
+}
+
 pub mod backfill;
 pub mod batch;
 pub mod handler;
