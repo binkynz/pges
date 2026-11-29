@@ -10,7 +10,7 @@ use pges_core::{lsn, store};
 use pges_postgres::sql::{template, typed::Query as _};
 use pges_replication::{config, connection, error, name, stream};
 
-use crate::{logical, source, sql::statement};
+use crate::{backoff, logical, source, sql::statement};
 
 use super::{progress, route};
 
@@ -22,6 +22,8 @@ pub(super) const PLUGIN: &str = "pgoutput";
 const START_RETRY_MIN: Duration = Duration::from_millis(10);
 /// The longest pause between those tries.
 const START_RETRY_MAX: Duration = Duration::from_secs(1);
+/// The pauses between those tries.
+const START_RETRY: backoff::Doubling = backoff::Doubling::new(START_RETRY_MIN, START_RETRY_MAX);
 
 /// The source's slot and the connections that manage it: everything before streaming. It holds no stream
 /// state.
@@ -311,7 +313,7 @@ impl Slot {
         let options = connection::StartOptions::new(slot.clone(), logical::PUBLICATION)
             .start_at(token.unwrap_or(lsn::Lsn::ZERO));
         let deadline = Instant::now() + timeout;
-        let mut pause = START_RETRY_MIN;
+        let mut pause = START_RETRY;
 
         loop {
             terminate_holder(&self.pool, slot).await?;
@@ -328,8 +330,7 @@ impl Slot {
                 return Err(self.start_failed(slot, token, error).await);
             }
 
-            tokio::time::sleep(pause).await;
-            pause = (pause * 2).min(START_RETRY_MAX);
+            tokio::time::sleep(pause.pause()).await;
             replication = self.connect().await?;
         }
     }
@@ -626,6 +627,28 @@ async fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_retries_pause_from_10_ms_doubling_up_to_1_s() {
+        let mut retry = START_RETRY;
+        let pauses: Vec<_> = std::iter::repeat_with(|| retry.pause()).take(9).collect();
+
+        let ms = Duration::from_millis;
+        assert_eq!(
+            pauses,
+            [
+                ms(10),
+                ms(20),
+                ms(40),
+                ms(80),
+                ms(160),
+                ms(320),
+                ms(640),
+                ms(1000),
+                ms(1000)
+            ]
+        );
+    }
 
     #[test]
     fn an_invalidated_slot_halts_and_a_foreign_slot_is_invalid() {
