@@ -441,6 +441,17 @@ impl Crashable {
         self.pool.close().await;
         errors.lock().unwrap().clone()
     }
+
+    /// After the task ended on its own: fails unless it panicked, then closes the pool as [`Crashable::crash`]
+    /// does. Returns the errors it recovered from.
+    pub async fn panicked(self) -> Result<Vec<String>> {
+        let joined = self.task.await;
+        self.pool.close().await;
+        match joined {
+            Err(error) if error.is_panic() => Ok(self.errors.lock().unwrap().clone()),
+            other => bail!("the subscription ended without a panic: {other:?}"),
+        }
+    }
 }
 
 /// An error and its sources, `: `-separated: errors leave their cause to `source()`.
