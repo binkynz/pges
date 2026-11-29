@@ -34,7 +34,8 @@ pub mod json {
     /// to the one before it, and so on; the last one produces the version written. With no downcasters it
     /// behaves like [`encode`]. Fails with [`event::CodecError::Encode`] when `value` cannot be serialized or a
     /// downcaster fails. With downcasters the value goes through [`serde_json::Value`], as in
-    /// [`decode_upcast`].
+    /// [`decode_upcast`]: an integer beyond 64 bits fails to encode unless serde_json's
+    /// `arbitrary_precision` feature is on.
     pub fn encode_downcast<T: Serialize>(
         type_name: &'static str,
         value: &T,
@@ -74,9 +75,11 @@ pub mod json {
     /// [`event::CodecError::Decode`] when the data is not JSON, an upcaster fails, or the upcast value is not
     /// a valid `T`.
     ///
-    /// With upcasters the data goes through [`serde_json::Value`], which keeps integers beyond 64 bits as
-    /// floats (losing precision) and keeps the last of duplicate keys. Data at the current version is read
-    /// directly, so there a duplicate key is an error, as in [`decode`].
+    /// With upcasters the data goes through [`serde_json::Value`], which keeps the last of duplicate keys
+    /// and holds an integer beyond 64 bits (an `i128` or `u128` field) only as a float, so reading it back
+    /// into an integer fails. Enable serde_json's `arbitrary_precision` feature in your own `Cargo.toml` to
+    /// keep such integers exact. Data at the current version is read directly, so there a duplicate key is
+    /// an error, as in [`decode`], and wide integers need nothing.
     pub fn decode_upcast<T: DeserializeOwned>(
         type_name: &str,
         schema_version: event::SchemaVersion,
@@ -248,6 +251,33 @@ pub mod json {
                     pinned: false
                 }
             );
+        }
+
+        #[derive(Debug, Serialize, Deserialize)]
+        struct Wide {
+            amount: u128,
+        }
+
+        fn unchanged(value: serde_json::Value) -> Result<serde_json::Value, event::BoxError> {
+            Ok(value)
+        }
+
+        /// An integer beyond 64 bits that goes through `serde_json::Value` is read back exactly or not at
+        /// all, never as a rounded number.
+        #[test]
+        fn wide_integers_are_never_rounded_through_casters() {
+            const WIDE: u128 = u128::MAX - 1;
+            let data = format!(r#"{{"amount":{WIDE}}}"#);
+
+            if let Ok(read) = decode_upcast::<Wide>("wide", v(1), data.as_bytes(), &[unchanged]) {
+                assert_eq!(read.amount, WIDE);
+            }
+            let mut out = Vec::new();
+            if encode_downcast("wide", &Wide { amount: WIDE }, &[unchanged], &mut out).is_ok() {
+                assert_eq!(out, data.as_bytes());
+            }
+            let direct: Wide = decode_upcast("wide", v(1), data.as_bytes(), &[]).unwrap();
+            assert_eq!(direct.amount, WIDE);
         }
 
         #[test]
