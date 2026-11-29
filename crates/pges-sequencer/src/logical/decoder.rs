@@ -71,30 +71,30 @@ impl Decoder {
         match message {
             pgoutput::Message::Begin(begin) => {
                 self.open = Some(Transaction {
-                    xid: begin.xid,
+                    xid: begin.xid(),
                     commits: Vec::new(),
                     end: lsn::Lsn::ZERO,
                 });
             }
             pgoutput::Message::Relation(relation) => self.relations.insert(relation),
             pgoutput::Message::Insert(ref insert) => {
-                let Some(relation) = self.relations.get(insert.relation) else {
+                let Some(relation) = self.relations.get(insert.relation()) else {
                     return Err(logical::transient_message(
                         "an insert arrived before its relation message",
                     ));
                 };
-                if relation.name != logical::COMMITS {
+                if relation.name() != logical::COMMITS {
                     return Ok(Decoded::Nothing);
                 }
-                let store = match self.routes.get(&relation.namespace) {
+                let store = match self.routes.get(relation.namespace()) {
                     Some(route::Route::Store(store)) => store,
                     Some(route::Route::Skipped) => return Ok(Decoded::Nothing),
                     None => {
-                        let schema = relation.namespace.clone();
+                        let schema = relation.namespace().to_owned();
                         return Ok(Decoded::NeedsRoutes { message, schema });
                     }
                 };
-                let commit = commit_ref(store, relation, &insert.new)?;
+                let commit = commit_ref(store, relation, insert.new_row())?;
                 let Some(open) = &mut self.open else {
                     return Err(logical::transient_message(
                         "an insert arrived outside a transaction",
@@ -109,7 +109,7 @@ impl Decoder {
                     ));
                 };
 
-                transaction.end = commit.end_lsn;
+                transaction.end = commit.end_lsn();
                 return Ok(Decoded::Committed(transaction));
             }
             _ => {}
@@ -128,21 +128,23 @@ fn commit_ref(
 ) -> Result<source::CommitRef, source::SourceError> {
     let column = |name: &str| {
         relation
-            .columns
+            .columns()
             .iter()
-            .position(|column| column.name == name)
+            .position(|column| column.name() == name)
             .and_then(|index| row.text(index))
             .ok_or_else(|| {
                 source::SourceError::Invalid(format!(
                     "{}.{} has no text column {name}",
-                    relation.namespace, relation.name
+                    relation.namespace(),
+                    relation.name()
                 ))
             })
     };
     let invalid = |name: &str, text: &str| {
         source::SourceError::Invalid(format!(
             "{}.{}: invalid {name} {text:?}",
-            relation.namespace, relation.name
+            relation.namespace(),
+            relation.name()
         ))
     };
 
@@ -306,7 +308,7 @@ mod tests {
         assert_eq!(
             transaction,
             Transaction {
-                xid: pgoutput::TransactionId(7),
+                xid: pgoutput::TransactionId::new(7),
                 commits: vec![expected_commit(1, 3, 2)],
                 end: lsn::Lsn::new(0x500),
             }

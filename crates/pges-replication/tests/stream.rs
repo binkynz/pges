@@ -45,8 +45,8 @@ async fn append_arrives_as_begin_relation_insert_commit() -> Result<()> {
     else {
         panic!("not framed by begin and commit: {kinds:?}");
     };
-    assert_eq!(begin.final_lsn, commit.commit_lsn);
-    assert!(commit.end_lsn > commit.commit_lsn);
+    assert_eq!(begin.final_lsn(), commit.commit_lsn());
+    assert!(commit.end_lsn() > commit.commit_lsn());
 
     let mut relations = pgoutput::Relations::new();
     let mut names = Vec::new();
@@ -54,7 +54,7 @@ async fn append_arrives_as_begin_relation_insert_commit() -> Result<()> {
     for message in &messages {
         match message {
             pgoutput::Message::Relation(relation) => {
-                names.push(relation.name.clone());
+                names.push(relation.name().to_owned());
                 relations.insert(relation.clone());
             }
             pgoutput::Message::Insert(i) => insert = Some(i.clone()),
@@ -65,19 +65,16 @@ async fn append_arrives_as_begin_relation_insert_commit() -> Result<()> {
 
     // PG18 announces the leaf partition too, but publishes the Insert under the root: route by relation id.
     let root = f.oid(&format!("{STORE}.commits")).await?;
-    assert_eq!(insert.relation, pgoutput::RelationId(root));
-    let relation = relations.get(insert.relation).unwrap();
-    assert_eq!(
-        (relation.namespace.as_str(), relation.name.as_str()),
-        (STORE, "commits")
-    );
+    assert_eq!(insert.relation(), pgoutput::RelationId::new(root));
+    let relation = relations.get(insert.relation()).unwrap();
+    assert_eq!((relation.namespace(), relation.name()), (STORE, "commits"));
     assert!(
         names.iter().any(|n| n.starts_with("commits_jobs_")),
         "leaf Relation messages arrive as well: {names:?}"
     );
 
     // The publication's column list: no payload.
-    let columns: Vec<&str> = relation.columns.iter().map(|c| c.name.as_str()).collect();
+    let columns: Vec<&str> = relation.columns().iter().map(|c| c.name()).collect();
     assert_eq!(
         columns,
         [
@@ -89,7 +86,10 @@ async fn append_arrives_as_begin_relation_insert_commit() -> Result<()> {
         ]
     );
     let commit_id_column = columns.iter().position(|c| *c == "commit_id").unwrap();
-    assert_eq!(insert.new.text(commit_id_column), Some(commit_id.as_str()));
+    assert_eq!(
+        insert.new_row().text(commit_id_column),
+        Some(commit_id.as_str())
+    );
 
     let mut connection = stream.stop().await?;
     connection
@@ -125,7 +125,7 @@ async fn commits_arrive_in_commit_order() -> Result<()> {
     assert!(
         first
             .windows(2)
-            .all(|w| w[0].commit.end_lsn <= w[1].commit.commit_lsn),
+            .all(|w| w[0].commit.end_lsn() <= w[1].commit.commit_lsn()),
         "commit LSNs increase"
     );
 
@@ -150,7 +150,7 @@ async fn commits_arrive_in_commit_order() -> Result<()> {
     assert_eq!(more.len(), 40);
     assert!(
         more.windows(2)
-            .all(|w| w[0].commit.end_lsn <= w[1].commit.commit_lsn),
+            .all(|w| w[0].commit.end_lsn() <= w[1].commit.commit_lsn()),
         "commit LSNs increase"
     );
 
@@ -178,8 +178,8 @@ async fn confirmed_transactions_are_not_resent() -> Result<()> {
     let mut stream = connection.start(&f.start_options()).await?;
     let seen = transactions(read_until_commits(&mut stream, 2).await?);
     assert_eq!(ids(&seen), [first.as_str(), second.as_str()]);
-    stream.confirm(seen[0].commit.end_lsn).await?;
-    assert_eq!(stream.confirmed(), seen[0].commit.end_lsn);
+    stream.confirm(seen[0].commit.end_lsn()).await?;
+    assert_eq!(stream.confirmed(), seen[0].commit.end_lsn());
     stream.stop().await?.close().await?;
 
     let third = f.append(&mut version).await?;
@@ -190,7 +190,7 @@ async fn confirmed_transactions_are_not_resent() -> Result<()> {
         [second.as_str(), third.as_str()],
         "the confirmed transaction is not sent again"
     );
-    stream.confirm(seen[1].commit.end_lsn).await?;
+    stream.confirm(seen[1].commit.end_lsn()).await?;
     let mut connection = stream.stop().await?;
     let confirmed: String = sqlx::query_scalar(
         "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
@@ -198,7 +198,7 @@ async fn confirmed_transactions_are_not_resent() -> Result<()> {
     .bind(f.slot.as_str())
     .fetch_one(&mut f.conn)
     .await?;
-    assert_eq!(confirmed.parse::<lsn::Lsn>()?, seen[1].commit.end_lsn);
+    assert_eq!(confirmed.parse::<lsn::Lsn>()?, seen[1].commit.end_lsn());
 
     connection
         .drop_slot(&f.slot, connection::DropWait::NoWait)
@@ -271,7 +271,7 @@ async fn keepalive_answers_a_status_request() -> Result<()> {
         }
     })
     .await??;
-    assert!(keepalive.wal_end > lsn::Lsn::ZERO);
+    assert!(keepalive.wal_end() > lsn::Lsn::ZERO);
 
     let mut connection = stream.stop().await?;
     connection
@@ -316,10 +316,10 @@ async fn cancelled_next_loses_nothing() -> Result<()> {
             }
             Ok(message) => {
                 if let Some(stream::ReplicationMessage::XLogData(data)) = message? {
-                    if matches!(data.message, pgoutput::Message::Commit(_)) {
+                    if matches!(data.message(), pgoutput::Message::Commit(_)) {
                         commits += 1;
                     }
-                    messages.push(data.message);
+                    messages.push(data.into_message());
                 }
             }
         }
@@ -632,10 +632,10 @@ async fn read_until_commits(
         while seen < commits {
             let message = stream.next().await?.context("the server ended streaming")?;
             if let stream::ReplicationMessage::XLogData(data) = message {
-                if matches!(data.message, pgoutput::Message::Commit(_)) {
+                if matches!(data.message(), pgoutput::Message::Commit(_)) {
                     seen += 1;
                 }
-                messages.push(data.message);
+                messages.push(data.into_message());
             }
         }
         anyhow::Ok(())
@@ -658,7 +658,7 @@ fn transactions(messages: Vec<pgoutput::Message>) -> Vec<Transaction> {
         match message {
             pgoutput::Message::Begin(_) => commit_ids.clear(),
             pgoutput::Message::Insert(insert) => {
-                commit_ids.push(insert.new.text(1).unwrap().to_owned());
+                commit_ids.push(insert.new_row().text(1).unwrap().to_owned());
             }
             pgoutput::Message::Commit(commit) => out.push(Transaction {
                 commit_ids: std::mem::take(&mut commit_ids),

@@ -30,17 +30,17 @@
 //!     let stream::ReplicationMessage::XLogData(data) = message else {
 //!         continue;
 //!     };
-//!     match data.message {
+//!     match data.into_message() {
 //!         pgoutput::Message::Relation(relation) => relations.insert(relation),
 //!         pgoutput::Message::Insert(insert) => {
 //!             // Route by relation id: leaf partitions announce Relations too, but with
 //!             // publish_via_partition_root the Insert carries the root's id.
-//!             let table = relations.get(insert.relation);
-//!             println!("{:?}: {:?}", table.map(|t| &t.name), insert.new.text(0));
+//!             let table = relations.get(insert.relation());
+//!             println!("{:?}: {:?}", table.map(|t| t.name()), insert.new_row().text(0));
 //!         }
 //!         pgoutput::Message::Commit(commit) => {
 //!             // Once the transaction's effects are durable:
-//!             stream.confirm(commit.end_lsn).await?;
+//!             stream.confirm(commit.end_lsn()).await?;
 //!         }
 //!         _ => {}
 //!     }

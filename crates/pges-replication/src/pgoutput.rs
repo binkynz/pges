@@ -19,7 +19,7 @@ use pges_core::lsn;
 use crate::time;
 
 /// One `pgoutput` message.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Message {
     /// A transaction starts.
@@ -54,7 +54,7 @@ impl Message {
             b'B' => Self::Begin(Begin {
                 final_lsn: reader.lsn()?,
                 commit_time: reader.time()?,
-                xid: TransactionId(reader.u32()?),
+                xid: TransactionId::new(reader.u32()?),
             }),
             b'C' => {
                 reader.u8()?;
@@ -70,12 +70,12 @@ impl Message {
             }),
             b'R' => Self::Relation(reader.relation()?),
             b'Y' => Self::Type(Type {
-                id: TypeId(reader.u32()?),
+                id: TypeId::new(reader.u32()?),
                 namespace: reader.string()?,
                 name: reader.string()?,
             }),
             b'I' => {
-                let relation = RelationId(reader.u32()?);
+                let relation = RelationId::new(reader.u32()?);
                 reader.expect(b'N', "new tuple marker")?;
                 Self::Insert(Insert {
                     relation,
@@ -83,7 +83,7 @@ impl Message {
                 })
             }
             b'U' => {
-                let relation = RelationId(reader.u32()?);
+                let relation = RelationId::new(reader.u32()?);
                 let old = match reader.u8()? {
                     b'K' => {
                         let old = OldRow::Key(reader.tuple()?);
@@ -105,7 +105,7 @@ impl Message {
                 })
             }
             b'D' => {
-                let relation = RelationId(reader.u32()?);
+                let relation = RelationId::new(reader.u32()?);
                 let old = match reader.u8()? {
                     b'K' => OldRow::Key(reader.tuple()?),
                     b'O' => OldRow::Full(reader.tuple()?),
@@ -117,7 +117,7 @@ impl Message {
                 let count = reader.u32()?;
                 let options = reader.u8()?;
                 let relations = (0..count)
-                    .map(|_| reader.u32().map(RelationId))
+                    .map(|_| reader.u32().map(RelationId::new))
                     .collect::<Result<_, _>>()?;
                 Self::Truncate(Truncate {
                     relations,
@@ -166,56 +166,128 @@ impl Message {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Begin {
+    final_lsn: lsn::Lsn,
+    commit_time: SystemTime,
+    xid: TransactionId,
+}
+
+impl Begin {
     /// The LSN of the transaction's commit record (equal to [`Commit::commit_lsn`]).
-    pub final_lsn: lsn::Lsn,
+    pub fn final_lsn(&self) -> lsn::Lsn {
+        self.final_lsn
+    }
+
     /// When the transaction committed.
-    pub commit_time: SystemTime,
+    pub fn commit_time(&self) -> SystemTime {
+        self.commit_time
+    }
+
     /// The transaction id.
-    pub xid: TransactionId,
+    pub fn xid(&self) -> TransactionId {
+        self.xid
+    }
 }
 
 /// The end of a transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Commit {
+    commit_lsn: lsn::Lsn,
+    end_lsn: lsn::Lsn,
+    commit_time: SystemTime,
+}
+
+impl Commit {
     /// The LSN of the commit record.
-    pub commit_lsn: lsn::Lsn,
+    pub fn commit_lsn(&self) -> lsn::Lsn {
+        self.commit_lsn
+    }
+
     /// The LSN just after the commit record. Confirming this LSN to the slot means the transaction is never
     /// sent again.
-    pub end_lsn: lsn::Lsn,
+    pub fn end_lsn(&self) -> lsn::Lsn {
+        self.end_lsn
+    }
+
     /// When the transaction committed.
-    pub commit_time: SystemTime,
+    pub fn commit_time(&self) -> SystemTime {
+        self.commit_time
+    }
 }
 
 /// The origin of a replayed transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Origin {
+    commit_lsn: lsn::Lsn,
+    name: String,
+}
+
+impl Origin {
     /// The commit LSN on the origin server.
-    pub commit_lsn: lsn::Lsn,
+    pub fn commit_lsn(&self) -> lsn::Lsn {
+        self.commit_lsn
+    }
+
     /// The origin's name.
-    pub name: String,
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 /// A table's definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Relation {
+    id: RelationId,
+    namespace: String,
+    name: String,
+    replica_identity: ReplicaIdentity,
+    columns: Vec<Column>,
+}
+
+impl Relation {
     /// The table's OID, which later changes refer to.
-    pub id: RelationId,
+    pub fn id(&self) -> RelationId {
+        self.id
+    }
+
     /// The schema.
-    pub namespace: String,
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
     /// The table name.
-    pub name: String,
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     /// Which old values updates and deletes carry.
-    pub replica_identity: ReplicaIdentity,
+    pub fn replica_identity(&self) -> ReplicaIdentity {
+        self.replica_identity
+    }
+
     /// The published columns, in the order tuples carry them.
-    pub columns: Vec<Column>,
+    pub fn columns(&self) -> &[Column] {
+        &self.columns
+    }
 }
 
 /// A table's OID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RelationId(pub u32);
+pub struct RelationId(u32);
+
+impl RelationId {
+    /// The table with this number.
+    pub const fn new(id: u32) -> Self {
+        Self(id)
+    }
+
+    /// The number.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 impl fmt::Display for RelationId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -225,11 +297,35 @@ impl fmt::Display for RelationId {
 
 /// A transaction id (`xid`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TransactionId(pub u32);
+pub struct TransactionId(u32);
+
+impl TransactionId {
+    /// The transaction with this number.
+    pub const fn new(id: u32) -> Self {
+        Self(id)
+    }
+
+    /// The number.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// A data type's OID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TypeId(pub u32);
+pub struct TypeId(u32);
+
+impl TypeId {
+    /// The data type with this number.
+    pub const fn new(id: u32) -> Self {
+        Self(id)
+    }
+
+    /// The number.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// `REPLICA IDENTITY` of a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,14 +345,32 @@ pub enum ReplicaIdentity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Column {
+    key: KeyColumn,
+    name: String,
+    type_id: TypeId,
+    type_modifier: i32,
+}
+
+impl Column {
     /// Whether the column is part of the replica identity.
-    pub key: KeyColumn,
+    pub fn key(&self) -> KeyColumn {
+        self.key
+    }
+
     /// The column name.
-    pub name: String,
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     /// The column's data type.
-    pub type_id: TypeId,
+    pub fn type_id(&self) -> TypeId {
+        self.type_id
+    }
+
     /// The type modifier (`atttypmod`), -1 when there is none.
-    pub type_modifier: i32,
+    pub fn type_modifier(&self) -> i32 {
+        self.type_modifier
+    }
 }
 
 /// Whether a column belongs to the replica identity.
@@ -273,44 +387,92 @@ pub enum KeyColumn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Type {
+    id: TypeId,
+    namespace: String,
+    name: String,
+}
+
+impl Type {
     /// The type's OID.
-    pub id: TypeId,
+    pub fn id(&self) -> TypeId {
+        self.id
+    }
+
     /// The schema.
-    pub namespace: String,
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
     /// The type name.
-    pub name: String,
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 /// An inserted row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Insert {
+    relation: RelationId,
+    new: Tuple,
+}
+
+impl Insert {
     /// The table, as announced by a [`Relation`] message.
-    pub relation: RelationId,
+    pub fn relation(&self) -> RelationId {
+        self.relation
+    }
+
     /// The new row.
-    pub new: Tuple,
+    pub fn new_row(&self) -> &Tuple {
+        &self.new
+    }
 }
 
 /// An updated row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Update {
+    relation: RelationId,
+    old: Option<OldRow>,
+    new: Tuple,
+}
+
+impl Update {
     /// The table.
-    pub relation: RelationId,
+    pub fn relation(&self) -> RelationId {
+        self.relation
+    }
+
     /// The old key or row, when the replica identity provides one and it changed.
-    pub old: Option<OldRow>,
+    pub fn old_row(&self) -> Option<&OldRow> {
+        self.old.as_ref()
+    }
+
     /// The new row.
-    pub new: Tuple,
+    pub fn new_row(&self) -> &Tuple {
+        &self.new
+    }
 }
 
 /// A deleted row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Delete {
+    relation: RelationId,
+    old: OldRow,
+}
+
+impl Delete {
     /// The table.
-    pub relation: RelationId,
+    pub fn relation(&self) -> RelationId {
+        self.relation
+    }
+
     /// The deleted key or row.
-    pub old: OldRow,
+    pub fn old_row(&self) -> &OldRow {
+        &self.old
+    }
 }
 
 /// The old values of an updated or deleted row.
@@ -327,12 +489,26 @@ pub enum OldRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Truncate {
+    relations: Vec<RelationId>,
+    cascade: Cascade,
+    identity: Identity,
+}
+
+impl Truncate {
     /// The tables.
-    pub relations: Vec<RelationId>,
+    pub fn relations(&self) -> &[RelationId] {
+        &self.relations
+    }
+
     /// Whether `CASCADE` was given.
-    pub cascade: Cascade,
+    pub fn cascade(&self) -> Cascade {
+        self.cascade
+    }
+
     /// Whether `RESTART IDENTITY` was given.
-    pub identity: Identity,
+    pub fn identity(&self) -> Identity {
+        self.identity
+    }
 }
 
 /// `TRUNCATE … CASCADE` or `RESTRICT`.
@@ -359,14 +535,32 @@ pub enum Identity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LogicalMessage {
+    transactional: Transactional,
+    lsn: lsn::Lsn,
+    prefix: String,
+    content: Bytes,
+}
+
+impl LogicalMessage {
     /// Whether the message belongs to the surrounding transaction.
-    pub transactional: Transactional,
+    pub fn transactional(&self) -> Transactional {
+        self.transactional
+    }
+
     /// The LSN of the message record.
-    pub lsn: lsn::Lsn,
+    pub fn lsn(&self) -> lsn::Lsn {
+        self.lsn
+    }
+
     /// The prefix given when emitting it.
-    pub prefix: String,
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
     /// The content.
-    pub content: Bytes,
+    pub fn content(&self) -> &[u8] {
+        &self.content
+    }
 }
 
 /// Whether a logical message is part of a transaction.
@@ -381,12 +575,27 @@ pub enum Transactional {
 
 /// The column values of a row, in the order of the [`Relation`]'s columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Tuple(pub Vec<Value>);
+pub struct Tuple(Vec<Value>);
 
 impl Tuple {
     /// The value of column `index`.
     pub fn get(&self, index: usize) -> Option<&Value> {
         self.0.get(index)
+    }
+
+    /// How many columns the row has.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the row has no columns.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The values, in column order.
+    pub fn iter(&self) -> std::slice::Iter<'_, Value> {
+        self.0.iter()
     }
 
     /// The text value of column `index`, or `None` when it is out of range, null, unchanged or binary, or not
@@ -396,6 +605,15 @@ impl Tuple {
             Value::Text(bytes) => str::from_utf8(bytes).ok(),
             Value::Null | Value::UnchangedToast | Value::Binary(_) => None,
         }
+    }
+}
+
+impl<'a> IntoIterator for &'a Tuple {
+    type Item = &'a Value;
+    type IntoIter = std::slice::Iter<'a, Value>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
     }
 }
 
@@ -534,7 +752,7 @@ impl Reader {
     }
 
     fn relation(&mut self) -> Result<Relation, DecodeError> {
-        let id = RelationId(self.u32()?);
+        let id = RelationId::new(self.u32()?);
         let namespace = self.string()?;
         let name = self.string()?;
         let replica_identity = match self.u8()? {
@@ -555,7 +773,7 @@ impl Reader {
                     KeyColumn::NotKey
                 },
                 name: self.string()?,
-                type_id: TypeId(self.u32()?),
+                type_id: TypeId::new(self.u32()?),
                 type_modifier: self.i32()?,
             });
         }

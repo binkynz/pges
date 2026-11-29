@@ -88,7 +88,7 @@ impl Pending {
         self.buffer
             .iter()
             .skip(self.visible)
-            .map(|transaction| i64::from(transaction.xid.0))
+            .map(|transaction| i64::from(transaction.xid.get()))
             .collect()
     }
 
@@ -99,7 +99,7 @@ impl Pending {
             .buffer
             .iter()
             .skip(self.visible)
-            .take_while(|transaction| !running.contains(&i64::from(transaction.xid.0)))
+            .take_while(|transaction| !running.contains(&i64::from(transaction.xid.get())))
             .count();
         self.visible += newly;
         debug_assert!(self.visible <= self.buffer.len());
@@ -120,7 +120,7 @@ impl Pending {
                 if now.saturating_duration_since(invisible.warned) >= VISIBILITY_WARN_EVERY {
                     invisible.warned = now;
                     tracing::warn!(
-                        xid = front.xid.0,
+                        xid = front.xid.get(),
                         waited = ?now.saturating_duration_since(invisible.since),
                         "a decoded transaction is still not visible on the primary; its writer may wait for a synchronous standby"
                     );
@@ -128,7 +128,7 @@ impl Pending {
             }
             _ => {
                 tracing::debug!(
-                    xid = front.xid.0,
+                    xid = front.xid.get(),
                     "waiting for a decoded transaction to become visible on the primary"
                 );
                 self.invisible = Some(Invisible {
@@ -212,7 +212,7 @@ mod tests {
     /// `xid * 1000`.
     fn transaction(xid: u32, commits: usize) -> decoder::Transaction {
         decoder::Transaction {
-            xid: pgoutput::TransactionId(xid),
+            xid: pgoutput::TransactionId::new(xid),
             commits: (0..commits)
                 .map(|n| commit_ref(u64::from(xid) * 1000 + n as u64))
                 .collect(),
