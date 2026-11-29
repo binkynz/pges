@@ -1,7 +1,10 @@
 //! Loading aggregates, with or without snapshots.
 
-use std::{cmp::Ordering, collections::VecDeque, num::NonZeroU16, ops::RangeInclusive};
+use std::{
+    any::TypeId, cmp::Ordering, collections::VecDeque, num::NonZeroU16, ops::RangeInclusive,
+};
 
+use futures_util::future::BoxFuture;
 use uuid::Uuid;
 
 use pges_core::{aggregate, category, commit, event, stream, version};
@@ -17,7 +20,7 @@ impl store::Store {
         &self,
         stream_id: stream::StreamId,
     ) -> Result<Loaded<A>, LoadError> {
-        replayed(self, read::On::Pool, stream_id).await
+        load_replayed(self, read::On::Pool, stream_id).await
     }
 
     /// Loads an aggregate from its snapshot, then replays the events after it.
@@ -38,7 +41,7 @@ impl store::Store {
         &self,
         stream_id: stream::StreamId,
     ) -> Result<Loaded<A>, LoadError> {
-        snapshotted(self, read::On::Pool, stream_id).await
+        load_snapshotted(self, read::On::Pool, stream_id).await
     }
 
     /// Saves a snapshot of a loaded aggregate, unless the stored one is as new. Does nothing for a stream
@@ -173,6 +176,14 @@ pub enum LoadError {
     /// The snapshot the policy asked for could not be saved.
     #[error(transparent)]
     SnapshotSave(SnapshotError),
+    /// The load inside a [`UnitOfWork`](crate::unit_of_work::UnitOfWork) needed to register its event
+    /// types, which takes a second connection from the store's pool, but the pool has a single connection
+    /// and the unit of work holds it. Call [`store::Store::register`] for the type before beginning, or use a
+    /// larger pool.
+    #[error(
+        "registering the event types of category {0} needs a second pooled connection, and the pool has one"
+    )]
+    NoSpareConnection(category::CategoryName),
     /// Retention truncated the stream, so it loads only from its snapshot, and the snapshot is of another
     /// state version: a higher one, or a lower one that [`aggregate::Snapshotted::upcast_snapshot`] did not
     /// upcast.
@@ -187,6 +198,17 @@ pub enum LoadError {
         /// [`aggregate::Snapshotted::SNAPSHOT_VERSION`] of the aggregate loaded.
         current: NonZeroU16,
     },
+}
+
+impl LoadError {
+    /// Whether the error may have left the surrounding transaction aborted.
+    pub(crate) fn aborts_transaction(&self) -> bool {
+        matches!(
+            self,
+            Self::Read(read::ReadError::Database(_))
+                | Self::SnapshotSave(SnapshotError::Database(_))
+        )
+    }
 }
 
 /// A database error reading the stream is a [`LoadError::Read`].
@@ -214,8 +236,53 @@ pub enum SnapshotError {
 /// `snapshots.format` for state encoded as JSON.
 pub(crate) const SNAPSHOT_FORMAT_JSON: i16 = 1;
 
+/// A load's future. Boxed, so that both kinds of load are one [`LoadFn`].
+pub(crate) type Loading<'s, A> = BoxFuture<'s, Result<Loaded<A>, LoadError>>;
+
+/// A kind of load: [`replayed`] or [`snapshotted`].
+pub(crate) type LoadFn<A> =
+    for<'s> fn(&'s store::Store, read::On<'s>, stream::StreamId) -> Loading<'s, A>;
+
+/// Registers `E` for a load. Inside a unit of work it runs before the load marks the unit of work failed:
+/// registration runs on another pooled connection, so its errors leave the transaction as it was. Fails with
+/// [`LoadError::NoSpareConnection`] when that connection cannot be had (see
+/// [`append::PoolLease::lacks_spare_connection`]).
+pub(crate) async fn register<E: event::Event>(
+    store: &store::Store,
+    lease: append::PoolLease,
+) -> Result<(), LoadError> {
+    let key = TypeId::of::<E>();
+    if lease.lacks_spare_connection(store, key, E::CATEGORY, E::TYPES) {
+        return Err(LoadError::NoSpareConnection(E::CATEGORY));
+    }
+
+    store
+        .ensure_registered(key, E::CATEGORY, E::TYPES)
+        .await
+        .map_err(|error| LoadError::Read(error.into()))?;
+
+    Ok(())
+}
+
 /// [`store::Store::load`], reading on `on`.
-pub(crate) async fn replayed<A: aggregate::Aggregate>(
+pub(crate) fn replayed<'s, A: aggregate::Aggregate>(
+    store: &'s store::Store,
+    on: read::On<'s>,
+    stream_id: stream::StreamId,
+) -> Loading<'s, A> {
+    Box::pin(load_replayed(store, on, stream_id))
+}
+
+/// [`store::Store::load_snapshotted`], reading on `on`. On a connection, it saves no snapshot.
+pub(crate) fn snapshotted<'s, A: aggregate::Snapshotted>(
+    store: &'s store::Store,
+    on: read::On<'s>,
+    stream_id: stream::StreamId,
+) -> Loading<'s, A> {
+    Box::pin(load_snapshotted(store, on, stream_id))
+}
+
+async fn load_replayed<A: aggregate::Aggregate>(
     store: &store::Store,
     mut on: read::On<'_>,
     stream_id: stream::StreamId,
@@ -241,8 +308,7 @@ pub(crate) async fn replayed<A: aggregate::Aggregate>(
     Ok(replay(store, &mut on, category, stream_id, start).await?)
 }
 
-/// [`store::Store::load_snapshotted`], reading on `on`.
-pub(crate) async fn snapshotted<A: aggregate::Snapshotted>(
+async fn load_snapshotted<A: aggregate::Snapshotted>(
     store: &store::Store,
     mut on: read::On<'_>,
     stream_id: stream::StreamId,
@@ -264,7 +330,11 @@ pub(crate) async fn snapshotted<A: aggregate::Snapshotted>(
         }
     };
 
-    if let aggregate::SnapshotPolicy::EveryN(n) = A::policy()
+    // A load on a connection, inside a unit of work, saves no snapshot: the save would hold the stream's row
+    // lock (snapshot/live_stream.sql) and the snapshot's row until the transaction ends, and a failed save
+    // would abort the transaction. The append's snapshot_after writes it in the transaction instead.
+    if let read::On::Pool = on
+        && let aggregate::SnapshotPolicy::EveryN(n) = A::policy()
         && (loaded.replayed >= u64::from(n.get()) || origin == Origin::UpcastSnapshot)
     {
         store

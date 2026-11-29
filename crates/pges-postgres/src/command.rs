@@ -32,11 +32,11 @@ use std::{
     pin::Pin,
 };
 
-use futures_util::{StreamExt, TryStreamExt, future::BoxFuture};
+use futures_util::{StreamExt, TryStreamExt};
 
 use pges_core::{aggregate, commit, event, metadata, stream, version};
 
-use crate::{append, load, read, sql::statement, store, unit_of_work};
+use crate::{append, catalog, load, read, sql::statement, store, unit_of_work};
 
 impl store::Store {
     /// Handles a command on one stream: loads the aggregate, calls `decide` with its state, and appends the
@@ -62,10 +62,11 @@ impl store::Store {
 impl<'u> unit_of_work::UnitOfWork<'u> {
     /// Handles a command on one stream inside the transaction. See [`store::Store::handle`].
     ///
-    /// The aggregate is loaded on another pooled connection, so it does not see this transaction's own
-    /// uncommitted appends: a command on a stream the transaction already appended to conflicts on every
-    /// attempt. A conflict leaves the unit of work usable; an error that aborts the transaction fails it, as
-    /// for [`unit_of_work::UnitOfWork::append`].
+    /// The aggregate is loaded in the transaction, as [`unit_of_work::UnitOfWork::load`] does, so the command
+    /// sees the transaction's own appends, and takes no other connection. With
+    /// [`Handle::snapshots`], the load saves no snapshot; the append writes it. A conflict leaves the unit of
+    /// work usable; an error that aborts the transaction, or a command dropped before it completes, fails it,
+    /// as for [`unit_of_work::UnitOfWork::append`].
     pub fn handle<A, F, R>(
         &mut self,
         stream: impl Into<stream::StreamRef>,
@@ -99,7 +100,7 @@ impl<'u> unit_of_work::WrappedUnitOfWork<'u> {
 /// [`unit_of_work::UnitOfWork::handle`] and [`unit_of_work::WrappedUnitOfWork::handle`].
 #[must_use = "a command does nothing until it is awaited"]
 pub struct Handle<'a, A: aggregate::Aggregate, F> {
-    target: Box<dyn Appender<A::Event> + 'a>,
+    target: Box<dyn Target<A::Event> + 'a>,
     stream: stream::StreamRef,
     decide: F,
     loader: Loader<A>,
@@ -136,7 +137,7 @@ impl<'a, A: aggregate::Aggregate, F> Handle<'a, A, F> {
         A: aggregate::Snapshotted,
     {
         self.loader = Loader {
-            load: load_snapshotted::<A>,
+            load: load::snapshotted::<A>,
             snapshot_after: snapshot_after::<A>,
         };
         self
@@ -280,9 +281,16 @@ const DEFAULT_MAX_ATTEMPTS: NonZeroU32 = match NonZeroU32::new(5) {
     None => NonZeroU32::MIN,
 };
 
-/// Where a command appends: the store, or a unit of work's transaction.
-trait Appender<E: event::Event>: Send {
+/// Where a command reads and appends: the store, or a unit of work's transaction.
+trait Target<E: event::Event>: Send {
     fn store(&self) -> &store::Store;
+
+    /// Whether the unit of work holds one of the store's pooled connections.
+    fn lease(&self) -> append::PoolLease;
+
+    /// Where the command reads, and the unit of work's state to restore once a read ends without aborting
+    /// the transaction.
+    fn reading(&mut self) -> (read::On<'_>, unit_of_work::FailedUntilRestored<'_>);
 
     fn append_events<'b>(
         &'b mut self,
@@ -292,9 +300,20 @@ trait Appender<E: event::Event>: Send {
     ) -> append::Append<'b, E>;
 }
 
-impl<E: event::Event> Appender<E> for &store::Store {
+impl<E: event::Event> Target<E> for &store::Store {
     fn store(&self) -> &store::Store {
         self
+    }
+
+    fn lease(&self) -> append::PoolLease {
+        append::PoolLease::Unknown
+    }
+
+    fn reading(&mut self) -> (read::On<'_>, unit_of_work::FailedUntilRestored<'_>) {
+        (
+            read::On::Pool,
+            unit_of_work::FailedUntilRestored::mark(None),
+        )
     }
 
     fn append_events<'b>(
@@ -307,9 +326,17 @@ impl<E: event::Event> Appender<E> for &store::Store {
     }
 }
 
-impl<E: event::Event> Appender<E> for &mut unit_of_work::UnitOfWork<'_> {
+impl<E: event::Event> Target<E> for &mut unit_of_work::UnitOfWork<'_> {
     fn store(&self) -> &store::Store {
         unit_of_work::UnitOfWork::store(self)
+    }
+
+    fn lease(&self) -> append::PoolLease {
+        unit_of_work::UnitOfWork::lease(self)
+    }
+
+    fn reading(&mut self) -> (read::On<'_>, unit_of_work::FailedUntilRestored<'_>) {
+        unit_of_work::UnitOfWork::reading(self)
     }
 
     fn append_events<'b>(
@@ -322,9 +349,17 @@ impl<E: event::Event> Appender<E> for &mut unit_of_work::UnitOfWork<'_> {
     }
 }
 
-impl<E: event::Event> Appender<E> for &mut unit_of_work::WrappedUnitOfWork<'_> {
+impl<E: event::Event> Target<E> for &mut unit_of_work::WrappedUnitOfWork<'_> {
     fn store(&self) -> &store::Store {
         unit_of_work::WrappedUnitOfWork::store(self)
+    }
+
+    fn lease(&self) -> append::PoolLease {
+        unit_of_work::WrappedUnitOfWork::lease(self)
+    }
+
+    fn reading(&mut self) -> (read::On<'_>, unit_of_work::FailedUntilRestored<'_>) {
+        unit_of_work::WrappedUnitOfWork::reading(self)
     }
 
     fn append_events<'b>(
@@ -339,33 +374,13 @@ impl<E: event::Event> Appender<E> for &mut unit_of_work::WrappedUnitOfWork<'_> {
 
 /// How a command loads its aggregate and whether its append writes a snapshot.
 struct Loader<A: aggregate::Aggregate> {
-    load: LoadFn<A>,
+    load: load::LoadFn<A>,
     snapshot_after: SnapshotAfterFn<A>,
 }
-
-type Loading<'s, A> = BoxFuture<'s, Result<load::Loaded<A>, load::LoadError>>;
-
-type LoadFn<A> = for<'s> fn(&'s store::Store, read::On<'s>, stream::StreamId) -> Loading<'s, A>;
 
 type CommandAppend<'b, A> = append::Append<'b, <A as aggregate::Aggregate>::Event>;
 
 type SnapshotAfterFn<A> = for<'b> fn(CommandAppend<'b, A>, &'b A) -> CommandAppend<'b, A>;
-
-fn load_replayed<'s, A: aggregate::Aggregate>(
-    store: &'s store::Store,
-    on: read::On<'s>,
-    stream_id: stream::StreamId,
-) -> Loading<'s, A> {
-    Box::pin(load::replayed::<A>(store, on, stream_id))
-}
-
-fn load_snapshotted<'s, A: aggregate::Snapshotted>(
-    store: &'s store::Store,
-    on: read::On<'s>,
-    stream_id: stream::StreamId,
-) -> Loading<'s, A> {
-    Box::pin(load::snapshotted::<A>(store, on, stream_id))
-}
 
 fn no_snapshot<'b, A: aggregate::Aggregate>(
     append: CommandAppend<'b, A>,
@@ -387,13 +402,13 @@ fn snapshot_after<'b, A: aggregate::Snapshotted>(
 }
 
 impl<'a, A: aggregate::Aggregate, F> Handle<'a, A, F> {
-    fn new(target: Box<dyn Appender<A::Event> + 'a>, stream: stream::StreamRef, decide: F) -> Self {
+    fn new(target: Box<dyn Target<A::Event> + 'a>, stream: stream::StreamRef, decide: F) -> Self {
         Self {
             target,
             stream,
             decide,
             loader: Loader {
-                load: load_replayed::<A>,
+                load: load::replayed::<A>,
                 snapshot_after: no_snapshot::<A>,
             },
             commit_id: None,
@@ -419,15 +434,24 @@ impl<'a, A: aggregate::Aggregate, F> Handle<'a, A, F> {
         let mut attempts = NonZeroU32::MIN;
 
         loop {
-            let loaded = (loader.load)(&store, read::On::Pool, stream.id)
+            load::register::<A::Event>(&store, target.lease())
                 .await
                 .map_err(HandleError::Load)?;
+            let (on, failed) = target.reading();
+            let loaded = (loader.load)(&store, on, stream.id).await;
+            if !loaded
+                .as_ref()
+                .is_err_and(load::LoadError::aborts_transaction)
+            {
+                failed.restore();
+            }
+            let loaded = loaded.map_err(HandleError::Load)?;
             // Commit ids increase within a stream: an id at or below the stream's last one was appended by an
             // earlier run, or never will be.
             if let Some(commit_id) = commit_id
                 && loaded.commit_id().is_some_and(|last| last >= commit_id)
             {
-                return stored(&store, read::On::Pool, stream.id, commit_id).await;
+                return stored(&mut *target, &store, stream.id, commit_id).await;
             }
 
             let events = decide(loaded.state()).map_err(HandleError::Rejected)?;
@@ -452,8 +476,7 @@ impl<'a, A: aggregate::Aggregate, F> Handle<'a, A, F> {
             match (loader.snapshot_after)(append, &state).await {
                 // Another run with the same commit id appended first; its events may differ from these.
                 Ok(result) if result.outcome == append::Outcome::Deduplicated => {
-                    return stored(&store, read::On::Pool, result.stream_id, result.commit_id)
-                        .await;
+                    return stored(&mut *target, &store, result.stream_id, result.commit_id).await;
                 }
                 Ok(result) => return Ok(Handled::Committed { result, events }),
                 Err(source @ append::AppendError::Conflict { .. }) => {
@@ -474,18 +497,38 @@ impl<'a, A: aggregate::Aggregate, F> Handle<'a, A, F> {
     }
 }
 
-/// The stream's commit `commit_id`, with its events, as [`append::Outcome::Deduplicated`]. Fails with
-/// [`append::AppendError::CommitIdOutOfOrder`] when the stream holds no such commit.
+/// The stream's commit `commit_id`, with its events, read where the command reads.
 async fn stored<E: event::Event, R>(
+    target: &mut dyn Target<E>,
     store: &store::Store,
-    mut on: read::On<'_>,
     stream_id: stream::StreamId,
     commit_id: commit::CommitId,
 ) -> Result<Handled<E>, HandleError<R>> {
+    // Before the read marks the unit of work failed: a category reload runs on the pool, outside the
+    // transaction.
     let category = store
         .category(E::CATEGORY)
         .await
         .map_err(|error| HandleError::Append(error.into()))?;
+    let (on, failed) = target.reading();
+
+    let handled = read_stored(store, on, &category, stream_id, commit_id).await;
+    if !handled.as_ref().is_err_and(HandleError::aborts_transaction) {
+        failed.restore();
+    }
+
+    handled
+}
+
+/// The stream's commit `commit_id`, with its events, as [`append::Outcome::Deduplicated`]. Fails with
+/// [`append::AppendError::CommitIdOutOfOrder`] when the stream holds no such commit.
+async fn read_stored<E: event::Event, R>(
+    store: &store::Store,
+    mut on: read::On<'_>,
+    category: &catalog::Category,
+    stream_id: stream::StreamId,
+    commit_id: commit::CommitId,
+) -> Result<Handled<E>, HandleError<R>> {
     let row = store
         .inner
         .sql
@@ -539,6 +582,17 @@ async fn stored<E: event::Event, R>(
         },
         events,
     })
+}
+
+impl<R> HandleError<R> {
+    /// Whether the error may have left the surrounding transaction aborted.
+    fn aborts_transaction(&self) -> bool {
+        match self {
+            Self::Load(error) => error.aborts_transaction(),
+            Self::Append(append::AppendError::Database(_)) => true,
+            _ => false,
+        }
+    }
 }
 
 fn database<R>(error: sqlx::Error) -> HandleError<R> {

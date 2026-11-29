@@ -143,10 +143,6 @@ pub(crate) enum On<'c> {
     Pool,
     /// One connection, such as a unit of work's transaction: the read sees its uncommitted writes and takes
     /// no connection from the pool.
-    #[expect(
-        dead_code,
-        reason = "units of work read on their connection in the next change"
-    )]
     Connection(&'c mut PgConnection),
 }
 

@@ -184,10 +184,7 @@ pub(crate) async fn prepare(
 
     // With a pool of one connection held by the unit of work, registering would wait for the pool's
     // acquire timeout and then fail; fail now instead.
-    if lease == append::PoolLease::Held
-        && store.pool().options().get_max_connections() <= 1
-        && !store.is_registered_locally(events.type_key(), events.category(), events.types())
-    {
+    if lease.lacks_spare_connection(store, events.type_key(), events.category(), events.types()) {
         return Err(append::AppendError::NoSpareConnection(events.category()));
     }
     let category = store

@@ -433,6 +433,96 @@ async fn a_dropped_unit_of_work_leaves_no_transaction_open() -> Result<()> {
     f.finish().await
 }
 
+/// A command in a unit of work on a stream it appended to, on the pool of one connection the unit of work
+/// holds: it reads in the transaction and needs no second connection.
+#[tokio::test]
+async fn a_dropped_command_in_a_unit_of_work_leaves_no_transaction_open() -> Result<()> {
+    let f = Fixture::new().await?;
+    let store = &f.store;
+    let created = [JobEvent::created("a")];
+    let created = &created;
+
+    let (_, result) = cancel::drop_at_every_await(&f.pool, move || async move {
+        let id = stream::StreamId::new_v7();
+        let mut work = store.begin().await?;
+        work.append(id, version::ExpectedVersion::NoStream, created)
+            .await?;
+        work.handle(id, |_: &Job| {
+            Ok::<_, std::convert::Infallible>(vec![JobEvent::assigned()])
+        })
+        .snapshots()
+        .await?;
+        work.commit().await?;
+        anyhow::Ok(())
+    })
+    .await?;
+
+    result?;
+    f.finish().await
+}
+
+/// A load in a unit of work counts as failed until it completes: one dropped while its statement runs may
+/// leave that statement's error unread on the connection. Its commit then rolls back and fails with
+/// `Aborted`; a load that completed leaves the unit of work usable. Both kinds of load, the snapshotted one
+/// reading the snapshot first.
+#[tokio::test]
+async fn a_dropped_load_in_a_unit_of_work_fails_it() -> Result<()> {
+    let f = Fixture::new().await?;
+
+    for kind in [LoadKind::Replayed, LoadKind::Snapshotted] {
+        dropped_loads(&f, kind).await?;
+    }
+    f.finish().await
+}
+
+#[derive(Clone, Copy)]
+enum LoadKind {
+    Replayed,
+    Snapshotted,
+}
+
+async fn dropped_loads(f: &Fixture, kind: LoadKind) -> Result<()> {
+    for polls in 1.. {
+        let id = stream::StreamId::new_v7();
+        let mut work = f.store.begin().await?;
+        work.append(
+            id,
+            version::ExpectedVersion::NoStream,
+            &[JobEvent::created("a")],
+        )
+        .await?;
+        let done = match kind {
+            LoadKind::Replayed => cancel::poll_then_drop(work.load::<Job>(id), polls).await?,
+            LoadKind::Snapshotted => {
+                cancel::poll_then_drop(work.load_snapshotted::<Job>(id), polls).await?
+            }
+        };
+        let committed = work.commit().await;
+
+        let written: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM es.streams WHERE stream_id = $1")
+                .bind(id.as_uuid())
+                .fetch_one(&f.pool)
+                .await?;
+        match done {
+            Some(loaded) => {
+                assert_eq!(loaded?.version(), Some(pges_testing::version(1)));
+                committed?;
+                assert_eq!(written, 1);
+                break;
+            }
+            None => {
+                assert!(
+                    matches!(committed, Err(unit_of_work::TransactionError::Aborted)),
+                    "after {polls} polls: {committed:?}"
+                );
+                assert_eq!(written, 0);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_dropped_snapshot_save_leaves_no_transaction_open() -> Result<()> {
     let f = Fixture::new().await?;

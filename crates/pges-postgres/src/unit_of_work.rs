@@ -2,9 +2,9 @@
 
 use sqlx::{Connection, Executor, PgConnection, Postgres, Transaction};
 
-use pges_core::{event, stream, version};
+use pges_core::{aggregate, event, stream, version};
 
-use crate::{append, error, error::DbResult as _, sql, store};
+use crate::{append, error, error::DbResult as _, load, read, sql, store};
 
 /// One transaction holding appends to several streams and any other writes made through
 /// [`UnitOfWork::conn`]. Nothing is visible to others until [`UnitOfWork::commit`]; dropping it without
@@ -22,19 +22,23 @@ use crate::{append, error, error::DbResult as _, sql, store};
 /// rolls back and fails with [`TransactionError::Aborted`]. PostgreSQL itself would turn that COMMIT into a ROLLBACK and report
 /// success. Conflicts from [`UnitOfWork::append`] write nothing and leave the unit of work usable. An
 /// [`UnitOfWork::append`] dropped before it completes also fails the unit of work: its statement may still
-/// raise, or have written its commit.
+/// raise, or have written its commit. So does a load that fails with a database error or is dropped before
+/// it completes: its statement's error may be left unread on the connection.
 ///
 /// Savepoints on [`UnitOfWork::conn`] (`conn.begin()`) are allowed, but a savepoint begin that fails (on an
 /// aborted transaction) or is dropped before it completes makes sqlx roll back the whole transaction. The
 /// unit of work then fails: later appends with [`append::AppendError::TransactionEnded`] and `commit` with
 /// [`TransactionError::Aborted`]. The caller's own statements after it run in autocommit.
 ///
-/// The first append of an event type the store has not registered yet registers it on a second pooled
-/// connection, committed on its own (see [`store::Store::register`]): the type ids must be committed before a
-/// payload refers to them. A unit of work started by [`store::Store::begin`] on a pool of size 1 cannot get
-/// that connection and fails with [`append::AppendError::NoSpareConnection`]; with a larger pool that is
-/// exhausted, the append waits for the pool's acquire timeout. Call [`store::Store::register`] for every event
-/// type up front to avoid both.
+/// Loads ([`UnitOfWork::load`], [`UnitOfWork::handle`]) read on the transaction's connection, so they see its
+/// own appends.
+///
+/// The first append or load of an event type the store has not registered yet registers it on a second
+/// pooled connection, committed on its own (see [`store::Store::register`]): the type ids must be committed
+/// before a payload refers to them. A unit of work started by [`store::Store::begin`] on a pool of size 1
+/// cannot get that connection and fails with [`append::AppendError::NoSpareConnection`] or
+/// [`load::LoadError::NoSpareConnection`]; with a larger pool that is exhausted, it waits for the pool's
+/// acquire timeout. Call [`store::Store::register`] for every event type up front to avoid both.
 pub struct UnitOfWork<'a> {
     work: Work<'a, Transaction<'static, Postgres>>,
 }
@@ -93,10 +97,36 @@ impl<'a> UnitOfWork<'a> {
         self.work.append_many(entries.into_iter().collect())
     }
 
+    /// Loads an aggregate inside the transaction. See [`store::Store::load`].
+    ///
+    /// The load reads on the transaction's connection, so it sees the transaction's own appends and takes
+    /// no other connection, except to register the event types the first time (see [`UnitOfWork`]). An error
+    /// that aborts the transaction, or a load dropped before it completes, fails the unit of work, as for
+    /// [`UnitOfWork::append`].
+    pub async fn load<A: aggregate::Aggregate>(
+        &mut self,
+        stream_id: stream::StreamId,
+    ) -> Result<load::Loaded<A>, load::LoadError> {
+        self.work.load(stream_id, load::replayed::<A>).await
+    }
+
+    /// Loads an aggregate from its snapshot inside the transaction, as [`UnitOfWork::load`] does. See
+    /// [`store::Store::load_snapshotted`].
+    ///
+    /// It saves no snapshot, whatever the aggregate's policy: write one with the next append
+    /// ([`append::Append::snapshot_after`]), which commits or rolls back with the events it covers.
+    pub async fn load_snapshotted<A: aggregate::Snapshotted>(
+        &mut self,
+        stream_id: stream::StreamId,
+    ) -> Result<load::Loaded<A>, load::LoadError> {
+        self.work.load(stream_id, load::snapshotted::<A>).await
+    }
+
     /// Commits the transaction.
     ///
-    /// Fails with [`TransactionError::Aborted`], after rolling back, if a failed append or a failed statement
-    /// of the caller's aborted the transaction. If that rollback fails too, the error is still `Aborted`.
+    /// Fails with [`TransactionError::Aborted`], after rolling back, if a failed append, load or statement of
+    /// the caller's aborted the transaction, or an append or load was dropped before it completed. If that
+    /// rollback fails too, the error is still `Aborted`.
     pub async fn commit(mut self) -> Result<(), TransactionError> {
         if let Err(error) = self.work.check().await {
             if let TransactionError::Aborted = error {
@@ -121,6 +151,14 @@ impl<'a> UnitOfWork<'a> {
 
     pub(crate) fn store(&self) -> &'a store::Store {
         self.work.store
+    }
+
+    pub(crate) fn lease(&self) -> append::PoolLease {
+        self.work.lease
+    }
+
+    pub(crate) fn reading(&mut self) -> (read::On<'_>, FailedUntilRestored<'_>) {
+        self.work.reading()
     }
 
     pub(crate) async fn begin(store: &'a store::Store) -> Result<Self, TransactionError> {
@@ -149,8 +187,8 @@ impl std::fmt::Debug for UnitOfWork<'_> {
 ///
 /// It has no `commit` or `rollback`: the caller ends its own transaction. Call
 /// [`WrappedUnitOfWork::finish`] before committing it, to learn whether an append aborted it. The other rules
-/// of [`UnitOfWork`] apply; an append that registers an event type waits for a second pooled connection
-/// whatever the pool size.
+/// of [`UnitOfWork`] apply; an append or a load that registers an event type waits for a second pooled
+/// connection whatever the pool size.
 pub struct WrappedUnitOfWork<'a> {
     work: Work<'a, &'a mut PgConnection>,
 }
@@ -184,17 +222,43 @@ impl<'a> WrappedUnitOfWork<'a> {
         self.work.append_many(entries.into_iter().collect())
     }
 
+    /// Loads an aggregate inside the transaction. See [`UnitOfWork::load`].
+    pub async fn load<A: aggregate::Aggregate>(
+        &mut self,
+        stream_id: stream::StreamId,
+    ) -> Result<load::Loaded<A>, load::LoadError> {
+        self.work.load(stream_id, load::replayed::<A>).await
+    }
+
+    /// Loads an aggregate from its snapshot inside the transaction, saving none. See
+    /// [`UnitOfWork::load_snapshotted`].
+    pub async fn load_snapshotted<A: aggregate::Snapshotted>(
+        &mut self,
+        stream_id: stream::StreamId,
+    ) -> Result<load::Loaded<A>, load::LoadError> {
+        self.work.load(stream_id, load::snapshotted::<A>).await
+    }
+
     /// Checks that the transaction is still usable, and gives the connection back to the caller, who commits
     /// or rolls back. Ends nothing itself.
     ///
-    /// Fails with [`TransactionError::Aborted`] if a failed append or a failed statement of the caller's
-    /// aborted the transaction, or a failed or dropped savepoint begin ended it; roll it back then.
+    /// Fails with [`TransactionError::Aborted`] if a failed append, load or statement of the caller's aborted
+    /// the transaction, an append or load was dropped before it completed, or a failed or dropped savepoint
+    /// begin ended it; roll it back then.
     pub async fn finish(mut self) -> Result<(), TransactionError> {
         self.work.check().await
     }
 
     pub(crate) fn store(&self) -> &'a store::Store {
         self.work.store
+    }
+
+    pub(crate) fn lease(&self) -> append::PoolLease {
+        self.work.lease
+    }
+
+    pub(crate) fn reading(&mut self) -> (read::On<'_>, FailedUntilRestored<'_>) {
+        self.work.reading()
     }
 }
 
@@ -208,8 +272,8 @@ impl std::fmt::Debug for WrappedUnitOfWork<'_> {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TransactionError {
-    /// A failed append or a failed statement of the caller's aborted or partly wrote the transaction, an
-    /// append was dropped before it completed, or a failed or dropped savepoint begin ended it; it was
+    /// A failed append, load or statement of the caller's aborted or partly wrote the transaction, an append
+    /// or load was dropped before it completed, or a failed or dropped savepoint begin ended it; it was
     /// rolled back.
     #[error("the unit of work was aborted by a failed statement and rolled back")]
     Aborted,
@@ -314,6 +378,37 @@ impl<C: std::ops::DerefMut<Target = PgConnection>> Work<'_, C> {
         )
     }
 
+    async fn load<A: aggregate::Aggregate>(
+        &mut self,
+        stream_id: stream::StreamId,
+        load: load::LoadFn<A>,
+    ) -> Result<load::Loaded<A>, load::LoadError> {
+        let store = self.store;
+        load::register::<A::Event>(store, self.lease).await?;
+        let (on, failed) = self.reading();
+
+        let loaded = load(store, on, stream_id).await;
+        if !loaded
+            .as_ref()
+            .is_err_and(load::LoadError::aborts_transaction)
+        {
+            failed.restore();
+        }
+
+        loaded
+    }
+
+    /// Where a read runs: on the transaction's connection, with the unit of work failed until the read
+    /// restores it.
+    fn reading(&mut self) -> (read::On<'_>, FailedUntilRestored<'_>) {
+        let (_, conn, state) = self.parts();
+
+        (
+            read::On::Connection(conn),
+            FailedUntilRestored::mark(Some(state)),
+        )
+    }
+
     /// Fails with [`TransactionError::Aborted`] if a statement aborted the transaction or it ended.
     async fn check(&mut self) -> Result<(), TransactionError> {
         self.check_ended();
@@ -360,5 +455,54 @@ impl<C: std::ops::DerefMut<Target = PgConnection>> Work<'_, C> {
             .field("store", &self.store.name())
             .field("state", &self.state)
             .finish_non_exhaustive()
+    }
+}
+
+/// A unit of work's state while an append or a load runs in its transaction: [`State::Failed`] until
+/// [`FailedUntilRestored::restore`] puts back the state it had. One that is dropped, or fails in a way that
+/// leaves the transaction unusable, leaves it failed: a statement dropped while it runs leaves its error, if
+/// it raises one, unread on the connection, and sqlx returns it at the next statement.
+pub(crate) struct FailedUntilRestored<'s> {
+    state: Option<&'s mut State>,
+    before: Option<State>,
+}
+
+impl<'s> FailedUntilRestored<'s> {
+    pub(crate) fn mark(mut state: Option<&'s mut State>) -> Self {
+        let before = state.as_deref().copied();
+        if let Some(state) = state.as_deref_mut() {
+            *state = State::Failed;
+        }
+
+        Self { state, before }
+    }
+
+    pub(crate) fn restore(self) {
+        if let (Some(state), Some(before)) = (self.state, self.before) {
+            *state = before;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_unit_of_work_is_failed_until_its_statement_restores_it() {
+        for before in [State::Open, State::Failed] {
+            let mut state = before;
+            let marked = FailedUntilRestored::mark(Some(&mut state));
+            marked.restore();
+            assert_eq!(state, before);
+
+            let mut state = before;
+            {
+                let _not_restored = FailedUntilRestored::mark(Some(&mut state));
+            }
+            assert_eq!(state, State::Failed);
+        }
+
+        FailedUntilRestored::mark(None).restore();
     }
 }
