@@ -98,7 +98,7 @@ types travel inside the payload frame instead, and subscribers filter after deco
 | `commits` | append path | one row per append, LIST(category) → RANGE(commit_id) | the events |
 | `log` | sequencer | one row per commit, RANGE(last_position) | store order |
 | `pending` | append path, sequencer | queue, outbox stores only | drained by the sequencer |
-| `deleted_commits` | `delete_stream`, retention | one row per deleted commit, key (`category_id`, `commit_id`) | lets the store-wide read tell a deleted commit's log row from corruption; retention forgets the rows whose log rows its horizon covers when it drops a leaf (Partition maintenance, retention step 2) |
+| `deleted_commits` | `delete_stream`, retention | one row per deleted commit, key (`category_id`, `commit_id`) | lets reads tell a deleted commit's log row from corruption; retention forgets the rows whose log rows its horizon covers when it drops a leaf (Partition maintenance, retention step 2) |
 | `snapshots` | append path (`snapshot_after`), `save_snapshot` | latest per stream, HASH(`stream_partitions`) | upserted |
 | `subscriptions` | subscribers | one row per shard (one, shard 0, for an unsharded subscription) | cursor, lease, fence, definition (categories, number of shards), `skip_through` (`Start::Retained`: the greater of the head and the highest horizon at creation; 0 otherwise); rows with `shard >= shards` are retired |
 | `subscription_members` | sharded subscriptions | one row per running instance | liveness, for each instance's fair share of the shards |

@@ -300,7 +300,7 @@ by `Admin::apply_retention(&RetentionConfig)`, run on the same schedule as `Admi
   `Store::delete_stream` deletes the stream's commits and snapshot at once and keeps a `$stream-deleted`
   tombstone commit, so projections purge their rows (`SystemEvent::StreamDeleted` through
   `Batch::system()`; typed decoding skips it). It does not reach replicas' history or backups. It records
-  the deleted commit ids in `deleted_commits`, so store-wide reads skip their log rows. Retention forgets
+  the deleted commit ids in `deleted_commits`, so subscriptions skip their log rows. Retention forgets
   those records when it drops the leaf, once its horizon covers their log rows.
 - Never drop by time alone for a category with live long-lived streams: `Window` refuses a leaf while a
   stream with commits in it had a commit within `keep` (`LiveStreams`).
