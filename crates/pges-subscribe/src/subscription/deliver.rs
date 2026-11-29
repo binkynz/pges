@@ -5,7 +5,7 @@ use sqlx::{
     postgres::{PgDatabaseError, PgSeverity},
 };
 
-use crate::{batch, handler};
+use crate::{batch, handler, sqlstate};
 
 use super::{checkpoint, ctx, lease};
 
@@ -203,10 +203,7 @@ pub(super) fn database(error: sqlx::Error) -> Failure {
 }
 
 pub(crate) fn is_aborted_transaction(error: &sqlx::Error) -> bool {
-    error
-        .as_database_error()
-        .and_then(|error| error.code())
-        .is_some_and(|code| code == "25P02")
+    sqlstate::is(error, sqlstate::IN_FAILED_SQL_TRANSACTION)
 }
 
 /// Whether the server answered the statement with an ERROR: it failed, and in a transaction block the
@@ -220,7 +217,7 @@ pub(super) fn is_refused(error: &sqlx::Error) -> bool {
 }
 
 /// The handler failure for an ERROR the server returned for `run_pg`'s checkpoint or COMMIT, which rolled the
-/// batch back. Transient, so the batch is retried and the [`subscription::RetryPolicy`](crate::subscription::RetryPolicy) still stops a batch
+/// batch back. Transient, so the batch is retried and the [`RetryPolicy`](crate::subscription::RetryPolicy) still stops a batch
 /// that can never commit once its attempts run out: most such errors are not the batch's fault and pass (a
 /// lock or statement timeout behind a lost COMMIT's row lock, a serialization failure, a read-only
 /// transaction during a failover). Fatal for an integrity constraint violation (class 23, such as a deferred
@@ -228,10 +225,10 @@ pub(super) fn is_refused(error: &sqlx::Error) -> bool {
 /// same batch fails the same way on every attempt.
 pub(super) fn refused(error: sqlx::Error) -> handler::HandlerError {
     let error = pges_postgres::error::DbError::from(error);
-    let never_commits = error
+    if error
         .code()
-        .is_some_and(|code| code.starts_with("23") || code.starts_with("22"));
-    if never_commits {
+        .is_some_and(|code| sqlstate::never_commits(&code))
+    {
         handler::HandlerError::Fatal(Box::new(error))
     } else {
         handler::HandlerError::Transient(Box::new(error))
