@@ -5,25 +5,32 @@
 [![ci](https://github.com/binkynz/pges/actions/workflows/ci.yml/badge.svg)](https://github.com/binkynz/pges/actions/workflows/ci.yml)
 
 pges is an event store for Rust on PostgreSQL 18+. Applications append events to streams with optimistic
-concurrency, load aggregates back, and follow categories of events through subscriptions. A sequencer
-orders committed appends into a gap-free log per store, so subscribers keep a plain integer cursor, and a
-projection in the same database sees every event exactly once.
+concurrency and load aggregates back. Subscriptions follow categories of events in one gap-free order per
+store, and a projection in the same database sees every event exactly once.
 
 ## Why
 
-- **Versions as ranges.** One append writes one `commits` row, however many events it holds. The row's
-  stream versions, and the positions of its log entry, are PG18 virtual `int8range` columns. An append is
-  one statement.
-- **Partitioned commits.** `commits` is partitioned by category, then by time (a day or a month per
-  leaf). Each category has its own indexes and vacuum settings, and retention drops whole leaves: per
-  category, keep everything, keep a time window, or keep a window plus snapshots of long-lived streams.
-- **Gap-free positions.** One sequencer per database assigns every store's positions in commit order. A
-  position is never skipped and never reused, also across restarts and failover, so a cursor is an integer
-  and nothing is missed.
-- **No polling on the live path.** The sequencer reads commits from a logical replication slot, or from an
-  outbox woken by `LISTEN/NOTIFY`. Subscribers can be woken by the sequencer: over its gRPC watch, in
-  process or by `NOTIFY`. The poll waker is for setups that have none of these; without a waker, a
-  subscription rechecks the log on a timer.
+- **One row per append.** An append writes one row and runs one statement, however many events it holds.
+- **Retention per category.** Each category keeps everything, a time window, or a window plus snapshots of
+  long-lived streams. Old data goes a whole partition at a time.
+- **Gap-free positions.** Every event in a store gets a position in commit order. No position is skipped or
+  reused, so a subscription's cursor is one integer and nothing is missed.
+- **No polling on the live path.** The sequencer wakes subscribers when new events are logged.
+
+## When to use pges
+
+pges fits when:
+
+- PostgreSQL is already in your stack, and you want events in the same database as your data.
+- Consumers need one gap-free order across streams, and projections into PostgreSQL that apply each event
+  exactly once.
+- Different kinds of data need different retention.
+
+A lighter event-sourcing library, or plain tables, fit better when:
+
+- one service with a few aggregates needs no global log and no subscriptions across services;
+- you do not want to run a sequencer process beside your application;
+- your store is not PostgreSQL.
 
 ## Architecture
 
@@ -39,80 +46,159 @@ writers ──▶ streams + commits           one statement per append (or a uni
                                          run:    at least once, for anything else
 ```
 
-One sequencer leads per database; others stand by. It runs as the `pges-sequencer` binary or inside an
-application. Install the binary with `cargo install pges-sequencer --features bin`.
+[docs/concepts.md](docs/concepts.md) explains each part.
 
 ## Quick start
 
 ```toml
 [dependencies]
-pges = "0.1"   # default features: derive, subscribe, wake-grpc
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }
+pges = "0.2"   # default features: derive, subscribe, wake-grpc
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Define events, open a store (creating and migrating it), append, and load an aggregate:
+The sequencer runs beside your application. The database needs `wal_level = logical`, and the
+sequencer's role needs `REPLICATION`. Install it, create the shared schema and the replication slot, then
+leave it running:
+
+```sh
+cargo install pges-sequencer --features bin
+export PGES_DATABASE_URL=postgres://app@localhost/app
+pges-sequencer migrate
+pges-sequencer bootstrap
+pges-sequencer
+```
+
+One aggregate, one command and one projection:
 
 ```rust,no_run
-use pges::core::{aggregate, event::Event as _, stream, version};
+use std::fmt;
+
+use sqlx::PgConnection;
+
+use pges::core::{aggregate, event::Event as _, stream};
 use pges::postgres::{admin, store};
+use pges::subscribe::{batch, handler, subscription::{self, StoreExt}};
 
-// One enum per category; each variant is one stored event type.
+// One enum per category. Each variant is one event type; `name` is what is stored.
 #[derive(Debug, Clone, PartialEq, pges::Event)]
-#[event(category = "jobs")]
-enum JobEvent {
-    #[event(name = "job.created")]
-    Created { title: String },
-    #[event(name = "job.assigned")]
-    Assigned { assignee: String },
+#[event(category = "accounts")]
+enum AccountEvent {
+    #[event(name = "account.opened")]
+    Opened { owner: String },
+    #[event(name = "account.deposited")]
+    Deposited { amount: u32 },
 }
 
-// An aggregate folds a stream's events into state.
+// The aggregate: state folded from one account's events.
 #[derive(Default)]
-struct Job {
-    assignee: Option<String>,
+struct Account {
+    open: bool,
 }
 
-impl aggregate::Aggregate for Job {
-    type Event = JobEvent;
+impl aggregate::Aggregate for Account {
+    type Event = AccountEvent;
 
-    fn apply(&mut self, event: &JobEvent) {
-        if let JobEvent::Assigned { assignee } = event {
-            self.assignee = Some(assignee.clone());
+    fn apply(&mut self, event: &AccountEvent) {
+        if let AccountEvent::Opened { .. } = event {
+            self.open = true;
         }
+    }
+}
+
+#[derive(Debug)]
+struct ZeroDeposit;
+
+impl fmt::Display for ZeroDeposit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a deposit must be more than zero")
+    }
+}
+
+impl std::error::Error for ZeroDeposit {}
+
+// The command's decision. The first deposit also opens the account.
+fn deposit(account: &Account, owner: &str, amount: u32) -> Result<Vec<AccountEvent>, ZeroDeposit> {
+    if amount == 0 {
+        return Err(ZeroDeposit);
+    }
+
+    let mut events = Vec::new();
+    if !account.open {
+        events.push(AccountEvent::Opened { owner: owner.into() });
+    }
+    events.push(AccountEvent::Deposited { amount });
+    Ok(events)
+}
+
+// The projection. It writes through `tx`, the transaction that also moves its cursor.
+struct Balances;
+
+impl handler::PgHandler for Balances {
+    async fn handle(
+        &mut self,
+        tx: &mut PgConnection,
+        batch: &batch::Batch,
+    ) -> Result<(), handler::HandlerError> {
+        for event in batch.decode::<AccountEvent>() {
+            let event = event?;
+            if let AccountEvent::Deposited { amount } = &event.event {
+                sqlx::query(
+                    "INSERT INTO balances (account_id, balance) VALUES ($1, $2)
+                     ON CONFLICT (account_id) DO UPDATE SET balance = balances.balance + $2",
+                )
+                .bind(event.stream_id.as_uuid())
+                .bind(i64::from(*amount))
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        Ok(())
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool = sqlx::PgPool::connect("postgres://app@localhost/app").await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS balances (account_id uuid PRIMARY KEY, balance int8 NOT NULL)",
+    )
+    .execute(&pool)
+    .await?;
 
-    let mut config = store::StoreConfig::new(pges::core::store_name!("ops_es"));
+    // Open the store, creating it if needed, and register the category.
+    let mut config = store::StoreConfig::new(pges::core::store_name!("bank"));
     config.migrate = store::AutoMigrate::CreateOrMigrate(store::StoreDefinition::default());
     let store = store::Store::open(pool, config).await?;
+    let admin = store.admin();
+    admin
+        .register_category(AccountEvent::CATEGORY, admin::CategoryConfig::default())
+        .await?;
+    // Creates partitions ahead of time. Run it on a schedule too, for example hourly.
+    admin.maintain().await?;
+
+    // The projection sees events once the sequencer has logged them.
+    let balances = store
+        .subscription(pges::subscribe::subscription_name!("balances.v1"))
+        .category::<AccountEvent>()
+        .start(subscription::Start::Beginning)
+        .run_pg(Balances)
+        .spawn();
+
+    // The command: load the account, decide, and append. A conflict loads and decides again.
+    let account = stream::StreamId::new_v7();
     store
-        .admin()
-        .register_category(JobEvent::CATEGORY, admin::CategoryConfig::default())
+        .handle(account, |state: &Account| deposit(state, "ana", 100))
         .await?;
 
-    let job_id = stream::StreamId::new_v7();
-    let created = [JobEvent::Created { title: "Replace brake pads".into() }];
-    store.append(job_id, version::ExpectedVersion::NoStream, &created).await?;
-
-    let job = store.load::<Job>(job_id).await?;
-    if job.state().assignee.is_none() {
-        let assigned = [JobEvent::Assigned { assignee: "ana".into() }];
-        store.append(job_id, job.expected(), &assigned).await?;
-    }
-
+    // ... until the application stops:
+    balances.shutdown().await?;
     Ok(())
 }
 ```
 
-`Admin::maintain` creates partitions ahead of time. Run it on a schedule, for example once an hour, with
-`Admin::apply_retention` for categories that do not keep everything.
-Subscriptions see events once a sequencer has written them to the log; the `pges` crate docs show a
-subscription and an embedded sequencer.
+[`examples/examples/quickstart.rs`](examples/examples/quickstart.rs) runs the same code, with the sequencer
+in the same process.
 
 ## Crates
 
@@ -121,7 +207,7 @@ subscription and an embedded sequencer.
 | [`pges`](crates/pges) | The facade: every crate below as a module. Most applications depend on this alone. |
 | [`pges-core`](crates/pges-core) | Ids, versions, positions, the `Event` and `Aggregate` traits, codecs, the payload frame. No IO. |
 | [`pges-derive`](crates/pges-derive) | `#[derive(Event)]`: stable type names, schema versions, upcasting. |
-| [`pges-postgres`](crates/pges-postgres) | `Store`: appends, reads, aggregate loads, snapshots, units of work; migrations; `Admin`. |
+| [`pges-postgres`](crates/pges-postgres) | `Store`: appends, reads, aggregate loads, snapshots, commands, units of work; migrations; `Admin`. |
 | [`pges-sequencer`](crates/pges-sequencer) | The sequencer, with the logical and outbox sources, as a library and a binary. |
 | [`pges-subscribe`](crates/pges-subscribe) | Subscriptions: `run_pg` (exactly once) and `run` (at least once); wakers; replica reads; backfills. |
 | [`pges-watch-proto`](crates/pges-watch-proto) | The sequencer's gRPC watch service, `pges.watch.v1`: the proto file and generated code. |
@@ -154,9 +240,9 @@ subscription and an embedded sequencer.
 ## Metadata
 
 Each commit carries metadata: a correlation id, a causation id, an actor, a W3C trace context and string
-pairs. Set it once where a request enters with `ambient::scope`; every append inside fills the fields it
+pairs. Set it once where a request enters with `ambient::scope`. Every append inside fills the fields it
 leaves unset from the scope. A handler gives the commits an event causes the event's `follow_up()`: the
-same correlation, the event's commit as the cause, the same trace, and no actor.
+same correlation and trace, the event's commit as the cause, and no actor.
 
 ```rust,no_run
 use pges::core::{metadata, stream, version};
@@ -207,55 +293,46 @@ with:
 cargo run -p pges-examples --example quickstart
 ```
 
-## Running the tests
-
-Tests need PostgreSQL 18 with `wal_level = logical`. They find one by themselves:
-
-1. `PGES_TEST_DATABASE_URL`, if set;
-2. the local cluster from `nix develop -c pg-up`, if it is running;
-3. otherwise a Docker container, `pges-test-pg18`, started on first use and reused.
-
-```sh
-cargo test --workspace --all-features
-```
-
-Each test gets its own database, cloned from a template. [`docs/testing.md`](docs/testing.md) has the detail.
-
 ## Docs
 
-- [`docs/design.md`](docs/design.md): architecture and decisions.
-- [`docs/schema.md`](docs/schema.md): tables and the design of each statement (the SQL lives in each crate's `sql/` directory).
-- [`docs/api.md`](docs/api.md): crates, features and the Rust API.
-- [`docs/testing.md`](docs/testing.md): how the tests run.
+- [docs.rs/pges](https://docs.rs/pges): the API reference.
+- [`docs/concepts.md`](docs/concepts.md): stores, streams, the log, the sequencer, subscriptions, retention,
+  and a glossary.
+- [`docs/operations.md`](docs/operations.md): deploying, PostgreSQL settings, roles, the sequencer binary,
+  scheduled jobs, alerts, runbooks, sizing and upgrading.
+- [`docs/schema.md`](docs/schema.md): tables, naming, migrations and partitions. Each crate's `sql/`
+  directory holds the statements.
+- [`docs/testing.md`](docs/testing.md): running the tests. They need PostgreSQL 18 with
+  `wal_level = logical`, and find or start one by themselves.
+- [`docs/decisions/`](docs/decisions): why pges is built the way it is.
 - [`CHANGELOG.md`](CHANGELOG.md): what each release changed.
 
 ## Stability
 
-pges is pre-1.0. A minor version (0.1 to 0.2) may break the API; a patch version does not. Public enums
-and config structs are `#[non_exhaustive]`, so a new variant or field is not a breaking change.
+pges is pre-1.0. A minor version may break the API; a patch version does not. Public enums and config
+structs are `#[non_exhaustive]`, so a new variant or field is not a breaking change.
 
-The database schema is versioned apart from the crates. Migration 0001 is frozen as released in 0.2.0 (0.1.x
-was a preview, with no upgrade path to 0.2): every later schema change is a new migration that the runner
-applies on top, never an edit of an old one
-([`docs/schema.md`](docs/schema.md), Migrations). Stored payloads, event schema versions and the watch
-protocol have their own rules ([`docs/api.md`](docs/api.md), Versioning).
+The crates are released together, with one version, and depend on each other by exact version. These
+dependencies appear in the API, so their major upgrades are breaking pges releases: sqlx 0.9, uuid 1,
+serde 1, serde_json 1, tokio 1, bytes 1, prost 0.14, tonic 0.14, and opentelemetry 0.33 with `otel`.
 
-These parts are experimental. They are tested, but have seen less use and fewer measurements than the
-rest, and may change more in a minor version:
+The schema, stored payloads and the watch protocol are versioned on their own.
+[Upgrading](docs/operations.md#upgrading) has the rules. 0.1.x databases have no upgrade path to 0.2.
 
-- the gRPC watch, its server (`watch-grpc`, `watch-grpc-tls`) and the gRPC waker (`wake-grpc`,
-  `wake-grpc-tls`), and the `pges.watch.v1` protocol in `pges-watch-proto`;
-- the outbox source (`sequencer-outbox`), the alternative to the logical source for setups without
-  `wal_level = logical`; its appends commit one at a time;
-- sharded subscriptions, replica reads and backfills in `pges-subscribe`;
+These parts are experimental. They are tested, but have seen less use, and may change more in a minor
+version:
+
+- the gRPC watch, its server and waker (`watch-grpc`, `watch-grpc-tls`, `wake-grpc`, `wake-grpc-tls`), and
+  the `pges.watch.v1` protocol;
+- the outbox source (`sequencer-outbox`);
+- sharded subscriptions, replica reads and backfills;
 - W3C trace context (`otel`);
 - `pges-testing`, which follows the needs of pges's own tests.
 
-The append path, stream reads, aggregates, migrations, `Admin` (categories, partitions, retention), the
-sequencer with its logical source, and unsharded subscriptions (`run_pg`, `run`) are the core of 0.1.
+Forwarding events to message brokers is not built yet: [#91](https://github.com/binkynz/pges/issues/91).
 
-**MSRV.** The minimum supported Rust version follows sqlx (currently 1.94); raising it is a
-minor-version change.
+**MSRV.** The minimum supported Rust version follows sqlx, currently 1.94. Raising it is a minor-version
+change.
 
 ## License
 
