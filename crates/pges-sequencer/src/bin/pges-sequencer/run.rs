@@ -1,35 +1,29 @@
 //! The run: the sequencer, until a signal.
 
-use std::num::NonZeroUsize;
 #[cfg(feature = "watch-grpc-tls")]
 use std::path::PathBuf;
+use std::{num::NonZeroUsize, process::ExitCode};
 
 use clap::{ValueEnum, error::ErrorKind};
 
 use pges_core::interval;
 use pges_sequencer::{outbox, sequencer, source, watch};
 
-#[cfg(feature = "watch-notify")]
-use crate::cli::Switch;
 #[cfg(feature = "source-logical")]
-use crate::replication::{Logical, LogicalPlan};
+use crate::replication;
 #[cfg(feature = "watch-grpc")]
-use crate::serve::{GrpcPlan, ListenAddress, listen_address, serve_grpc};
-use crate::{
-    arg::{interval_arg, token_interval},
-    cli::{Database, usage_error},
-    signal::{Signals, exit_on_next_signal, log_shutdown},
-};
+use crate::serve;
+use crate::{arg, cli, signal};
 
 /// Runs the sequencer.
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
     #[command(flatten)]
-    pub(crate) database: Database,
+    pub(crate) database: cli::Database,
 
     #[cfg(feature = "source-logical")]
     #[command(flatten)]
-    pub(crate) logical: Logical,
+    pub(crate) logical: replication::Logical,
 
     /// Where commits come from: `logical` (a replication slot; needs wal_level=logical and a REPLICATION
     /// role) or `outbox` (the pending queues of outbox stores).
@@ -45,41 +39,41 @@ pub(crate) struct Args {
     pub(crate) batch_size: NonZeroUsize,
 
     /// How long a lease lasts without renewal.
-    #[arg(long, env = "PGES_LEASE_TTL", default_value = "10s", value_parser = interval_arg)]
+    #[arg(long, env = "PGES_LEASE_TTL", default_value = "10s", value_parser = arg::interval_arg)]
     pub(crate) lease_ttl: interval::Interval,
 
     /// How often the leader renews its lease; shorter than the lease. Default: half the lease.
-    #[arg(long, env = "PGES_RENEW_INTERVAL", value_parser = interval_arg)]
+    #[arg(long, env = "PGES_RENEW_INTERVAL", value_parser = arg::interval_arg)]
     pub(crate) renew_interval: Option<interval::Interval>,
 
     /// How often a standby tries to take the lease.
-    #[arg(long, env = "PGES_ACQUIRE_INTERVAL", default_value = "1s", value_parser = interval_arg)]
+    #[arg(long, env = "PGES_ACQUIRE_INTERVAL", default_value = "1s", value_parser = arg::interval_arg)]
     pub(crate) acquire_interval: interval::Interval,
 
     /// How often the resume token and the coarse high-water marks are stored; 0s stores them with every
     /// batch.
-    #[arg(long, env = "PGES_TOKEN_INTERVAL", default_value = "1s", value_parser = token_interval)]
+    #[arg(long, env = "PGES_TOKEN_INTERVAL", default_value = "1s", value_parser = arg::token_interval)]
     pub(crate) token_interval: sequencer::TokenInterval,
 
     /// Pause before retrying after an error.
-    #[arg(long, env = "PGES_RETRY_INTERVAL", default_value = "1s", value_parser = interval_arg)]
+    #[arg(long, env = "PGES_RETRY_INTERVAL", default_value = "1s", value_parser = arg::interval_arg)]
     pub(crate) retry_interval: interval::Interval,
 
     /// Outbox source only: how long it waits without a notification before it checks the queues itself, a
     /// fallback for lost notifications. Default: 1s.
-    #[arg(long, env = "PGES_RECHECK_INTERVAL", value_parser = interval_arg)]
+    #[arg(long, env = "PGES_RECHECK_INTERVAL", value_parser = arg::interval_arg)]
     pub(crate) recheck_interval: Option<interval::Interval>,
 
     /// Send NOTIFY pges_<store> after each batch.
     #[cfg(feature = "watch-notify")]
-    #[arg(long, env = "PGES_NOTIFY", value_enum, default_value_t = Switch::On)]
-    pub(crate) notify: Switch,
+    #[arg(long, env = "PGES_NOTIFY", value_enum, default_value_t = cli::Switch::On)]
+    pub(crate) notify: cli::Switch,
 
     /// Serve the gRPC watch (pges.watch.v1.Watch) on this address, for example `0.0.0.0:50051`, or on every
     /// address a host name resolves to, for example `localhost:50051`.
     #[cfg(feature = "watch-grpc")]
-    #[arg(long, env = "PGES_GRPC_LISTEN", value_parser = listen_address)]
-    pub(crate) grpc_listen: Option<ListenAddress>,
+    #[arg(long, env = "PGES_GRPC_LISTEN", value_parser = serve::listen_address)]
+    pub(crate) grpc_listen: Option<serve::ListenAddress>,
 
     /// Most gRPC watch streams open at once; more are refused with RESOURCE_EXHAUSTED. Default: 10000.
     #[cfg(feature = "watch-grpc")]
@@ -119,18 +113,19 @@ pub(crate) struct Args {
 /// A run as the options describe it, checked before anything connects.
 #[derive(Debug)]
 pub(crate) struct Plan {
-    pub(crate) database: Database,
+    pub(crate) database: cli::Database,
     pub(crate) source: SourcePlan,
     pub(crate) sequencer: sequencer::SequencerConfig,
     pub(crate) max_connections: u32,
     #[cfg(feature = "watch-grpc")]
-    pub(crate) grpc: Option<GrpcPlan>,
+    pub(crate) grpc: Option<serve::GrpcPlan>,
 }
 
+/// The source a run reads commits from, as the options describe it.
 #[derive(Debug)]
 pub(crate) enum SourcePlan {
     #[cfg(feature = "source-logical")]
-    Logical(LogicalPlan),
+    Logical(replication::LogicalPlan),
     Outbox(outbox::OutboxConfig),
 }
 
@@ -144,7 +139,7 @@ impl Plan {
             None => sequencer::Lease::new(args.lease_ttl),
             Some(renew) => {
                 sequencer::Lease::with_renew(args.lease_ttl, renew).ok_or_else(|| {
-                    usage_error(
+                    cli::usage_error(
                         ErrorKind::ArgumentConflict,
                         format!(
                             "--renew-interval {:?} must be shorter than --lease-ttl {:?}",
@@ -160,17 +155,17 @@ impl Plan {
             #[cfg(feature = "source-logical")]
             SourceKind::Logical => {
                 if args.recheck_interval.is_some() {
-                    return Err(usage_error(
+                    return Err(cli::usage_error(
                         ErrorKind::ArgumentConflict,
                         "--recheck-interval (PGES_RECHECK_INTERVAL) applies to --source outbox only",
                     ));
                 }
-                SourcePlan::Logical(LogicalPlan::new(&args.logical, failover_env)?)
+                SourcePlan::Logical(replication::LogicalPlan::new(&args.logical, failover_env)?)
             }
             SourceKind::Outbox => {
                 #[cfg(feature = "source-logical")]
                 if args.logical.is_set(failover_env) {
-                    return Err(usage_error(
+                    return Err(cli::usage_error(
                         ErrorKind::ArgumentConflict,
                         "--replication-url, --slot, --failover, --no-failover and their environment \
                          variables (PGES_REPLICATION_URL, PGES_SLOT, PGES_FAILOVER) apply to --source \
@@ -186,7 +181,7 @@ impl Plan {
         };
 
         #[cfg(feature = "watch-grpc")]
-        let grpc = GrpcPlan::new(&args)?;
+        let grpc = serve::GrpcPlan::new(&args)?;
 
         let mut sequencer = sequencer::SequencerConfig::default();
         sequencer.batch_size = args.batch_size;
@@ -198,8 +193,8 @@ impl Plan {
         #[cfg(feature = "watch-notify")]
         {
             sequencer.notify = match args.notify {
-                Switch::On => sequencer::Notify::Enabled,
-                Switch::Off => sequencer::Notify::Disabled,
+                cli::Switch::On => sequencer::Notify::Enabled,
+                cli::Switch::Off => sequencer::Notify::Disabled,
             };
         }
 
@@ -214,6 +209,7 @@ impl Plan {
     }
 }
 
+/// `--source`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum SourceKind {
     /// A logical replication slot.
@@ -232,7 +228,21 @@ impl Default for SourceKind {
     }
 }
 
-pub(crate) async fn run(plan: Plan) -> Result<(), Box<dyn std::error::Error>> {
+/// Runs the sequencer until a signal. Exits 0 once it stopped, or 1 when it stopped on an error or the gRPC
+/// watch server failed; invalid options exit 2 before anything connects.
+pub(crate) async fn run(args: Args, failover_env: Option<&str>) -> ExitCode {
+    let plan = Plan::new(args, failover_env).unwrap_or_else(|error| error.exit());
+
+    match sequence(plan).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(%error, "the sequencer stopped");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn sequence(plan: Plan) -> Result<(), Box<dyn std::error::Error>> {
     let pool = plan.database.pool(plan.max_connections)?;
     let kind = match &plan.source {
         #[cfg(feature = "source-logical")]
@@ -246,12 +256,12 @@ pub(crate) async fn run(plan: Plan) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "watch-grpc")]
     let (server, server_failed) = match plan.grpc {
         Some(grpc) => {
-            let (server, failed) = serve_grpc(sequencer.watch(), grpc).await?;
+            let (server, failed) = serve::start(sequencer.watch(), grpc).await?;
             (Some(server), Some(failed))
         }
         None => (None, None),
     };
-    let mut signals = Signals::listen();
+    let mut signals = signal::Signals::listen();
     #[cfg(feature = "watch-grpc")]
     let stopping = async move {
         let failed = async {
@@ -263,15 +273,15 @@ pub(crate) async fn run(plan: Plan) -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         tokio::select! {
-            signal = signals.recv() => log_shutdown(signal),
+            received = signals.recv() => signal::log_shutdown(received),
             () = failed => tracing::error!("the gRPC watch server stopped; shutting down"),
         }
-        exit_on_next_signal(signals);
+        signal::exit_on_next_signal(signals);
     };
     #[cfg(not(feature = "watch-grpc"))]
     let stopping = async move {
-        log_shutdown(signals.recv().await);
-        exit_on_next_signal(signals);
+        signal::log_shutdown(signals.recv().await);
+        signal::exit_on_next_signal(signals);
     };
 
     tracing::info!(source = ?kind, "starting");
@@ -289,9 +299,9 @@ pub(crate) async fn run(plan: Plan) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-pub(crate) fn source(
+fn source(
     plan: SourcePlan,
-    database: &Database,
+    database: &cli::Database,
     pool: sqlx::PgPool,
 ) -> Result<Box<dyn source::DynSource>, Box<dyn std::error::Error>> {
     #[cfg(not(feature = "source-logical"))]
@@ -305,7 +315,7 @@ pub(crate) fn source(
 }
 
 /// Logs every status change.
-pub(crate) fn log_status(watch: watch::Watch) {
+fn log_status(watch: watch::Watch) {
     let mut status = watch.status();
     tokio::spawn(async move {
         while status.changed().await.is_ok() {
@@ -315,7 +325,7 @@ pub(crate) fn log_status(watch: watch::Watch) {
                 sequencer::Status::Recovering(error) => {
                     tracing::warn!(%error, "recovering");
                 }
-                // main logs the error run() returned.
+                // `run` logs the error `sequence` returned.
                 sequencer::Status::Halted(_) => {}
                 sequencer::Status::Stopped => tracing::info!("run ended"),
                 sequencer::Status::Abandoned => {

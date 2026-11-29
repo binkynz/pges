@@ -4,10 +4,9 @@ use clap::{ValueEnum, error::ErrorKind};
 
 use pges_sequencer::logical;
 
-use crate::cli::{Database, Switch, usage_error};
+use crate::cli;
 
 /// The logical source's replication connection and slot.
-#[cfg(feature = "source-logical")]
 #[derive(Debug, clap::Args)]
 pub(crate) struct Logical {
     /// Logical source only: the replication connection. Default: the database URL.
@@ -31,24 +30,23 @@ pub(crate) struct Logical {
         default_missing_value = "on",
         conflicts_with = "no_failover"
     )]
-    pub(crate) failover: Option<Switch>,
+    pub(crate) failover: Option<cli::Switch>,
 
     /// Logical source only: turn FAILOVER off for the slot: a slot this command creates gets none, and
     /// `bootstrap` also turns it off on an existing slot. Environment: PGES_FAILOVER=off.
-    // An Option<Switch> that only `--no-failover` sets to off, so the struct holds no bool.
+    // An `Option` that only `--no-failover` sets to off, so the struct holds no bool.
     #[arg(long, value_enum, num_args = 0, default_missing_value = "off")]
-    pub(crate) no_failover: Option<Switch>,
+    pub(crate) no_failover: Option<cli::Switch>,
 }
 
-#[cfg(feature = "source-logical")]
 impl Logical {
     /// The source's configuration, with PGES_FAILOVER's value `env`.
-    pub(crate) fn config(&self, env: Option<&str>) -> Result<logical::LogicalConfig, clap::Error> {
+    fn config(&self, env: Option<&str>) -> Result<logical::LogicalConfig, clap::Error> {
         let mut config = logical::LogicalConfig::default();
         config.slot = self.slot.clone();
         config.failover = self
             .failover(env)
-            .map_err(|message| usage_error(ErrorKind::ValueValidation, message))?;
+            .map_err(|message| cli::usage_error(ErrorKind::ValueValidation, message))?;
 
         Ok(config)
     }
@@ -70,17 +68,17 @@ impl Logical {
         let from_env = match env {
             None | Some("") => None,
             Some(value) => Some(
-                Switch::from_str(value, false)
+                cli::Switch::from_str(value, false)
                     .map_err(|_| format!("{FAILOVER_ENV} must be on or off, not {value:?}"))?,
             ),
         };
 
         Ok(match self.failover.or(self.no_failover).or(from_env) {
             None => logical::SlotFailover::Keep,
-            Some(Switch::On) => {
+            Some(cli::Switch::On) => {
                 logical::SlotFailover::Set(pges_replication::connection::Failover::Enabled)
             }
-            Some(Switch::Off) => {
+            Some(cli::Switch::Off) => {
                 logical::SlotFailover::Set(pges_replication::connection::Failover::Disabled)
             }
         })
@@ -88,14 +86,12 @@ impl Logical {
 }
 
 /// The logical source as the options describe it, checked before anything connects.
-#[cfg(feature = "source-logical")]
 #[derive(Debug)]
 pub(crate) struct LogicalPlan {
     pub(crate) replication_url: Option<String>,
     pub(crate) config: logical::LogicalConfig,
 }
 
-#[cfg(feature = "source-logical")]
 impl LogicalPlan {
     pub(crate) fn new(options: &Logical, env: Option<&str>) -> Result<Self, clap::Error> {
         Ok(Self {
@@ -106,7 +102,7 @@ impl LogicalPlan {
 
     pub(crate) fn source(
         self,
-        database: &Database,
+        database: &cli::Database,
         pool: sqlx::PgPool,
     ) -> Result<logical::LogicalSource, Box<dyn std::error::Error>> {
         let url = self
@@ -119,10 +115,10 @@ impl LogicalPlan {
     }
 }
 
-#[cfg(feature = "source-logical")]
+/// The environment variable of `--failover` and `--no-failover`, which this binary reads itself.
 pub(crate) const FAILOVER_ENV: &str = "PGES_FAILOVER";
 
-#[cfg(feature = "source-logical")]
-pub(crate) fn slot_name(text: &str) -> Result<pges_replication::name::SlotName, String> {
+/// `--slot`: a valid replication slot name.
+fn slot_name(text: &str) -> Result<pges_replication::name::SlotName, String> {
     pges_replication::name::SlotName::new(text).map_err(|error| error.to_string())
 }

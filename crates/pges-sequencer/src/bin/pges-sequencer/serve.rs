@@ -9,10 +9,9 @@ use clap::error::ErrorKind;
 use pges_core::non_empty;
 use pges_sequencer::{grpc, watch};
 
-use crate::{cli::usage_error, run::Args};
+use crate::{cli, run};
 
 /// The gRPC watch server's address and settings.
-#[cfg(feature = "watch-grpc")]
 #[derive(Debug)]
 pub(crate) struct GrpcPlan {
     pub(crate) listen: ListenAddress,
@@ -20,14 +19,12 @@ pub(crate) struct GrpcPlan {
 }
 
 /// `--grpc-listen`: a socket address, or a host name and a port, resolved when the server starts.
-#[cfg(feature = "watch-grpc")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ListenAddress(pub(crate) String);
 
-#[cfg(feature = "watch-grpc")]
 impl GrpcPlan {
     /// `None` without `--grpc-listen`; the gRPC options need it.
-    pub(crate) fn new(args: &Args) -> Result<Option<Self>, clap::Error> {
+    pub(crate) fn new(args: &run::Args) -> Result<Option<Self>, clap::Error> {
         let mut config = grpc::WatchConfig::default();
         if let Some(max_streams) = args.grpc_max_streams {
             config.max_streams = max_streams;
@@ -39,14 +36,14 @@ impl GrpcPlan {
 
         let Some(listen) = args.grpc_listen.clone() else {
             if args.grpc_max_streams.is_some() {
-                return Err(usage_error(
+                return Err(cli::usage_error(
                     ErrorKind::MissingRequiredArgument,
                     "--grpc-max-streams needs --grpc-listen",
                 ));
             }
             #[cfg(feature = "watch-grpc-tls")]
             if config.tls.is_some() {
-                return Err(usage_error(
+                return Err(cli::usage_error(
                     ErrorKind::MissingRequiredArgument,
                     "--grpc-tls-cert and --grpc-tls-key need --grpc-listen",
                 ));
@@ -60,20 +57,20 @@ impl GrpcPlan {
 
 /// Reads and checks the TLS files, so a missing or invalid one exits with status 2 before anything connects.
 #[cfg(feature = "watch-grpc-tls")]
-pub(crate) fn server_tls(args: &Args) -> Result<Option<grpc::ServerTls>, clap::Error> {
+fn server_tls(args: &run::Args) -> Result<Option<grpc::ServerTls>, clap::Error> {
     let (Some(cert), Some(key)) = (&args.grpc_tls_cert, &args.grpc_tls_key) else {
         return Ok(None);
     };
     let read = |path: &PathBuf| {
         std::fs::read(path).map_err(|error| {
-            usage_error(
+            cli::usage_error(
                 ErrorKind::Io,
                 format!("cannot read {}: {error}", path.display()),
             )
         })
     };
     let invalid = |error: grpc::TlsError| {
-        usage_error(
+        cli::usage_error(
             ErrorKind::InvalidValue,
             format!("the gRPC watch's TLS files cannot be used: {error}"),
         )
@@ -87,13 +84,11 @@ pub(crate) fn server_tls(args: &Args) -> Result<Option<grpc::ServerTls>, clap::E
 }
 
 /// The gRPC watch server, running on a task.
-#[cfg(feature = "watch-grpc")]
 pub(crate) struct GrpcServer {
-    pub(crate) stop: tokio::sync::oneshot::Sender<()>,
-    pub(crate) task: tokio::task::JoinHandle<Result<(), grpc::ServeError>>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<(), grpc::ServeError>>,
 }
 
-#[cfg(feature = "watch-grpc")]
 impl GrpcServer {
     /// Stops the server once the sequencer has stopped, so open streams have already ended.
     pub(crate) async fn stop(self) -> Result<(), Box<dyn std::error::Error>> {
@@ -105,8 +100,7 @@ impl GrpcServer {
 
 /// Starts serving the gRPC watch on every address `--grpc-listen` resolves to. The receiver resolves when the
 /// server stops on its own.
-#[cfg(feature = "watch-grpc")]
-pub(crate) async fn serve_grpc(
+pub(crate) async fn start(
     watch: watch::Watch,
     plan: GrpcPlan,
 ) -> Result<(GrpcServer, tokio::sync::oneshot::Receiver<()>), Box<dyn std::error::Error>> {
@@ -135,8 +129,7 @@ pub(crate) async fn serve_grpc(
 
 /// Binds every address `listen` resolves to. An address this host does not have (`::1` without IPv6, say)
 /// is skipped with a warning; any other failure, or no address bound, fails.
-#[cfg(feature = "watch-grpc")]
-pub(crate) async fn bind_all(
+async fn bind_all(
     listen: &ListenAddress,
 ) -> Result<non_empty::NonEmpty<tokio::net::TcpListener>, Box<dyn std::error::Error>> {
     let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host(listen.0.as_str())
@@ -164,7 +157,6 @@ pub(crate) async fn bind_all(
 }
 
 /// `0.0.0.0:50051`, `[::1]:50051` or `localhost:50051`: a socket address, or a host name and a port.
-#[cfg(feature = "watch-grpc")]
 pub(crate) fn listen_address(text: &str) -> Result<ListenAddress, String> {
     if text.parse::<SocketAddr>().is_ok() {
         return Ok(ListenAddress(text.to_owned()));
