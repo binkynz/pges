@@ -181,7 +181,7 @@ impl logical::LogicalSource {
                 "could not drop the new replication slot; resequence drops it when run again"
             );
         }
-        let _ = replication.close().await;
+        logical::close(replication).await;
 
         Ok(Found {
             slot,
@@ -198,7 +198,7 @@ impl logical::LogicalSource {
                 .drop_slot(slot, connection::DropWait::NoWait)
                 .await
                 .map_err(logical::transient);
-            let _ = replication.close().await;
+            logical::close(replication).await;
             dropped
         }
         .await;

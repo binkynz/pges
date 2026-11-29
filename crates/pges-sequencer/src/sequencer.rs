@@ -559,7 +559,12 @@ async fn acquire(
         }
     };
     if let Some(reason) = acquired.halted {
-        let _ = lease::release(&mut conn, acquired.fence).await;
+        if let Err(error) = lease::release(&mut conn, acquired.fence).await {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "could not release the lease of a halted sequencer; it expires by itself"
+            );
+        }
         return Err(RunError::Halted(reason));
     }
 
@@ -659,7 +664,13 @@ async fn incompatible(ctx: &Ctx<'_>) -> Option<RunError> {
 /// Gives the lease up, on the term's connection or, if that one failed, on a new one.
 async fn release(ctx: &Ctx<'_>, term: &mut Term) {
     fail_point!("sequencer-release");
-    let _ = lease::end(&mut term.conn, ctx.pool, term.fence, lease::End::Release).await;
+    let released = lease::end(&mut term.conn, ctx.pool, term.fence, lease::End::Release).await;
+    if let Err(error) = released {
+        tracing::warn!(
+            error = &error as &dyn std::error::Error,
+            "could not release the lease; it expires by itself"
+        );
+    }
 }
 
 /// Records the halt under the term's fence, on the term's connection or, if that one failed, on a new one.
@@ -830,8 +841,13 @@ async fn sequence<S: source::Source>(
 
         let kept = match wake {
             Wake::Shutdown => {
-                if leader.is_dirty() {
-                    let _ = persist(source, term, &mut leader).await;
+                if leader.is_dirty()
+                    && let Err(error) = persist(source, term, &mut leader).await
+                {
+                    tracing::warn!(
+                        error = &error as &dyn std::error::Error,
+                        "could not store the token at shutdown; the next leader resumes from the last stored one"
+                    );
                 }
                 return Ok(Ended::Shutdown);
             }
