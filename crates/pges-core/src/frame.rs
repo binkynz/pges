@@ -357,6 +357,17 @@ mod tests {
     }
 
     #[test]
+    fn ten_continuation_bytes_are_out_of_range_not_truncated() {
+        // A varint has at most ten bytes: ten with the continuation bit cannot be cut short.
+        assert!(matches!(
+            decode(Format::V1, &[0xff; 10], 1),
+            Err(FrameError::OutOfRange {
+                field: "metadata_len"
+            })
+        ));
+    }
+
+    #[test]
     fn a_varint_cut_short_is_truncated() {
         assert!(matches!(
             decode(Format::V1, &[0, 1, 0x80], 1),
@@ -370,6 +381,16 @@ mod tests {
             encode(Format::V1, &metadata::Metadata::default(), &[]),
             Err(FrameError::NoEvents)
         ));
+
+        let most = vec![FrameEvent::new(EventTypeId::new(1), v(1), b""); MAX_EVENTS];
+        let payload = encode(Format::V1, &metadata::Metadata::default(), &most).unwrap();
+        assert_eq!(
+            decode(Format::V1, &payload, MAX_EVENTS as u16)
+                .unwrap()
+                .events
+                .len(),
+            MAX_EVENTS
+        );
 
         let many = vec![FrameEvent::new(EventTypeId::new(1), v(1), b""); MAX_EVENTS + 1];
         assert!(matches!(

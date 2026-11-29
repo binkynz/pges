@@ -271,7 +271,9 @@ mod tests {
     #[test]
     fn clear_forgets_everything() {
         let mut pending = Pending::default();
+        assert!(pending.is_empty());
         pending.push(transaction(1, 1));
+        assert!(!pending.is_empty());
         pending.mark_visible(&[]);
         pending.note_invisible(Instant::now());
         pending.clear();

@@ -134,6 +134,7 @@ mod tests {
         assert_eq!(Position::new(i64::MAX.unsigned_abs()), Some(Position::MAX));
         assert_eq!(Position::new(i64::MAX.unsigned_abs() + 1), None);
         assert_eq!(Position::from_i64(-1), None);
+        assert_eq!(Position::from_i64(0), Some(Position::BEGINNING));
         assert_eq!(Position::from_i64(7).map(Position::get), Some(7));
         assert_eq!(Position::MAX.to_i64(), i64::MAX);
         assert_eq!(Position::MAX.checked_add(1), None);
