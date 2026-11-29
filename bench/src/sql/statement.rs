@@ -655,6 +655,26 @@ pub const TRANSACTION_TIMEOUT: template::Statement = template::Statement {
     columns: &[],
 };
 
+pges::postgres::typed_query! {
+    /// Writes the streams rows of the generated commits.
+    pub FILL_RETAINED_STREAMS, mod fill_retained_streams {
+        name: "retention_load/fill_streams",
+        files: [sql_file!("retention_load/fill_streams.sql")],
+        params {},
+        row {},
+    }
+}
+
+pges::postgres::typed_query! {
+    /// The session's role.
+    pub CURRENT_USER, mod current_user {
+        name: "retention_load/current_user",
+        files: [sql_file!("retention_load/current_user.sql")],
+        params {},
+        row { role: String },
+    }
+}
+
 /// Every statement of this crate.
 pub const ALL: &[&template::Statement] = &[
     &ANALYZE,
@@ -717,6 +737,8 @@ pub const ALL: &[&template::Statement] = &[
     &UPSERT_PROJECTION,
     &PROJECTED,
     &TRANSACTION_TIMEOUT,
+    &FILL_RETAINED_STREAMS,
+    &CURRENT_USER,
 ];
 
 /// Every query of this crate with its Rust types, for the registry test.
@@ -758,4 +780,6 @@ pub const TYPED: &[typed::Shape] = &[
     typed::Shape::of::<newest_position::Query>(),
     typed::Shape::of::<upsert_projection::Query>(),
     typed::Shape::of::<projected::Query>(),
+    typed::Shape::of::<fill_retained_streams::Query>(),
+    typed::Shape::of::<current_user::Query>(),
 ];

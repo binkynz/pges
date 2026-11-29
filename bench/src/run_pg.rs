@@ -6,10 +6,11 @@
 //! row of a read-model table, one statement per event, in the batch's transaction.
 //!
 //! - Drain: for each `--batch-sizes`, a new subscription reads the backlog from the beginning into an empty
-//!   read model; its rate is events over the time until its checkpoint reaches the backlog's last position.
+//!   read model; its rate is events over the time from its start, which includes taking its lease, until
+//!   its checkpoint reaches the backlog's last position.
 //!   With `--shards` above 1, a sharded subscription with that many shards and as many instances drains it
-//!   again; it is done when the read model holds every event, and its time includes the instances sharing
-//!   out the shards.
+//!   again, the instances trying to take shards every 50 ms; it is done when the read model holds every
+//!   event, and its time includes the instances sharing out the shards.
 //! - Lag: a subscription of batch size `--lag-batch-size` starts at the log's end. After `--warmup`, writers
 //!   append single events at `--rate` events per second together, open loop, for `--duration`. An event's
 //!   lag is from its append returning to the subscription reporting a checkpoint at or past its position,
@@ -19,6 +20,7 @@
 //! Each run checks the read model holds every event it delivered exactly once.
 
 use std::{
+    collections::HashSet,
     num::NonZeroU32,
     sync::{
         Arc, Mutex, PoisonError, RwLock,
@@ -33,7 +35,7 @@ use sqlx::{Executor as _, PgConnection, PgPool};
 use tokio::{sync::oneshot, time::Instant};
 use uuid::Uuid;
 
-use pges::core::{position, stream, version};
+use pges::core::{interval, position, stream, version};
 use pges::postgres::{append, sql::typed, sql::typed::Query as _, store};
 use pges::replication::config;
 use pges::sequencer::{logical, sequencer, watch};
@@ -202,13 +204,26 @@ async fn measure_with(setup: &Setup, args: &Args, report: &mut report::Report) -
             )
         })?
         .context("the sequencer is gone")?;
+        // As autovacuum would, so no analyze of the backlog starts during a drain.
+        setup
+            .store
+            .pool()
+            .execute(sql::statement::VACUUM_ANALYZE.sql())
+            .await?;
 
         for batch_size in &args.batch_sizes {
             let drained = drain(setup, *batch_size, args).await?;
-            push_drain(report, "drain", *batch_size, &drained, args);
+            push_drain(report, "drain", *batch_size, 1, &drained, args);
             if args.shards > 1 {
                 let drained = drain_sharded(setup, *batch_size, args).await?;
-                push_drain(report, "drain sharded", *batch_size, &drained, args);
+                push_drain(
+                    report,
+                    "drain sharded",
+                    *batch_size,
+                    args.shards,
+                    &drained,
+                    args,
+                );
             }
         }
     }
@@ -264,6 +279,10 @@ const SEQUENCER_CONNECTIONS: u32 = 8;
 /// check adds little to the drain's time; it runs only for the last commits.
 const PROJECTED_POLL: Duration = Duration::from_millis(5);
 
+/// How often a sharded drain's instances try to take shards. The default, a second, would leave most shards
+/// with the first instance for the first seconds of a drain, so it would measure the rebalancing.
+const SHARD_ACQUIRE_INTERVAL: interval::Interval = pges::core::interval!(50 ms);
+
 /// What one drain measured.
 struct Drained {
     events: u64,
@@ -275,11 +294,11 @@ fn push_drain(
     report: &mut report::Report,
     what: &str,
     batch_size: u32,
+    shards: u16,
     drained: &Drained,
     args: &Args,
 ) {
     let rate = measure::per_second(drained.events, drained.elapsed);
-    let shards = if what == "drain" { 1 } else { args.shards };
     report.push(
         json!({
             "bench": "run-pg",
@@ -368,6 +387,7 @@ async fn drain_sharded(setup: &Setup, batch_size: u32, args: &Args) -> Result<Dr
             .start(subscription::Start::Beginning)
             .batch_size(batch_size_of(batch_size)?)
             .sharded(shards)
+            .acquire_interval(SHARD_ACQUIRE_INTERVAL)
             .category::<event::BenchEvent>()
             .waker(waker::inproc::InprocWaker::new(
                 setup.watch.high_water(setup.store.store_id()),
@@ -457,7 +477,7 @@ async fn lag(
             seen: Some(seen.clone()),
         })
         .spawn();
-    record_checkpoints(
+    let recorder = record_checkpoints(
         handle.status_changes(),
         checkpoints.clone(),
         recovering.clone(),
@@ -468,6 +488,8 @@ async fn lag(
         Err(error) => Err(error),
     };
     handle.shutdown().await?;
+    // The recorder ends once the status sender is dropped, after storing the last checkpoint.
+    recorder.await.context("the checkpoint recorder panicked")?;
     let (load, warmed, returned) = measured?;
 
     let (lag, early) = commit_lag(&seen, &checkpoints, &returned)?;
@@ -504,10 +526,15 @@ fn commit_lag(
     let mut early = 0;
     let returned = returned.read().unwrap_or_else(PoisonError::into_inner);
     let checkpoints = checkpoints.lock().unwrap_or_else(PoisonError::into_inner);
+    // A batch the handler saw again, after a retry or a recovery, lists its events twice.
+    let mut counted = HashSet::new();
     for (position, commit_id) in seen.lock().unwrap_or_else(PoisonError::into_inner).iter() {
         let Some(appended) = returned.get(commit_id) else {
             continue;
         };
+        if !counted.insert(*commit_id) {
+            continue;
+        }
         let index = checkpoints.partition_point(|(checkpoint, _)| checkpoint < position);
         let Some((_, committed)) = checkpoints.get(index) else {
             bail!("no checkpoint reached position {position}");
@@ -601,7 +628,7 @@ fn record_checkpoints(
     mut status: tokio::sync::watch::Receiver<subscription::Status>,
     checkpoints: Checkpoints,
     recovering: Arc<AtomicU64>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut last = status.borrow_and_update().position;
         while status.changed().await.is_ok() {
@@ -624,7 +651,7 @@ fn record_checkpoints(
                     .push((position, now));
             }
         }
-    });
+    })
 }
 
 /// Upserts each event's stream row of the read model, in the batch's transaction.
