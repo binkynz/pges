@@ -1,0 +1,35 @@
+error[E0277]: the trait bound `Direct: source::sealed::Sealed` is not satisfied
+ --> tests/ui/dyn_source_is_sealed.rs:6:28
+  |
+6 | impl source::DynSource for Direct {
+  |                            ^^^^^^ unsatisfied trait bound
+  |
+help: the trait `pges_sequencer::source::Source` is not implemented for `Direct`
+ --> tests/ui/dyn_source_is_sealed.rs:4:1
+  |
+4 | struct Direct;
+  | ^^^^^^^^^^^^^
+help: the following other types implement trait `pges_sequencer::source::Source`
+ --> src/source.rs
+  |
+  | impl Source for Box<dyn DynSource> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Box<(dyn DynSource + 'static)>`
+  |
+ ::: src/logical.rs
+  |
+  | impl source::Source for LogicalSource {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `LogicalSource`
+  |
+ ::: src/outbox.rs
+  |
+  | impl source::Source for OutboxSource {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `OutboxSource`
+  = note: required for `Direct` to implement `source::sealed::Sealed`
+note: required by a bound in `DynSource`
+ --> src/source.rs
+  |
+  | pub trait DynSource: Send + sealed::Sealed {
+  |                             ^^^^^^^^^^^^^^ required by this bound in `DynSource`
+  = note: `DynSource` is a "sealed trait", because to implement it you also need to implement `pges_sequencer::source::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+  = help: the following type implements the trait:
+            T

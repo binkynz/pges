@@ -97,7 +97,9 @@ pub trait Source: Send {
 
 /// The object-safe twin of [`Source`], for configuration that picks a source at run time
 /// (`Box<dyn DynSource>`). Every [`Source`] implements it, and `Box<dyn DynSource>` implements [`Source`].
-pub trait DynSource: Send {
+///
+/// Sealed: implement [`Source`] instead, so methods can be added to both without breaking anyone.
+pub trait DynSource: Send + sealed::Sealed {
     /// See [`Source::kind`].
     fn kind(&self) -> SourceKind;
 
@@ -355,6 +357,14 @@ impl From<sqlx::Error> for SourceError {
     fn from(error: sqlx::Error) -> Self {
         Self::Database(error.into())
     }
+}
+
+mod sealed {
+    /// Implemented for every [`Source`](super::Source), so only the blanket impl of
+    /// [`DynSource`](super::DynSource) exists.
+    pub trait Sealed {}
+
+    impl<T: super::Source> Sealed for T {}
 }
 
 /// How long a source's [`Source::close`] waits for its connection to the server to close, before it leaves

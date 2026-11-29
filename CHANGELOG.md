@@ -129,6 +129,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 - The logical source's stored token starts with a format byte (format 1: the byte, then the end LSN,
   big-endian), so a later release can change the format without being misread. A 0.1 token (8 bytes, no
   format byte) fails `open` with `SourceError::Invalid`; there is no upgrade from 0.1.
+- `source::DynSource` and `waker::DynWaker` are sealed. Implement `Source` or `Waker` instead of their
+  object-safe twins (every `Source` is a `DynSource`, every `Waker` a `DynWaker`, as before).
 ### Removed
 
 - The `From<sqlx::Error>` impls of the operation error enums: `AppendError`, `ReadError`, `LoadError`,

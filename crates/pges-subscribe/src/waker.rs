@@ -102,7 +102,9 @@ pub trait Waker: Send {
 
 /// The object-safe twin of [`Waker`], for a waker chosen at run time (`Box<dyn DynWaker>`). Every [`Waker`]
 /// implements it, and `Box<dyn DynWaker>` implements [`Waker`].
-pub trait DynWaker: Send {
+///
+/// Sealed: implement [`Waker`] instead, so methods can be added to both without breaking anyone.
+pub trait DynWaker: Send + sealed::Sealed {
     /// See [`Waker::changed`].
     fn changed<'a>(
         &'a mut self,
@@ -137,6 +139,14 @@ impl Waker for Box<dyn DynWaker> {
     fn store_connections(&self) -> u32 {
         DynWaker::store_connections(&**self)
     }
+}
+
+mod sealed {
+    /// Implemented for every [`Waker`](super::Waker), so only the blanket impl of
+    /// [`DynWaker`](super::DynWaker) exists.
+    pub trait Sealed {}
+
+    impl<T: super::Waker> Sealed for T {}
 }
 
 /// Several wakers as one, at least one: resolves when any of them does.
