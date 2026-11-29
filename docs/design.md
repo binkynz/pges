@@ -2266,6 +2266,9 @@ the halt, 43 recovered, 335 after.
     `SET ROLE`). Trade-off: tries are not fair (a waiter may be overtaken), and a freed lock is noticed up to
     250 ms late; both are irrelevant for migrations and maintenance.
   - `Store::open` migrates with `StoreConfig::migrate_config`; `migrate::run` takes a `MigrateConfig`.
+  - The maintenance key stays an advisory key, a documented limitation (2026-11-29): `Admin` holds
+    it across transactions, which only an advisory lock does, and `pg_locks` shows every held key to every
+    role, so no key is private. Keeping untrusted roles from connecting is the fix (schema.md, Roles).
 - Functions the migrations create pin `search_path = pg_catalog, pg_temp` (2026-11-28; schema.md,
   Migrations). Without it, `pges.check_commit_id` resolved `uuid_extract_version` through its caller's path,
   so a function in `public` could stand in for it and accept ids that are not UUIDv7. The cost is a GUC save

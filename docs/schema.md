@@ -1765,7 +1765,12 @@ key from `hashtext`, in this database):
 
 The migration lock itself is a row of `pges.scopes`, which only roles with `UPDATE` on the table can lock, so
 a role that can only connect cannot block migrations or store creation. No lock wait is unbounded: a squatter
-causes errors that name its pid and login role (`lock::LockTimeout`), never a hang, and never wrong data. (pges-testing also takes key `726637` while it builds a template
+causes errors that name its pid and login role (`lock::LockTimeout`), never a hang, and never wrong data.
+The maintenance key cannot become a lock that only pges's roles can take: `Admin` operations hold it across
+transactions (a partition detach runs outside one), only an advisory lock outlives a transaction, any role
+may take any advisory key, and `pg_locks` shows every held key to every role, so even a secret key would
+not stay secret. A role that can connect can also use up the connections or hold back vacuum with an open
+snapshot. (pges-testing also takes key `726637` while it builds a template
 database; tests only.) Still, keep untrusted roles out of the database: `REVOKE CONNECT ON DATABASE <db> FROM PUBLIC`, grant
 `CONNECT` to the pges roles only, and give pges a database of its own.
 
