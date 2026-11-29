@@ -414,6 +414,10 @@ there is one (`crates/pges-postgres/sql/append/classify.sql`; `$1` stream id, `$
 id). Its `done` column filters on the stream too: without it, a commit id reused on another stream of the same
 category would be reported as a deduplicated retry of this append.
 
+`Store::handle` with a caller's commit id looks the commit up by id when the stream's last commit id is at or
+above it (`crates/pges-postgres/sql/append/stored_commit.sql`; `$1` stream id, `$2` category id, `$3` commit
+id): its `last_version` and `event_count` give the versions to read its events back from.
+
 Before a rerun with a new crate-generated commit id, the crate locks the stream's row until the transaction
 ends (`crates/pges-postgres/sql/append/lock_stream.sql`). `append_many`, in its own transaction, uses
 `crates/pges-postgres/sql/append/try_lock_stream.sql` instead, which does not wait for a lock another

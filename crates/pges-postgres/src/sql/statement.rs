@@ -129,6 +129,23 @@ crate::typed_query! {
 }
 
 crate::typed_query! {
+    /// Finds one commit of a stream by its id.
+    pub STORED_COMMIT, mod stored_commit {
+        name: "append/stored_commit",
+        files: [sql_file!("append/stored_commit.sql")],
+        params {
+            stream_id: Uuid,
+            category_id: i32,
+            commit_id: Uuid,
+        },
+        row {
+            last_version: i64,
+            event_count: i16,
+        },
+    }
+}
+
+crate::typed_query! {
     /// Locks a stream's row.
     pub LOCK_STREAM, mod lock_stream {
         name: "append/lock_stream",
@@ -1532,6 +1549,7 @@ pub const ALL: &[&template::Statement] = &[
     &BEGIN_MANY,
     &PLAN_MODE,
     &CLASSIFY,
+    &STORED_COMMIT,
     &LOCK_STREAM,
     &TRY_LOCK_STREAM,
     &STREAM_LEAVES,
@@ -1644,6 +1662,7 @@ pub const TYPED: &[typed::Shape] = &[
     typed::Shape::of::<append_many_outbox::Query>(),
     typed::Shape::of::<plan_mode::Query>(),
     typed::Shape::of::<classify::Query>(),
+    typed::Shape::of::<stored_commit::Query>(),
     typed::Shape::of::<lock_stream::Query>(),
     typed::Shape::of::<try_lock_stream::Query>(),
     typed::Shape::of::<stream_leaves::Query>(),

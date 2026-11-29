@@ -119,6 +119,10 @@ impl<'a> UnitOfWork<'a> {
         Ok(())
     }
 
+    pub(crate) fn store(&self) -> &'a store::Store {
+        self.work.store
+    }
+
     pub(crate) async fn begin(store: &'a store::Store) -> Result<Self, TransactionError> {
         let tx = store.inner.pool.begin().await.db()?;
 
@@ -151,7 +155,7 @@ pub struct WrappedUnitOfWork<'a> {
     work: Work<'a, &'a mut PgConnection>,
 }
 
-impl WrappedUnitOfWork<'_> {
+impl<'a> WrappedUnitOfWork<'a> {
     /// The transaction's connection, for the caller's own statements.
     ///
     /// If one of them fails, the transaction is aborted and [`WrappedUnitOfWork::finish`] fails with
@@ -187,6 +191,10 @@ impl WrappedUnitOfWork<'_> {
     /// aborted the transaction, or a failed or dropped savepoint begin ended it; roll it back then.
     pub async fn finish(mut self) -> Result<(), TransactionError> {
         self.work.check().await
+    }
+
+    pub(crate) fn store(&self) -> &'a store::Store {
+        self.work.store
     }
 }
 

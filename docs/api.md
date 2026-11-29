@@ -119,7 +119,7 @@ use pges::subscribe::subscription::StoreExt;
 - The workspace and each crate have a `README.md`, compiled as doctests through a hidden
   `#[cfg(doctest)]` item in `lib.rs`. The workspace README is outside every published package, so
   `pges-examples` (not published) includes it, with `pges`'s `derive`. The `pges-sequencer` README builds only with `source-logical`.
-- Runnable code is in `examples/` (`pges-examples`, not published): `quickstart`, `unit_of_work`,
+- Runnable code is in `examples/` (`pges-examples`, not published): `quickstart`, `command`, `unit_of_work`,
   `subscription`, `multi_category`, `sharded`, `backfill`, `sequencer_logical`, `outbox`, `grpc_watch` and
   `metadata` (a request scope, a follow-up from a handler, and otel trace context).
   Run one with `cargo run -p pges-examples --example <name>`.
@@ -420,13 +420,13 @@ pub trait Snapshotted: Aggregate + Serialize + DeserializeOwned {
 `$` name or a duplicate is a compile error under `cargo build` (not `cargo check`). The derive already
 refuses them; the check catches a hand-written impl.
 
-Command handling stays outside the crate. The pattern is `load`, decide, then `append` with
-`loaded.expected()`.
+Commands are handled by `Store::handle` (module `command`, below): `load`, decide, then `append` with
+`loaded.expected()`, again after a version conflict. The same steps by hand work too.
 
 ## Store
 
 ```rust
-use pges_postgres::{admin, append, limit, migrate, retention, store, unit_of_work};
+use pges_postgres::{admin, append, command, limit, migrate, retention, store, unit_of_work};
 
 let mut config = store::StoreConfig::new(pges_core::store_name!("ops_es"));
 config.migrate = store::AutoMigrate::CreateOrMigrate(store::StoreDefinition::default());   // default Disabled
@@ -444,6 +444,13 @@ let res = store
     .snapshot_after(&new_state)                          // Snapshotted only; same transaction
     .await?;                                             // append::AppendResult
 store.save_snapshot(&job).await?;                        // manual snapshot of a Loaded<A>
+let handled = store
+    .handle(id, |job: &Job| job.assign(assignee))       // decide: Result<Vec<JobEvent>, R>; R your error
+    .commit_id(cid)                                      // optional; run again after an unknown outcome
+    .snapshots()                                         // optional, Job: Snapshotted; load_snapshotted
+    .retry(command::RetryPolicy::new(attempts))          // optional; 5 attempts by default
+    .await?;                                             // command::Handled::{Committed, Unchanged}
+uow.handle(id, decide).await?;                           // the same, appending in a unit of work
 store.delete_stream::<JobEvent>(id, version).await?;    // AppendResult of the $stream-deleted commit;
                                                          // impl Into<delete::DeleteExpected>
 
@@ -869,6 +876,7 @@ outcomes are classified after the statement wrote no row.
 | `load::LoadError` | `Read(ReadError)`, `SnapshotDecode`, `SnapshotSave(SnapshotError)`, `SnapshotStateVersion` |
 | `load::SnapshotError` | `Encode`, `UnknownCategory`, `Database` |
 | `unit_of_work::TransactionError` | `Aborted`, `Database` |
+| `command::HandleError<R>` | `Rejected(R)`, `Conflict { stream_id, attempts, source }`, `Load(LoadError)`, `Append(AppendError)` |
 | `migrate::MigrateError` | `SharedSchemaMissing`, `SharedSchemaBehind { database, required }`, `SharedSchemaNotOwned { owner }`, `ChecksumMismatch`, `CrateTooOld`, `OutboxMismatch { store, outbox }`, `Failed`, `LockTimeout(lock::LockTimeout)`, `Database` |
 | `admin::RegisterCategoryError` | `UnsupportedBucket`, `NameTaken { name }`, `KeepTooLong(Duration)`, `Database`, `LockTimeout` |
 | `admin::MaintainError` | `UnsupportedBucket`, `NameTaken { name }`, `Database`, `LockTimeout` |

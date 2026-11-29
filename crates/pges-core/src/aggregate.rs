@@ -8,8 +8,8 @@ use crate::event;
 
 /// State rebuilt by applying a stream's events in version order, starting from `Default`.
 ///
-/// Command handling stays in the application: load the aggregate, decide, then append with the version it
-/// was loaded at.
+/// A command loads the aggregate, decides on its state, then appends with the version it was loaded at.
+/// `pges_postgres::store::Store::handle` does those steps, and retries them after a version conflict.
 pub trait Aggregate: Default + Send + Sync + 'static {
     /// The events this aggregate is built from.
     type Event: event::Event;
