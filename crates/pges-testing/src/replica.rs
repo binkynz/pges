@@ -16,6 +16,13 @@
 //! `pges_standby` as the role `pges_standby`, and synchronises failover slots (`sync_replication_slots`,
 //! `hot_standby_feedback`, `dbname` in `primary_conninfo`). [`Pair::cut_off`] stops its WAL stream while
 //! slot synchronisation goes on, and [`Pair::promote`] promotes it.
+//!
+//! [`Pair::start_synchronous`] starts a production-like pair: `fsync`, `synchronous_commit` and
+//! `full_page_writes` on, and a synchronous standby. The replica streams through the physical slot
+//! `pges_standby` and is the primary's `synchronous_standby_names`; the slot is also its
+//! `synchronized_standby_slots`, so logical decoding sends a commit only once the standby has flushed it.
+//! A writer with `synchronous_commit = remote_apply` then stays invisible on the primary while replay is
+//! paused ([`Pair::pause_replay`]), although its commit is flushed and decoded.
 
 use std::{path::PathBuf, process::Command, time::Duration};
 
@@ -50,11 +57,22 @@ impl Pair {
         Self::start_as(Standby::Failover).await
     }
 
+    /// Starts a production-like primary and a synchronous standby of it (see the [module](self) docs), and
+    /// waits until the primary reports the standby as synchronous.
+    pub async fn start_synchronous() -> Result<Self> {
+        Self::start_as(Standby::Synchronous).await
+    }
+
     async fn start_as(standby: Standby) -> Result<Self> {
-        match Backend::select()? {
-            Backend::Local { .. } => start_local(standby).await,
-            Backend::Docker | Backend::Url(_) => start_docker(standby).await,
+        let pair = match Backend::select()? {
+            Backend::Local { .. } => start_local(standby).await?,
+            Backend::Docker | Backend::Url(_) => start_docker(standby).await?,
+        };
+        if standby == Standby::Synchronous {
+            pair.synchronous().await?;
         }
+
+        Ok(pair)
     }
 
     /// The URL of `database` on the primary.
@@ -166,6 +184,27 @@ impl Pair {
         }
     }
 
+    /// Waits until the primary reports its standby as synchronous.
+    async fn synchronous(&self) -> Result<()> {
+        let mut primary = PgConnection::connect(&self.primary_url("postgres")?).await?;
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let synchronous = sql::statement::synchronous::Query::fixed()
+                    .bind(sql::statement::synchronous::Params {})
+                    .fetch_one(&mut primary)
+                    .await?
+                    .synchronous;
+                if synchronous == Some(true) {
+                    return anyhow::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("waiting for the standby to become synchronous")?
+    }
+
     async fn on_replica(&self, statement: &template::Statement) -> Result<()> {
         let mut replica = PgConnection::connect(&self.replica_url("postgres")?).await?;
         replica.execute(statement.sql()).await?;
@@ -204,6 +243,32 @@ enum Standby {
     ReadOnly,
     /// Taking over: it synchronises failover slots and can be cut off and promoted.
     Failover,
+    /// A production-like pair with a synchronous standby.
+    Synchronous,
+}
+
+impl Standby {
+    /// Whether the replica streams through the physical slot `pges_standby` as the role `pges_standby`.
+    fn uses_slot(self) -> bool {
+        matches!(self, Self::Failover | Self::Synchronous)
+    }
+
+    /// The primary's settings.
+    fn primary_args(self) -> Vec<&'static str> {
+        match self {
+            Self::ReadOnly | Self::Failover => SERVER_ARGS.to_vec(),
+            Self::Synchronous => [PRODUCTION_ARGS, SYNCHRONOUS_PRIMARY_ARGS].concat(),
+        }
+    }
+
+    /// The replica's settings. It needs at least the primary's `max_connections` and `max_wal_senders`.
+    fn replica_args(self) -> Vec<&'static str> {
+        match self {
+            Self::ReadOnly => SERVER_ARGS.to_vec(),
+            Self::Failover => [SERVER_ARGS, FAILOVER_ARGS].concat(),
+            Self::Synchronous => [PRODUCTION_ARGS, SYNCHRONOUS_REPLICA_ARGS].concat(),
+        }
+    }
 }
 
 /// The physical slot and the role of a failover replica, as `replica/create_standby_role.sql` creates it.
@@ -214,6 +279,42 @@ const STANDBY_PASSWORD: &str = "pges_standby";
 const FAILOVER_ARGS: &[&str] = &[
     "-c",
     "sync_replication_slots=on",
+    "-c",
+    "hot_standby_feedback=on",
+];
+
+/// Durable settings, as in production: the shared ones turn these off for speed.
+const PRODUCTION_ARGS: &[&str] = &[
+    "-c",
+    "wal_level=logical",
+    "-c",
+    "max_replication_slots=64",
+    "-c",
+    "max_wal_senders=64",
+    "-c",
+    "max_connections=300",
+    "-c",
+    "fsync=on",
+    "-c",
+    "synchronous_commit=on",
+    "-c",
+    "full_page_writes=on",
+];
+
+/// The replica, by its `cluster_name`, is the synchronous standby, and logical decoding waits for its slot.
+/// Sessions that must not wait for a standby that is not there yet (the setup's `CREATE ROLE`) set
+/// `synchronous_commit = local`.
+const SYNCHRONOUS_PRIMARY_ARGS: &[&str] = &[
+    "-c",
+    "synchronous_standby_names=pges_standby",
+    "-c",
+    "synchronized_standby_slots=pges_standby",
+];
+
+/// The replica's walreceiver reports `cluster_name` as its `application_name`.
+const SYNCHRONOUS_REPLICA_ARGS: &[&str] = &[
+    "-c",
+    "cluster_name=pges_standby",
     "-c",
     "hot_standby_feedback=on",
 ];
@@ -242,15 +343,15 @@ async fn start_docker(standby: Standby) -> Result<Pair> {
     let network = format!("pges-test-replica-{id}");
     let primary_name = format!("pges-test-primary-{id}");
     let mut init = ALLOW_REPLICATION.to_owned();
-    if standby == Standby::Failover {
+    if standby.uses_slot() {
         init.push_str(&format!(
-            "psql -v ON_ERROR_STOP=1 -U postgres -c \"{}\"\n",
+            "PGOPTIONS='-c synchronous_commit=local' psql -v ON_ERROR_STOP=1 -U postgres -c \"{}\"\n",
             sql::statement::CREATE_STANDBY_ROLE.sql()
         ));
     }
     let primary = Postgres::default()
         .with_tag("18")
-        .with_cmd(SERVER_ARGS.iter().copied())
+        .with_cmd(standby.primary_args())
         .with_copy_to(
             "/docker-entrypoint-initdb.d/allow-replication.sh",
             init.into_bytes(),
@@ -261,16 +362,14 @@ async fn start_docker(standby: Standby) -> Result<Pair> {
         .await
         .context("starting the primary container (is Docker running?)")?;
 
-    // The replica needs at least the primary's max_connections and max_wal_senders, so it gets the same
-    // settings. pg_basebackup is retried: the primary's name may take a moment to resolve.
-    let (args, connect) = match standby {
-        Standby::ReadOnly => (SERVER_ARGS.join(" "), "-U postgres".to_owned()),
-        Standby::Failover => (
-            [SERVER_ARGS, FAILOVER_ARGS].concat().join(" "),
-            format!(
-                "-U {STANDBY_ROLE} -d 'dbname=postgres password={STANDBY_PASSWORD}' -C -S {STANDBY_ROLE}"
-            ),
-        ),
+    // pg_basebackup is retried: the primary's name may take a moment to resolve.
+    let args = standby.replica_args().join(" ");
+    let connect = if standby.uses_slot() {
+        format!(
+            "-U {STANDBY_ROLE} -d 'dbname=postgres password={STANDBY_PASSWORD}' -C -S {STANDBY_ROLE}"
+        )
+    } else {
+        "-U postgres".to_owned()
     };
     let script = format!(
         "set -e
@@ -347,27 +446,26 @@ fn start_local_clusters(dir: &std::path::Path, standby: Standby) -> Result<()> {
     let primary = dir.join("primary");
     let replica = dir.join("replica");
     let socket_dir = dir.display().to_string();
-    let options = |port: u16, extra: &[&str]| {
+    let options = |port: u16, args: &[&str]| {
         format!(
-            "-k {socket_dir} -c listen_addresses= -p {port} {} {}",
-            SERVER_ARGS.join(" "),
-            extra.join(" ")
+            "-k {socket_dir} -c listen_addresses= -p {port} {}",
+            args.join(" ")
         )
     };
-    let (replica_args, connect): (&[&str], Vec<String>) = match standby {
-        Standby::ReadOnly => (&[], vec!["-U".to_owned(), "postgres".to_owned()]),
-        Standby::Failover => (
-            FAILOVER_ARGS,
-            vec![
-                "-U".to_owned(),
-                STANDBY_ROLE.to_owned(),
-                "-d".to_owned(),
-                "dbname=postgres".to_owned(),
-                "-C".to_owned(),
-                "-S".to_owned(),
-                STANDBY_ROLE.to_owned(),
-            ],
-        ),
+    let connect: Vec<String> = if standby.uses_slot() {
+        [
+            "-U",
+            STANDBY_ROLE,
+            "-d",
+            "dbname=postgres",
+            "-C",
+            "-S",
+            STANDBY_ROLE,
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    } else {
+        vec!["-U".to_owned(), "postgres".to_owned()]
     };
 
     run(Command::new("initdb").arg("-D").arg(&primary).args([
@@ -383,9 +481,15 @@ fn start_local_clusters(dir: &std::path::Path, standby: Standby) -> Result<()> {
         .arg(&primary)
         .arg("-l")
         .arg(dir.join("primary.log"))
-        .args(["-w", "start", "-o", &options(LOCAL_PRIMARY_PORT, &[])]))?;
-    if standby == Standby::Failover {
+        .args([
+            "-w",
+            "start",
+            "-o",
+            &options(LOCAL_PRIMARY_PORT, &standby.primary_args()),
+        ]))?;
+    if standby.uses_slot() {
         run(Command::new("psql")
+            .env("PGOPTIONS", "-c synchronous_commit=local")
             .args(["-h", &socket_dir, "-p", &LOCAL_PRIMARY_PORT.to_string()])
             .args([
                 "-U",
@@ -413,7 +517,7 @@ fn start_local_clusters(dir: &std::path::Path, standby: Standby) -> Result<()> {
             "-w",
             "start",
             "-o",
-            &options(LOCAL_REPLICA_PORT, replica_args),
+            &options(LOCAL_REPLICA_PORT, &standby.replica_args()),
         ]))
 }
 
