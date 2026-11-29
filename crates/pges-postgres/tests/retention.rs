@@ -1019,6 +1019,54 @@ async fn a_run_interrupted_before_the_drop_is_finished_by_the_next() -> Result<(
     f.finish().await
 }
 
+/// The statements that read a leaf's bound from the catalog can be planned to read it for every partition
+/// in the database before they keep only the category's leaves, for example with a hash join. A log
+/// partition's bound (`TO ('100000000')`) is not a commit id, and must not fail them.
+#[tokio::test]
+async fn leaf_bounds_are_read_under_any_join_plan() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    f.window(7 * DAY).await?;
+    let at = f.id_at(3, 2).await?;
+    f.job(
+        stream::StreamId::new_v7(),
+        version::ExpectedVersion::NoStream,
+        at,
+        JobEvent::created("old"),
+    )
+    .await?;
+    f.sequence().await?;
+    f.db.connect()
+        .await?
+        .execute(sqlx::AssertSqlSafe(format!(
+            "ALTER ROLE CURRENT_USER IN DATABASE {0} SET enable_nestloop = off;
+             ALTER ROLE CURRENT_USER IN DATABASE {0} SET enable_mergejoin = off",
+            f.db.name()
+        )))
+        .await?;
+    let pool = f.db.pool().await?;
+    let admin = admin::Admin::new(pool.clone(), STORE_NAME);
+
+    let mut failed = Vec::new();
+    if let Err(error) = admin.maintain().await {
+        failed.push(format!("maintain: {error:?}"));
+    }
+    if let Err(error) = admin.partition_headroom().await {
+        failed.push(format!("partition_headroom: {error:?}"));
+    }
+    if let Err(error) = admin.freeze_closed_partitions().await {
+        failed.push(format!("freeze_closed_partitions: {error:?}"));
+    }
+    f.limits(MAX_TXN_AGE).await?;
+    match admin.apply_retention(&f.config).await {
+        Ok(report) => assert_eq!(dropped(&report)[0], f.leaf(3).await?.as_str(), "{report:?}"),
+        Err(error) => failed.push(format!("apply_retention: {error:?}")),
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+
+    pool.close().await;
+    f.finish().await
+}
+
 /// The `deleted_commits` rows whose log row is gone. Nothing can match them any more.
 async fn leaked_deleted_commits(pool: &PgPool) -> Result<Vec<Uuid>> {
     Ok(sqlx::query_scalar(

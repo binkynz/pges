@@ -11,7 +11,7 @@ SELECT k.category_id, k.name, k.bucket,
 FROM {store}.categories k
 LEFT JOIN LATERAL (
   SELECT max(uuid_extract_timestamp(
-           substring(pg_get_expr(c.relpartbound, c.oid) FROM 'TO \(''([0-9a-f-]+)''\)')::uuid)) AS upper
+           substring(pg_get_expr(c.relpartbound, c.oid) FROM 'TO \(''([0-9a-f-]{36})''\)')::uuid)) AS upper
   FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
   WHERE i.inhparent = to_regclass('{store}.commits_' || k.name) AND NOT i.inhdetachpending
 ) l ON true
