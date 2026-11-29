@@ -290,8 +290,10 @@ as `deliver_pg` and `unit_of_work::Work` do.
 
 ## Releases and migrations
 
-- **Migration 0001 is frozen from the 0.1.0 release on.** Never edit a released migration (the `0001_init.sql` migrations,
-  shared and store, or the option scripts): every schema change is a new migration (`0002_<name>.sql`) added
+- **Migration 0001 is frozen from the 0.2.0 release on.** 0.1.x was a preview: 0.2.0 replaced its shared
+  0001, and there is no upgrade path from 0.1.x. Until 0.2.0 is tagged, 0001 may still change (update its
+  pinned checksum in `released.rs` with it). From then on, never edit a released migration (the `0001_init.sql`
+  migrations, shared and store, or the option scripts): every schema change is a new migration (`0002_<name>.sql`) added
   to `migrate::SHARED` or `migrate::STORE`, expand/contract, so the previous crate release still works on the
   new schema. An edit fails every existing database with `ChecksumMismatch`, and fails
   `crates/pges-postgres/tests/released.rs`, which pins each released migration's checksum. A new migration's

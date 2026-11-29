@@ -234,8 +234,9 @@ Each test gets its own database, cloned from a template. [`docs/testing.md`](doc
 pges is pre-1.0. A minor version (0.1 to 0.2) may break the API; a patch version does not. Public enums
 and config structs are `#[non_exhaustive]`, so a new variant or field is not a breaking change.
 
-The database schema is versioned apart from the crates. Migration 0001 is frozen as released in 0.1.0: every
-later schema change is a new migration that the runner applies on top, never an edit of an old one
+The database schema is versioned apart from the crates. Migration 0001 is frozen as released in 0.2.0 (0.1.x
+was a preview, with no upgrade path to 0.2): every later schema change is a new migration that the runner
+applies on top, never an edit of an old one
 ([`docs/schema.md`](docs/schema.md), Migrations). Stored payloads, event schema versions and the watch
 protocol have their own rules ([`docs/api.md`](docs/api.md), Versioning).
 

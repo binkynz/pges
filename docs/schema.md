@@ -231,14 +231,16 @@ own statements in `crates/pges-postgres/sql/migrate/`.
   `migrate::crate_too_old` and `migrate::schema_behind` for the error's details and stops with
   `CrateTooOld` or `SchemaBehind`, whether or not the lease was free. The resequence acquire (`lease/acquire_halted.sql`) is not checked; its renewals are,
   including the one just before it writes.
-- **Migration 0001 is frozen from 0.1.0 on.** The shared and store migrations `0001_init.sql`, and
-  `opt_outbox.sql` (outbox migration 1), are never edited again: every schema change after 0.1.0 is a new
+- **Migration 0001 is frozen from 0.2.0 on.** The shared and store migrations `0001_init.sql`, and
+  `opt_outbox.sql` (outbox migration 1), are never edited again: every schema change after 0.2.0 is a new
   migration (`0002_...`, or the next outbox migration), applied by the runner on top of the existing one. An
-  edited migration would fail every existing database with `ChecksumMismatch`. `opt_dcb.sql` is not frozen:
-  no release applies it, and DCB will get its own versioned scope (`<store>.dcb`) when it ships.
-  Before 0.1.0, migrations were edited in place, so a database created by an unreleased
-  build fails with `ChecksumMismatch` and must be recreated. Test templates are keyed by the checksums, so
-  they rebuild on their own.
+  edited migration would fail every existing database with `ChecksumMismatch`; `crates/pges-postgres/tests/released.rs`
+  pins each released checksum. `opt_dcb.sql` is not frozen: no release applies it, and DCB will get its own
+  versioned scope (`<store>.dcb`) when it ships.
+  0.1.x was a preview: 0.2.0 replaced its shared 0001 (`pges.migrations.crate_version`), so a database
+  created by 0.1.x fails with `ChecksumMismatch` for scope `pges` and must be recreated; there is no upgrade
+  path. Unreleased builds edit 0001 in place too, with the same effect. Test templates are keyed by the
+  checksums, so they rebuild on their own.
 - **A migration that alters `subscriptions` waits for every `run_pg` batch.** Each batch's transaction locks
   its subscription's row (Checkpoint (Postgres projections)), which holds a `RowShareLock` on the table for
   the whole batch, however long the handler takes. A later `ALTER TABLE <store>.subscriptions` (most forms
