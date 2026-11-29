@@ -19,6 +19,7 @@ pub(crate) mod cache;
 mod decode;
 mod fetch;
 mod horizon;
+mod invisible;
 mod listed;
 mod plan;
 mod store_wide;
@@ -77,7 +78,7 @@ pub(crate) struct Reader {
     pool: PgPool,
     sql: Arc<sql::Statements>,
     store: store::StoreName,
-    categories: Vec<cache::Watched>,
+    categories: cache::Categories,
     /// The categories a listed reader was given, for [`batch::Batch::decode`]'s check; `None` for the whole
     /// store.
     listed: Option<Arc<[category::CategoryName]>>,
@@ -91,16 +92,7 @@ pub(crate) struct Reader {
     /// not skip events it has not handled; the greater of the head and the highest horizon at creation for
     /// one started at [`subscription::Start::Retained`]; `MAX` for a backfill.
     skip_through: position::Position,
-    /// The wait for a log row's commit that is missing for no known reason.
-    invisible: Option<Invisible>,
-}
-
-/// A wait for the commit of the log row at `position` to become visible.
-#[derive(Debug, Clone, Copy)]
-struct Invisible {
-    position: position::Position,
-    since: Instant,
-    pause: Duration,
+    invisible: invisible::Invisible,
 }
 
 impl Reader {
@@ -120,12 +112,12 @@ impl Reader {
             pool,
             sql,
             store: store.clone(),
-            categories,
+            categories: cache::Categories::new(categories),
             listed,
             reading,
             shard: 0,
             skip_through: position::Position::BEGINNING,
-            invisible: None,
+            invisible: invisible::Invisible::default(),
         }
     }
 
@@ -222,7 +214,7 @@ impl Reader {
         };
         match read {
             Read::Page(page) => {
-                self.invisible = None;
+                self.invisible.visible();
                 Ok(page)
             }
             Read::Wait(position) => {
@@ -233,40 +225,26 @@ impl Reader {
     }
 
     /// The pause before reading again while the commit of the log row at `position` is missing for no known
-    /// reason, from [`INVISIBLE_PAUSE_MIN`] doubling up to [`INVISIBLE_PAUSE_MAX`].
-    /// [`Corrupt`](subscription::SubscribeError::Corrupt) once it has been missing for
-    /// [`INVISIBLE_TIMEOUT`].
+    /// reason, or [`Corrupt`](subscription::SubscribeError::Corrupt) once it has been missing too long.
     fn wait_for(
         &mut self,
         position: position::Position,
     ) -> Result<Duration, subscription::SubscribeError> {
-        let invisible = match &mut self.invisible {
-            Some(invisible) if invisible.position == position => {
-                invisible.pause = (invisible.pause * 2).min(INVISIBLE_PAUSE_MAX);
-                invisible
-            }
-            _ => {
+        match self.invisible.missing(position, Instant::now()) {
+            invisible::Pause::Began(pause) => {
                 tracing::debug!(
                     scope = ?self.reading.scope,
                     position = position.get(),
                     "a log row's commit is not visible yet; reading the page again"
                 );
-                self.invisible.insert(Invisible {
-                    position,
-                    since: Instant::now(),
-                    pause: INVISIBLE_PAUSE_MIN,
-                })
+                Ok(pause)
             }
-        };
-        if invisible.since.elapsed() >= INVISIBLE_TIMEOUT {
-            self.invisible = None;
-            return Err(subscription::SubscribeError::Corrupt {
+            invisible::Pause::Continued(pause) => Ok(pause),
+            invisible::Pause::TimedOut => Err(subscription::SubscribeError::Corrupt {
                 position,
                 reason: "a log row whose commit did not become visible",
-            });
+            }),
         }
-
-        Ok(invisible.pause)
     }
 
     fn empty(
@@ -330,7 +308,9 @@ impl Reader {
             let Some(payload) = data.payload else {
                 continue;
             };
-            let index = self.index_of(row.category_id, row.last_position)?;
+            let index = self
+                .categories
+                .index_of(row.category_id, row.last_position)?;
             let commit = decode::CommitRow {
                 last_position: row.last_position,
                 event_count: row.event_count,
@@ -371,10 +351,3 @@ enum Read {
     /// The commit of the first log row after the cursor, at this position, is missing for no known reason.
     Wait(position::Position),
 }
-
-/// The first and the longest pause before reading a page again while a log row's commit is missing for no
-/// known reason.
-const INVISIBLE_PAUSE_MIN: Duration = Duration::from_millis(1);
-const INVISIBLE_PAUSE_MAX: Duration = Duration::from_millis(50);
-/// How long a log row's commit may stay missing for no known reason before the read fails with `Corrupt`.
-const INVISIBLE_TIMEOUT: Duration = Duration::from_secs(10);

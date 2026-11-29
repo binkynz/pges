@@ -9,7 +9,7 @@ use pges_core::{category, position};
 
 use crate::{read, sql::statement, subscription};
 
-use super::{fetch, plan};
+use super::{fetch, listed, plan};
 
 impl read::Reader {
     /// 1. Read the next `limit` rows of the log after `cursor`, up to `head`, checked against the highest
@@ -64,28 +64,20 @@ impl read::Reader {
         }
 
         let limit = usize::try_from(self.reading.limit).unwrap_or(usize::MAX);
-        let cut = match log.last() {
-            Some(last) if log.len() >= limit => last.last_position,
-            _ => head,
-        };
+        let cut = listed::cut(
+            head,
+            limit,
+            [(log.len(), log.last().map(|row| row.last_position))],
+        );
 
-        let mut by_category: Vec<(category::CategoryId, Vec<Uuid>)> = Vec::new();
-        for row in &log {
-            match by_category
-                .iter_mut()
-                .find(|(id, _)| *id == row.category_id)
-            {
-                Some((_, ids)) => ids.push(row.commit_id),
-                None => by_category.push((row.category_id, vec![row.commit_id])),
-            }
-        }
+        let by_category = by_category(&log);
         self.load_categories(by_category.iter().map(|(id, _)| *id))
             .await?;
 
         let mut fetched: HashMap<(category::CategoryId, Uuid), fetch::CommitData> =
             HashMap::with_capacity(log.len());
         for (id, commit_ids) in &by_category {
-            let index = self.index_of(*id, cut)?;
+            let index = self.categories.index_of(*id, cut)?;
             let data = self
                 .fetch_commits(pool, &self.categories[index].fetch, commit_ids)
                 .await?;
@@ -118,5 +110,55 @@ impl read::Reader {
 
         self.planned(cursor, cut, head, horizon, log, fetched, &deleted, &dropped)
             .await
+    }
+}
+
+/// The commit ids of `log`, grouped by category in the order each category first appears.
+fn by_category(log: &[fetch::LogRow]) -> Vec<(category::CategoryId, Vec<Uuid>)> {
+    let mut by_category: Vec<(category::CategoryId, Vec<Uuid>)> = Vec::new();
+    for row in log {
+        match by_category
+            .iter_mut()
+            .find(|(id, _)| *id == row.category_id)
+        {
+            Some((_, ids)) => ids.push(row.commit_id),
+            None => by_category.push((row.category_id, vec![row.commit_id])),
+        }
+    }
+
+    by_category
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(last: u64, category: i32, commit: u128) -> fetch::LogRow {
+        fetch::LogRow {
+            last_position: position::Position::new(last).unwrap(),
+            commit_id: Uuid::from_u128(commit),
+            category_id: category::CategoryId::new(category),
+            event_count: 1,
+        }
+    }
+
+    #[test]
+    fn commits_are_grouped_by_category_in_order_of_appearance() {
+        let log = [row(1, 7, 1), row(2, 3, 2), row(3, 7, 3), row(4, 5, 4)];
+
+        let grouped = by_category(&log);
+
+        assert_eq!(
+            grouped,
+            [
+                (
+                    category::CategoryId::new(7),
+                    vec![Uuid::from_u128(1), Uuid::from_u128(3)]
+                ),
+                (category::CategoryId::new(3), vec![Uuid::from_u128(2)]),
+                (category::CategoryId::new(5), vec![Uuid::from_u128(4)]),
+            ]
+        );
+        assert!(by_category(&[]).is_empty());
     }
 }
