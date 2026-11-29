@@ -1,6 +1,7 @@
 # pges-bench
 
-Benchmarks for pges. Not published. Results are not kept in this repository.
+Benchmarks for pges. Not published. The results of a [published run](#published-run) are kept in
+`bench/results/<commit>/` and summarised in [docs/benchmarks.md](../docs/benchmarks.md).
 
 ## Running
 
@@ -35,11 +36,14 @@ matter. WAL counters are server-wide, so run on a server nothing else writes to.
 | `read` | The catch-up rate of a subscription over `--events` events, and `load` latency for streams of each of `--lengths` events. |
 | `partitions` | Category and store-wide reads as a category's daily leaves grow (`--leaves`): catch-up rate, planning and execution time, plan-cache memory, relation locks, and lock-manager waits under `--readers`. |
 | `wake` | Commit-to-handler lag for many live subscriptions, woken by the in-process watch or the gRPC watch, while writers append at `--rate`. Also the connections in use and any `Recovering` states. |
+| `sync-replica` | Append latency and sequencer lag with a synchronous standby (`synchronous_standby_names`, `synchronized_standby_slots`, a failover slot) against the same run with it asynchronous. Needs a primary whose standby streams as `pges_standby` through the slot `pges_standby`; it toggles the mode with `ALTER SYSTEM`. `--standby-host` records where the standby runs. |
+| `failover` | The delivery gap while a lease changes hands, with writers appending at `--rate`: two sequencers, or two instances of one subscription (sharded or not, `run_pg` or `run`), the holder stopped cleanly or crashed. Takeover time, the new leader's first logged position, commit-to-delivery lag, and missing and duplicate deliveries. |
 | `scale` | Appends, loads, catch-up, the sequencer and retention in a large, lasting database ([Scale](#scale)). |
 | `command` | `Store::handle` against a plain append at each `--concurrency`: distinct streams, one hot stream (attempts per command, conflicts), and snapshots every 100 events. Throughput and p50/p99/p99.9 latency. |
 | `run-pg` | A `run_pg` projection upserting a row per event: events/s draining `--events` at each of `--batch-sizes` (sharded too with `--shards`), then append-to-commit lag at `--rate`. |
 | `retention-load` | `Admin::apply_retention` dropping old leaves while writers, `load`s and a subscription run: each run's time, and append, load and lag p50/p99/max against a phase without retention. |
 | `server` | Not a measurement: starts or stops [a durable server](#a-durable-server) to benchmark. |
+| `report` | Not a measurement: writes the results of [a published run](#published-run) as `docs/benchmarks.md`. |
 
 Notes on method:
 
@@ -98,7 +102,8 @@ before long runs, or it holds WAL.
 until `pges-bench server stop`. `--name` and `--port` change them. Its data lives in a Docker volume on the
 host's disk. Benchmark it with `--database-url postgres://postgres:postgres@127.0.0.1:54330/postgres`.
 
-- `--replica async` or `--replica sync` adds a streaming hot standby.
+- `--replica async` or `--replica sync` adds a streaming hot standby, `pges_standby`, on the physical slot
+  `pges_standby`. It synchronises failover slots; `sync-replica` runs against either.
 - `pges-bench server settings` lists the settings, with `fsync`, `synchronous_commit` and
   `full_page_writes` on, as in production.
 - `--set name=value` overrides a setting or adds one. Add `--set wal_keep_size=64GB` to read the WAL of a run
@@ -110,3 +115,33 @@ flush latency bounds a single writer's commits per second.
 Numbers are a baseline for one machine and one configuration, to compare changes against. They are not
 targets. `tests/smoke.rs` runs each command for about a second under `cargo test`, so the benchmarks keep
 compiling and working.
+
+## Published run
+
+`bench/run.sh` produces the numbers in [docs/benchmarks.md](../docs/benchmarks.md). Run it as root on a
+dedicated, freshly installed Ubuntu 24.04 machine, from a checkout of the commit to measure:
+
+```sh
+git clone https://github.com/binkynz/pges && cd pges && git checkout <commit>
+bench/run.sh            # everything; bench/run.sh --help lists the options
+```
+
+It installs PostgreSQL 18 from the PGDG repository, build tools and Rust (the toolchain CI pins), builds
+`pges-bench --release`, and configures the main cluster with `pges-bench server settings`, sized for the
+machine's memory (`/etc/postgresql/18/main/conf.d/pges-bench.conf`). The benchmarks connect as the
+`postgres` user over the Unix socket. For `sync-replica` it starts a second cluster on the same machine as
+the synchronous standby, and removes it afterwards. It then runs every command in turn, writes each one's
+JSON lines, exact command and log to `bench/results/<commit>/`, with `machine.txt` and `machine.json`
+describing the machine and the server, and finally runs `pges-bench report` to write `docs/benchmarks.md`.
+
+- A step whose results exist is skipped, so after a failure run it again. `--force` reruns everything.
+- `--quick` is a dry run at tiny sizes into `bench/results/<commit>-quick/`; it leaves `docs/` alone.
+- `PGES_BENCH_COMMANDS` picks the steps, `PGES_BENCH_SCALE_STREAMS` sizes `scale fill` (100M by default),
+  and `PGES_BENCH_ARGS_<STEP>` replaces a step's options.
+- `PGES_BENCH_URL` benchmarks an existing server instead, without installing or configuring anything.
+
+What it does not do: tune the kernel or the file system, put WAL on a disk of its own, or run the standby
+on another machine. `scale` keeps its database `pges_scale`; drop it when done.
+
+Commit the run's `bench/results/<commit>/` (its `.jsonl`, `.cmd` and `machine.*` files; logs are ignored)
+with the regenerated `docs/benchmarks.md`, so every number on the page can be traced to its raw result.
