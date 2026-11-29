@@ -79,6 +79,8 @@ return block.
 
 Types are self-descriptive. If a type needs a comment to explain what it is, rename or restructure it.
 
+- A struct's fields serve one concern. Group the rest into named types, and pass each consumer only the group
+  it uses, not the whole bag.
 - No `bool` fields or parameters: a two-state fact is a two-variant enum (`Outbox::Enabled | Disabled`).
 - No bare `Uuid` or unit-less integers in the API: ids, versions and positions are newtypes (`StreamId`,
   `CommitId`, `Version`, `Position`, `StoreId`, `CategoryId`). Conversion to and from SQL types happens in
