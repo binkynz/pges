@@ -149,6 +149,15 @@ pub(crate) fn constraint(error: &sqlx::Error) -> Option<&str> {
     error.as_database_error().and_then(|e| e.constraint())
 }
 
+/// The detail of a server error, such as the key a unique violation names, if it has one. PostgreSQL leaves
+/// the key out when the role may not read its columns.
+pub(crate) fn detail(error: &sqlx::Error) -> Option<&str> {
+    error
+        .as_database_error()?
+        .try_downcast_ref::<PgDatabaseError>()?
+        .detail()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

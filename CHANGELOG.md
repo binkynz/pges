@@ -72,6 +72,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   commit id, as after a lost connection, and `DbError::outcome_unknown` is true for those errors.
 - A subscription or backfill that reads a commit row with `event_count` 0, or a lease row with a negative
   position, stops with `Corrupt` instead of overflowing or starting from the beginning.
+- `append_many` reports a commit id already in `commits` as `AppendError::DuplicateCommit`, as `append`
+  does, instead of a database error.
 
 
 ## [0.1.0] - 2026-11-28

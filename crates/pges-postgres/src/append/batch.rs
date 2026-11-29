@@ -10,6 +10,7 @@ use pges_core::stream;
 use crate::{
     append,
     append::{classify, prepare, retry, stream_row},
+    error,
     sql::statement,
     store,
 };
@@ -183,7 +184,8 @@ async fn append_many_on(
 }
 
 /// Maps an error from the batch statement. The commit ids of one batch are generated together, so a skew
-/// error applies to all of them; it names the first.
+/// error applies to all of them; it names the first. A duplicate commit id names the entry whose id the
+/// unique violation's key holds; without the key (a role that may not read it) the error stays as it is.
 fn batch_failed(
     prepared: &[prepare::Prepared],
     pending: &[usize],
@@ -194,6 +196,18 @@ fn batch_failed(
     match (classify::StatementError::of(&error), first) {
         (classify::StatementError::CommitIdSkew, Some(commit_id)) => {
             append::AppendError::CommitIdSkew(commit_id)
+        }
+        (classify::StatementError::DuplicateCommit, _) => {
+            let duplicate = error::detail(&error).and_then(|key| {
+                pending
+                    .iter()
+                    .map(|index| prepared[*index].commit_id)
+                    .find(|commit_id| key.contains(&commit_id.to_string()))
+            });
+            match duplicate {
+                Some(commit_id) => append::AppendError::DuplicateCommit(commit_id),
+                None => error.into(),
+            }
         }
         _ => error.into(),
     }
