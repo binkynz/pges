@@ -19,7 +19,10 @@ impl DbError {
             return true;
         }
 
-        matches!(sqlstate(&self.source).as_deref(), Some("40001" | "40P01"))
+        matches!(
+            sqlstate(&self.source).as_deref(),
+            Some(SERIALIZATION_FAILURE | DEADLOCK_DETECTED)
+        )
     }
 
     /// Whether the operation may have taken effect although it failed: the connection ended while it ran.
@@ -80,6 +83,12 @@ impl DbError {
 
 /// SQLSTATE 23514: a row fails a CHECK constraint, or no partition takes it.
 const CHECK_VIOLATION: &str = "23514";
+
+/// SQLSTATE 40001: a serializable transaction conflicted with another and was rolled back.
+const SERIALIZATION_FAILURE: &str = "40001";
+
+/// SQLSTATE 40P01: the server broke a deadlock by rolling this transaction back.
+pub(crate) const DEADLOCK_DETECTED: &str = "40P01";
 
 impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
