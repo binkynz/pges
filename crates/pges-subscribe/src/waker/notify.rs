@@ -1,7 +1,7 @@
 //! Waking from the sequencer's `NOTIFY pges_<store>`: no extra endpoint, one listening connection per
 //! waker.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
 
 use sqlx::{PgPool, postgres::PgListener};
 use tokio::time::Instant;
@@ -55,7 +55,7 @@ pub struct NotifyWaker {
     listener: Option<Listening>,
     seen: Seen,
     recheck: Recheck,
-    backoff: Backoff,
+    backoff: waker::backoff::Backoff,
 }
 
 impl NotifyWaker {
@@ -81,7 +81,7 @@ impl NotifyWaker {
             listener: None,
             seen: Seen::default(),
             recheck: Recheck::NotDue,
-            backoff: Backoff::default(),
+            backoff: waker::backoff::Backoff::default(),
         }
     }
 
@@ -180,12 +180,6 @@ enum PoolKind {
     Separate,
 }
 
-/// The first wait before trying to listen again after a failure.
-const MIN_BACKOFF: Duration = Duration::from_millis(100);
-
-/// The longest wait before trying to listen again; also how long a connection must stay up to reset it.
-const MAX_BACKOFF: Duration = Duration::from_secs(5);
-
 /// An open `LISTEN` connection.
 struct Listening {
     listener: PgListener,
@@ -197,41 +191,6 @@ struct Listening {
 enum Recheck {
     Due,
     NotDue,
-}
-
-/// When the waker may try to listen again.
-#[derive(Debug, Default)]
-struct Backoff {
-    /// Failed attempts and short-lived connections since the last connection that stayed up.
-    failures: u32,
-    retry_at: Option<Instant>,
-}
-
-impl Backoff {
-    fn failed(&mut self, now: Instant) {
-        self.failures = self.failures.saturating_add(1);
-        self.retry_at = Some(now + self.delay());
-    }
-
-    fn connected(&mut self) {
-        self.retry_at = None;
-    }
-
-    fn lost(&mut self, opened: Instant, now: Instant) {
-        if now.saturating_duration_since(opened) >= MAX_BACKOFF {
-            self.failures = 0;
-            self.retry_at = None;
-            return;
-        }
-
-        self.failed(now);
-    }
-
-    fn delay(&self) -> Duration {
-        let doublings = self.failures.saturating_sub(1).min(16);
-
-        MIN_BACKOFF.saturating_mul(1 << doublings).min(MAX_BACKOFF)
-    }
 }
 
 /// The newest positions of the notices received since the last call resolved.
@@ -327,44 +286,6 @@ mod tests {
         // The whole store.
         assert!(waker::has_passed(&high, &known(24, &[])));
         assert!(!waker::has_passed(&high, &known(25, &[])));
-    }
-
-    #[test]
-    fn the_backoff_doubles_up_to_its_cap_and_resets_after_a_lasting_connection() {
-        let now = Instant::now();
-        let mut backoff = Backoff::default();
-
-        let mut delays = Vec::new();
-        for _ in 0..8 {
-            backoff.failed(now);
-            delays.push(backoff.retry_at.unwrap() - now);
-        }
-        let ms = |n| Duration::from_millis(n);
-        assert_eq!(
-            delays,
-            [
-                ms(100),
-                ms(200),
-                ms(400),
-                ms(800),
-                ms(1600),
-                ms(3200),
-                ms(5000),
-                ms(5000)
-            ]
-        );
-
-        backoff.connected();
-        assert_eq!(backoff.retry_at, None);
-        // Lost soon after opening: still failing.
-        backoff.lost(now, now + ms(10));
-        assert_eq!(backoff.retry_at, Some(now + ms(10) + MAX_BACKOFF));
-        // Lost after staying up: reconnect at once, and start over.
-        backoff.connected();
-        backoff.lost(now, now + MAX_BACKOFF);
-        assert_eq!(backoff.retry_at, None);
-        backoff.failed(now);
-        assert_eq!(backoff.retry_at, Some(now + MIN_BACKOFF));
     }
 
     #[test]

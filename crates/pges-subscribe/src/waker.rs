@@ -54,6 +54,8 @@ use futures_util::future::{self, BoxFuture};
 
 use pges_core::{high_water, non_empty};
 
+#[cfg(any(feature = "wake-grpc", feature = "wake-notify"))]
+mod backoff;
 #[cfg(feature = "wake-grpc")]
 pub mod grpc;
 #[cfg(feature = "wake-inproc")]
