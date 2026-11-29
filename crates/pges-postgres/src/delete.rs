@@ -233,6 +233,7 @@ async fn delete_in(
     let locked = store
         .inner
         .sql
+        .append
         .lock_stream
         .bind(statement::lock_stream::Params {
             stream_id: stream_id.as_uuid(),
@@ -252,6 +253,7 @@ async fn delete_in(
     let first_commit_id = store
         .inner
         .sql
+        .delete
         .mark_deleted
         .bind(statement::mark_deleted::Params {
             stream_id: stream_id.as_uuid(),
@@ -262,7 +264,8 @@ async fn delete_in(
     store
         .inner
         .sql
-        .delete_commits
+        .delete
+        .commits
         .bind(statement::delete_commits::Params {
             stream_id: stream_id.as_uuid(),
             category_id: prepared.category_id().get(),
@@ -274,7 +277,8 @@ async fn delete_in(
     store
         .inner
         .sql
-        .delete_snapshot
+        .delete
+        .snapshot
         .bind(statement::delete_snapshot::Params {
             stream_id: stream_id.as_uuid(),
         })

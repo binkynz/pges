@@ -37,6 +37,7 @@ impl admin::Admin {
         let mut conn = self.session().await?;
         let updated = self
             .sql()
+            .retention
             .set_category_retention
             .bind(statement::set_category_retention::Params {
                 name: name.as_str(),
@@ -656,6 +657,7 @@ async fn apply_retention(
     let margins = Margins { skew, txn_age };
     let rows = admin
         .sql()
+        .retention
         .retention_categories
         .bind(statement::retention_categories::Params {})
         .fetch_all(&mut *conn)
@@ -879,6 +881,7 @@ async fn retire_leaf(
     if let Some(next) = scan.next_scan_from {
         admin
             .sql()
+            .retention
             .raise_scan_from
             .bind(statement::raise_scan_from::Params {
                 category_id: category.id.get(),
@@ -953,6 +956,7 @@ async fn raise_horizon(
     }
     let raised = admin
         .sql()
+        .retention
         .raise_horizon
         .bind(statement::raise_horizon::Params {
             category_id: category_id.get(),
@@ -988,6 +992,7 @@ async fn forget_deleted(
 ) -> Result<(), sqlx::Error> {
     admin
         .sql()
+        .retention
         .forget_deleted
         .bind(statement::forget_deleted::Params {
             category_id: category_id.get(),
@@ -1050,6 +1055,7 @@ async fn scan_log_in_snapshot(
     let category_id = category.id;
     let row = admin
         .sql()
+        .retention
         .resequenced
         .bind(statement::resequenced::Params {
             category_id: category_id.get(),
@@ -1062,6 +1068,7 @@ async fn scan_log_in_snapshot(
     };
     let stop = admin
         .sql()
+        .retention
         .scan_stop
         .bind(statement::scan_stop::Params {
             category_id: category_id.get(),
@@ -1155,6 +1162,7 @@ async fn horizon_of(
 ) -> Result<statement::horizon::Row, sqlx::Error> {
     admin
         .sql()
+        .retention
         .horizon
         .bind(statement::horizon::Params {
             category_id: category_id.get(),
@@ -1369,6 +1377,7 @@ async fn prune_log(
 ) -> Result<PrunedLog, PruneLogError> {
     let row = admin
         .sql()
+        .retention
         .prune_category
         .bind(statement::prune_category::Params {
             name: name.as_str(),

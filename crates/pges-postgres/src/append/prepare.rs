@@ -115,12 +115,17 @@ pub(crate) struct Prepared {
     pub(super) key: Option<Arc<str>>,
     pub(super) category: catalog::Category,
     pub(super) expected: version::ExpectedVersion,
-    pub(super) event_count: i16,
-    pub(super) payload: Vec<u8>,
-    pub(super) format: frame::Format,
+    pub(super) events: Encoded,
     pub(super) commit_id: commit::CommitId,
     pub(super) origin: CommitIdOrigin,
     pub(super) retries: retry::Retries,
+}
+
+/// A commit's events, encoded as one frame.
+pub(super) struct Encoded {
+    pub(super) event_count: i16,
+    pub(super) payload: Vec<u8>,
+    pub(super) format: frame::Format,
 }
 
 impl Prepared {
@@ -154,7 +159,7 @@ impl Prepared {
         append::AppendResult {
             stream_id: self.stream_id,
             commit_id: self.commit_id,
-            versions: versions(last_version, self.event_count),
+            versions: versions(last_version, self.events.event_count),
             outcome,
         }
     }
@@ -200,9 +205,11 @@ pub(crate) async fn prepare(
         key: stream.key,
         category,
         expected,
-        event_count,
-        payload,
-        format,
+        events: Encoded {
+            event_count,
+            payload,
+            format,
+        },
         commit_id,
         origin,
         retries: retry::Retries::NONE,
@@ -279,9 +286,11 @@ pub(super) fn prepared(expected: version::ExpectedVersion, origin: CommitIdOrigi
             types: Arc::default(),
         },
         expected,
-        event_count: 1,
-        payload: Vec::new(),
-        format: frame::Format::LATEST,
+        events: Encoded {
+            event_count: 1,
+            payload: Vec::new(),
+            format: frame::Format::LATEST,
+        },
         commit_id: commit::CommitId::generate(),
         origin,
         retries: retry::Retries::NONE,

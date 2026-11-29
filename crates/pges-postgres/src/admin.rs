@@ -624,6 +624,7 @@ async fn register_in_transaction(
     };
     admin
         .sql()
+        .categories
         .insert_category
         .bind(statement::insert_category::Params {
             name: name.as_str(),
@@ -635,6 +636,7 @@ async fn register_in_transaction(
         .await?;
     let row = admin
         .sql()
+        .categories
         .select_category
         .bind(statement::select_category::Params {
             name: name.as_str(),
@@ -674,6 +676,7 @@ async fn change_bucket(
 ) -> Result<(), ChangeBucketError> {
     let row = admin
         .sql()
+        .categories
         .set_bucket
         .bind(statement::set_bucket::Params {
             name: name.as_str(),
@@ -741,6 +744,7 @@ pub(crate) async fn maintain_lock_holder(
 async fn maintain(conn: &mut PgConnection, admin: &Admin) -> Result<(), MaintainError> {
     let categories = admin
         .sql()
+        .categories
         .category_buckets
         .bind(statement::category_buckets::Params {})
         .fetch_all(&mut *conn)

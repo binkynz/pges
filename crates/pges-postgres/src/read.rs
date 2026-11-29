@@ -60,9 +60,11 @@ impl store::Store {
                                     state.store.clone(),
                                     category,
                                     state.stream_id,
-                                    state.from,
-                                    head.commits(),
-                                    head.version,
+                                    Span {
+                                        from: state.from,
+                                        commits: head.commits(),
+                                        last_version: head.version,
+                                    },
                                     state.on_unknown,
                                 ))
                             }
@@ -247,19 +249,24 @@ pub(crate) struct Pager<E> {
     store: store::Store,
     category: catalog::Category,
     stream_id: stream::StreamId,
-    /// The first version to emit.
-    from: version::Version,
+    span: Span,
     /// The `last_version` bound of the next page.
     next_last_version: i64,
-    /// From the stream's lowest commit id, or the snapshot's commit, to its last commit id when the read
-    /// began; lets the planner skip the leaves outside.
-    commits: RangeInclusive<Uuid>,
-    /// The stream's version when the read began, the version of `commits.end()`: the pages must reach
-    /// it, and no page holds a commit above it.
-    last_version: i64,
     on_unknown: event::OnUnknown,
     finished: Finished,
     events: PhantomData<fn() -> E>,
+}
+
+/// What a [`Pager`] reads, fixed when the read began.
+pub(crate) struct Span {
+    /// The first version to emit.
+    pub(crate) from: version::Version,
+    /// From the stream's lowest commit id, or the snapshot's commit, to its last commit id when the read
+    /// began; lets the planner skip the leaves outside.
+    pub(crate) commits: RangeInclusive<Uuid>,
+    /// The stream's version when the read began, the version of `commits.end()`: the pages must reach
+    /// it, and no page holds a commit above it.
+    pub(crate) last_version: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,23 +280,20 @@ impl<E: event::Event> Pager<E> {
         store: store::Store,
         category: catalog::Category,
         stream_id: stream::StreamId,
-        from: version::Version,
-        commits: RangeInclusive<Uuid>,
-        last_version: i64,
+        span: Span,
         on_unknown: event::OnUnknown,
     ) -> Self {
-        let next_last_version = append::to_i64(from);
+        let next_last_version = append::to_i64(span.from);
+        let finished = finished_after(next_last_version, span.last_version);
 
         Self {
             store,
             category,
             stream_id,
-            from,
+            span,
             next_last_version,
-            commits,
-            last_version,
             on_unknown,
-            finished: finished_after(next_last_version, last_version),
+            finished,
             events: PhantomData,
         }
     }
@@ -310,8 +314,8 @@ impl<E: event::Event> Pager<E> {
             .bind(statement::read_stream::Params {
                 stream_id: self.stream_id.as_uuid(),
                 from_version: self.next_last_version,
-                first_commit: *self.commits.start(),
-                last_commit: *self.commits.end(),
+                first_commit: *self.span.commits.start(),
+                last_commit: *self.span.commits.end(),
                 page: PAGE,
             })
             .fetch_all_rows(&self.store.inner.pool)
@@ -323,10 +327,10 @@ impl<E: event::Event> Pager<E> {
         for row in &rows {
             self.decode_commit(row.row()?, out).await?;
         }
-        if self.is_finished() && self.next_last_version <= self.last_version {
+        if self.is_finished() && self.next_last_version <= self.span.last_version {
             return Err(self.missing_versions().await);
         }
-        if finished_after(self.next_last_version, self.last_version) == Finished::Yes {
+        if finished_after(self.next_last_version, self.span.last_version) == Finished::Yes {
             self.finished = Finished::Yes;
         }
 
@@ -379,7 +383,7 @@ impl<E: event::Event> Pager<E> {
         for (offset, stored) in (0_i64..).zip(&frame.events) {
             let version = append::to_version(first_version + offset)
                 .ok_or_else(|| corrupt("version below 1"))?;
-            if version < self.from {
+            if version < self.span.from {
                 continue;
             }
 

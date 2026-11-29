@@ -23,24 +23,45 @@ pub fn store_name(store: &store::Store) -> &core_store::StoreName {
 
 /// The statements a store runs on its hot paths, rendered once when it is opened.
 pub(crate) struct StoreSql {
-    append: Append,
-    pub(crate) append_many: typed::Rendered<statement::append_many::Query>,
+    pub(crate) append: AppendSql,
+    pub(crate) stream_head: typed::Rendered<statement::stream_head::Query>,
+    pub(crate) snapshot: SnapshotSql,
+    pub(crate) catalog: CatalogSql,
+    pub(crate) delete: DeleteSql,
+}
+
+/// The statements of an append: the append itself, and the stream locks and checks around it.
+pub(crate) struct AppendSql {
+    single: Append,
+    pub(crate) many: typed::Rendered<statement::append_many::Query>,
     pub(crate) plan_mode: typed::Rendered<statement::plan_mode::Query>,
     pub(crate) classify: typed::Rendered<statement::classify::Query>,
     pub(crate) lock_stream: typed::Rendered<statement::lock_stream::Query>,
     pub(crate) try_lock_stream: typed::Rendered<statement::lock_stream::Query>,
-    pub(crate) stream_head: typed::Rendered<statement::stream_head::Query>,
-    pub(crate) snapshot_read: typed::Rendered<statement::snapshot_read::Query>,
-    pub(crate) snapshot_upsert: typed::Rendered<statement::snapshot_upsert::Query>,
-    snapshot_save: SnapshotSave,
+}
+
+/// The statements that read and write a stream's snapshot.
+pub(crate) struct SnapshotSql {
+    pub(crate) read: typed::Rendered<statement::snapshot_read::Query>,
+    /// The snapshot write inside an append.
+    pub(crate) upsert: typed::Rendered<statement::snapshot_upsert::Query>,
+    save: SnapshotSave,
+}
+
+/// The statements that register and look up categories and their event types.
+pub(crate) struct CatalogSql {
     pub(crate) register_types: typed::Rendered<statement::register_types::Query>,
     pub(crate) select_types: typed::Rendered<statement::select_types::Query>,
     pub(crate) category_types: typed::Rendered<statement::category_types::Query>,
     pub(crate) all_types: typed::Rendered<statement::all_types::Query>,
     pub(crate) categories: typed::Rendered<statement::categories::Query>,
+}
+
+/// The statements of `delete_stream`, after it locked the stream.
+pub(crate) struct DeleteSql {
     pub(crate) mark_deleted: typed::Rendered<statement::mark_deleted::Query>,
-    pub(crate) delete_commits: typed::Rendered<statement::delete_commits::Query>,
-    pub(crate) delete_snapshot: typed::Rendered<statement::delete_snapshot::Query>,
+    pub(crate) commits: typed::Rendered<statement::delete_commits::Query>,
+    pub(crate) snapshot: typed::Rendered<statement::delete_snapshot::Query>,
 }
 
 impl StoreSql {
@@ -86,45 +107,57 @@ impl StoreSql {
         };
 
         Self {
-            append,
-            append_many,
-            plan_mode: statement::plan_mode::Query::fixed(),
-            classify: statement::classify::Query::render(&values),
-            lock_stream: statement::lock_stream::Query::render(&values),
-            try_lock_stream: typed::Rendered::variant::<statement::try_lock_stream::Query>(&values),
+            append: AppendSql {
+                single: append,
+                many: append_many,
+                plan_mode: statement::plan_mode::Query::fixed(),
+                classify: statement::classify::Query::render(&values),
+                lock_stream: statement::lock_stream::Query::render(&values),
+                try_lock_stream: typed::Rendered::variant::<statement::try_lock_stream::Query>(
+                    &values,
+                ),
+            },
             stream_head: statement::stream_head::Query::render(&values),
-            snapshot_read: statement::snapshot_read::Query::render(&values),
-            snapshot_upsert: statement::snapshot_upsert::Query::render(&values),
-            snapshot_save,
-            register_types: statement::register_types::Query::render(&values),
-            select_types: statement::select_types::Query::render(&values),
-            category_types: statement::category_types::Query::render(&values),
-            all_types: statement::all_types::Query::render(&values),
-            categories: statement::categories::Query::render(&values),
-            mark_deleted: statement::mark_deleted::Query::render(&values),
-            delete_commits: statement::delete_commits::Query::render(&values),
-            delete_snapshot: statement::delete_snapshot::Query::render(&values),
+            snapshot: SnapshotSql {
+                read: statement::snapshot_read::Query::render(&values),
+                upsert: statement::snapshot_upsert::Query::render(&values),
+                save: snapshot_save,
+            },
+            catalog: CatalogSql {
+                register_types: statement::register_types::Query::render(&values),
+                select_types: statement::select_types::Query::render(&values),
+                category_types: statement::category_types::Query::render(&values),
+                all_types: statement::all_types::Query::render(&values),
+                categories: statement::categories::Query::render(&values),
+            },
+            delete: DeleteSql {
+                mark_deleted: statement::mark_deleted::Query::render(&values),
+                commits: statement::delete_commits::Query::render(&values),
+                snapshot: statement::delete_snapshot::Query::render(&values),
+            },
         }
     }
 }
 
-impl StoreSql {
+impl AppendSql {
     /// The single append for `stream_id`: the one naming its partition when the store routes appends.
-    pub(crate) fn append(&self, stream_id: Uuid) -> &typed::Rendered<statement::append::Query> {
-        match &self.append {
+    pub(crate) fn single(&self, stream_id: Uuid) -> &typed::Rendered<statement::append::Query> {
+        match &self.single {
             Append::Parent(append) => append,
             Append::Routed { leaves, appends } => &appends[leaves.index(stream_id)],
         }
     }
+}
 
+impl SnapshotSql {
     /// The snapshot save outside an append for `stream_id`, which checks that the stream was not deleted: the
     /// one naming its partition of `streams` when the store knows its partitions, whether or not appends are
     /// routed. Run it unprepared: one statement per partition would crowd the statement cache.
-    pub(crate) fn snapshot_save(
+    pub(crate) fn save(
         &self,
         stream_id: Uuid,
     ) -> &typed::Rendered<statement::snapshot_upsert::Query> {
-        match &self.snapshot_save {
+        match &self.save {
             SnapshotSave::Parent(save) => save,
             SnapshotSave::Routed { leaves, saves } => &saves[leaves.index(stream_id)],
         }
@@ -162,11 +195,24 @@ pub(crate) fn read_stream(
 /// leaf or a log partition are rendered when that partition is handled.
 #[derive(Debug)]
 pub(crate) struct AdminSql {
+    pub(crate) categories: CategorySql,
+    pub(crate) retention: RetentionSql,
+    pub(crate) last_position: typed::Rendered<statement::last_position::Query>,
+    pub(crate) leaf_headroom: typed::Rendered<statement::leaf_headroom::Query>,
+}
+
+/// The statements that create categories and move them between buckets.
+#[derive(Debug)]
+pub(crate) struct CategorySql {
     pub(crate) insert_category: typed::Rendered<statement::insert_category::Query>,
     pub(crate) select_category: typed::Rendered<statement::select_category::Query>,
     pub(crate) set_bucket: typed::Rendered<statement::set_bucket::Query>,
     pub(crate) category_buckets: typed::Rendered<statement::category_buckets::Query>,
-    pub(crate) last_position: typed::Rendered<statement::last_position::Query>,
+}
+
+/// The statements that set a category's retention and drop what it no longer keeps.
+#[derive(Debug)]
+pub(crate) struct RetentionSql {
     pub(crate) set_category_retention: typed::Rendered<statement::set_category_retention::Query>,
     pub(crate) retention_categories: typed::Rendered<statement::retention_categories::Query>,
     pub(crate) resequenced: typed::Rendered<statement::resequenced::Query>,
@@ -176,7 +222,6 @@ pub(crate) struct AdminSql {
     pub(crate) horizon: typed::Rendered<statement::horizon::Query>,
     pub(crate) raise_scan_from: typed::Rendered<statement::raise_scan_from::Query>,
     pub(crate) prune_category: typed::Rendered<statement::prune_category::Query>,
-    pub(crate) leaf_headroom: typed::Rendered<statement::leaf_headroom::Query>,
 }
 
 impl AdminSql {
@@ -184,20 +229,24 @@ impl AdminSql {
         let values = template::Values::new().store(store);
 
         Self {
-            insert_category: statement::insert_category::Query::render(&values),
-            select_category: statement::select_category::Query::render(&values),
-            set_bucket: statement::set_bucket::Query::render(&values),
-            category_buckets: statement::category_buckets::Query::render(&values),
+            categories: CategorySql {
+                insert_category: statement::insert_category::Query::render(&values),
+                select_category: statement::select_category::Query::render(&values),
+                set_bucket: statement::set_bucket::Query::render(&values),
+                category_buckets: statement::category_buckets::Query::render(&values),
+            },
+            retention: RetentionSql {
+                set_category_retention: statement::set_category_retention::Query::render(&values),
+                retention_categories: statement::retention_categories::Query::render(&values),
+                resequenced: statement::resequenced::Query::render(&values),
+                scan_stop: statement::scan_stop::Query::render(&values),
+                raise_horizon: statement::raise_horizon::Query::render(&values),
+                forget_deleted: statement::forget_deleted::Query::render(&values),
+                horizon: statement::horizon::Query::render(&values),
+                raise_scan_from: statement::raise_scan_from::Query::render(&values),
+                prune_category: statement::prune_category::Query::render(&values),
+            },
             last_position: statement::last_position::Query::render(&values),
-            set_category_retention: statement::set_category_retention::Query::render(&values),
-            retention_categories: statement::retention_categories::Query::render(&values),
-            resequenced: statement::resequenced::Query::render(&values),
-            scan_stop: statement::scan_stop::Query::render(&values),
-            raise_horizon: statement::raise_horizon::Query::render(&values),
-            forget_deleted: statement::forget_deleted::Query::render(&values),
-            horizon: statement::horizon::Query::render(&values),
-            raise_scan_from: statement::raise_scan_from::Query::render(&values),
-            prune_category: statement::prune_category::Query::render(&values),
             leaf_headroom: statement::leaf_headroom::Query::render(&values),
         }
     }
@@ -276,7 +325,7 @@ mod tests {
             leaves,
             capacity,
         );
-        let append = sql.append(probes[0]).as_str();
+        let append = sql.append.single(probes[0]).as_str();
         let start = append.find("UPDATE es.").expect("an update of streams") + "UPDATE es.".len();
 
         append[start..]
@@ -309,7 +358,7 @@ mod tests {
             None,
             100,
         );
-        let append = sql.append(uuid::Uuid::nil());
+        let append = sql.append.single(uuid::Uuid::nil());
 
         assert!(append.as_str().contains("UPDATE es.streams s"));
         assert!(append.as_str().contains("INSERT INTO es.pending"));

@@ -117,7 +117,8 @@ async fn write_snapshot(
     store
         .inner
         .sql
-        .snapshot_upsert
+        .snapshot
+        .upsert
         .bind(statement::snapshot_upsert::Params {
             version: append::to_i64(result.last_version()),
             stream_id: prepared.stream_id.as_uuid(),
@@ -284,14 +285,15 @@ async fn run_append(
     let row = store
         .inner
         .sql
-        .append(prepared.stream_id.as_uuid())
+        .append
+        .single(prepared.stream_id.as_uuid())
         .bind(statement::append::Params {
             stream_id: prepared.stream_id.as_uuid(),
             category_id: prepared.category.id.get(),
             expected: prepare::expected_code(prepared.expected),
-            event_count: prepared.event_count,
-            format: prepared.format.code(),
-            payload: prepared.payload.as_slice(),
+            event_count: prepared.events.event_count,
+            format: prepared.events.format.code(),
+            payload: prepared.events.payload.as_slice(),
             key: prepared.key.as_deref(),
             commit_id: prepared.commit_id.as_uuid(),
             max_clock_skew: store.inner.max_clock_skew,

@@ -113,7 +113,8 @@ impl store::Store {
         // Unprepared: a prepared statement per partition of streams would crowd the statement cache.
         self.inner
             .sql
-            .snapshot_save(loaded.stream_id.as_uuid())
+            .snapshot
+            .save(loaded.stream_id.as_uuid())
             .bind(statement::snapshot_upsert::Params {
                 version: append::to_i64(version),
                 stream_id: loaded.stream_id.as_uuid(),
@@ -356,7 +357,8 @@ async fn read_snapshot<A: aggregate::Snapshotted>(
     let fetched = store
         .inner
         .sql
-        .snapshot_read
+        .snapshot
+        .read
         .bind(statement::snapshot_read::Params {
             stream_id: stream_id.as_uuid(),
         })
@@ -441,9 +443,11 @@ async fn replay<A: aggregate::Aggregate>(
         store.clone(),
         category,
         stream_id,
-        from,
-        commits,
-        last_version,
+        read::Span {
+            from,
+            commits,
+            last_version,
+        },
         event::OnUnknown::Fail,
     );
     let mut buffer = VecDeque::new();

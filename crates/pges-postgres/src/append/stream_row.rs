@@ -30,8 +30,8 @@ pub(super) async fn lock_for_retry(
     wait: retry::LockWait,
 ) -> Result<retry::Lock, append::AppendError> {
     let sql = match wait {
-        retry::LockWait::Wait => &store.inner.sql.lock_stream,
-        retry::LockWait::Skip => &store.inner.sql.try_lock_stream,
+        retry::LockWait::Wait => &store.inner.sql.append.lock_stream,
+        retry::LockWait::Skip => &store.inner.sql.append.try_lock_stream,
     };
     let locked = match sql
         .bind(statement::lock_stream::Params {
@@ -74,6 +74,7 @@ pub(super) async fn classify(
     let row = store
         .inner
         .sql
+        .append
         .classify
         .bind(statement::classify::Params {
             stream_id: prepared.stream_id.as_uuid(),
