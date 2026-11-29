@@ -1,102 +1,95 @@
-//! Quickstart: the README's quick start, with the sequencer in the same process. One aggregate, one command
-//! through `Store::handle`, and one projection through `run_pg`.
+//! Quickstart: the README's quick start. One aggregate, one command through `Store::handle`, and one
+//! projection through `run_pg`, with the sequencer in the same process. `examples/src/shop.rs` holds the same
+//! types for the other examples.
 //!
-//! Run it with `cargo run -p pges-examples --example quickstart`. Like every example, it creates a scratch
-//! database and drops it, with its replication slot, at the end: on the server named by
-//! `PGES_TEST_DATABASE_URL` or `DATABASE_URL`, or else on PostgreSQL 18 from `pges-testing` (the local `pg-up`
-//! cluster, or Docker). The logical source needs `wal_level = logical` and a role with `REPLICATION`.
+//! Run it with `cargo run -p pges-examples --example quickstart`. Every example runs on a scratch database;
+//! `examples/src/database.rs` says where it is created.
 
 use std::fmt;
 
 use anyhow::{Result, ensure};
 use sqlx::PgConnection;
-use tokio::sync::oneshot;
 
-use pges::core::{aggregate, event::Event as _, stream};
-use pges::postgres::{admin, command, store};
-use pges::replication::config;
-use pges::sequencer::{logical, sequencer};
+use pges::core::{aggregate, event::Event as _, stream, version};
+use pges::postgres::command;
 use pges::subscribe::{
     batch, handler,
     subscription::{self, StoreExt},
-    waker,
 };
-use pges_examples::{database, wait};
+use pges_examples::{harness, wait};
 
-/// One enum per category. Each variant is one event type; `name` is what is stored.
+// One enum per category. Each variant is one event type; `name` is what is stored.
 #[derive(Debug, Clone, PartialEq, pges::Event)]
-#[event(category = "accounts")]
-enum AccountEvent {
-    #[event(name = "account.opened")]
-    Opened { owner: String },
-    #[event(name = "account.deposited")]
-    Deposited { amount: u32 },
+#[event(category = "stock")]
+enum StockEvent {
+    #[event(name = "stock.received")]
+    Received { quantity: u32 },
+    #[event(name = "stock.reserved")]
+    Reserved { quantity: u32 },
 }
 
-/// The aggregate: state folded from one account's events.
-#[derive(Debug, Default)]
-struct Account {
-    open: bool,
+// The aggregate: state folded from one SKU's events.
+#[derive(Default)]
+struct Stock {
+    available: u32,
 }
 
-impl aggregate::Aggregate for Account {
-    type Event = AccountEvent;
+impl aggregate::Aggregate for Stock {
+    type Event = StockEvent;
 
-    fn apply(&mut self, event: &AccountEvent) {
-        if let AccountEvent::Opened { .. } = event {
-            self.open = true;
+    fn apply(&mut self, event: &StockEvent) {
+        match event {
+            StockEvent::Received { quantity } => self.available += quantity,
+            StockEvent::Reserved { quantity } => self.available -= quantity,
         }
     }
 }
 
 #[derive(Debug)]
-struct ZeroDeposit;
+struct OutOfStock {
+    available: u32,
+}
 
-impl fmt::Display for ZeroDeposit {
+impl fmt::Display for OutOfStock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a deposit must be more than zero")
+        write!(f, "only {} in stock", self.available)
     }
 }
 
-impl std::error::Error for ZeroDeposit {}
+impl std::error::Error for OutOfStock {}
 
-/// The command's decision. The first deposit also opens the account.
-fn deposit(account: &Account, owner: &str, amount: u32) -> Result<Vec<AccountEvent>, ZeroDeposit> {
-    if amount == 0 {
-        return Err(ZeroDeposit);
+// The command's decision.
+fn reserve(stock: &Stock, quantity: u32) -> Result<Vec<StockEvent>, OutOfStock> {
+    if stock.available < quantity {
+        return Err(OutOfStock { available: stock.available });
     }
 
-    let mut events = Vec::new();
-    if !account.open {
-        events.push(AccountEvent::Opened {
-            owner: owner.into(),
-        });
-    }
-    events.push(AccountEvent::Deposited { amount });
-    Ok(events)
+    Ok(vec![StockEvent::Reserved { quantity }])
 }
 
-/// The projection. It writes through `tx`, the transaction that also moves its cursor.
-struct Balances;
+// The projection. It writes through `tx`, the transaction that also moves its cursor.
+struct StockLevels;
 
-impl handler::PgHandler for Balances {
+impl handler::PgHandler for StockLevels {
     async fn handle(
         &mut self,
         tx: &mut PgConnection,
         batch: &batch::Batch,
     ) -> Result<(), handler::HandlerError> {
-        for event in batch.decode::<AccountEvent>() {
+        for event in batch.decode::<StockEvent>() {
             let event = event?;
-            if let AccountEvent::Deposited { amount } = &event.event {
-                sqlx::query(
-                    "INSERT INTO balances (account_id, balance) VALUES ($1, $2)
-                     ON CONFLICT (account_id) DO UPDATE SET balance = balances.balance + $2",
-                )
-                .bind(event.stream_id.as_uuid())
-                .bind(i64::from(*amount))
-                .execute(&mut *tx)
-                .await?;
-            }
+            let change = match &event.event {
+                StockEvent::Received { quantity } => i64::from(*quantity),
+                StockEvent::Reserved { quantity } => -i64::from(*quantity),
+            };
+            sqlx::query(
+                "INSERT INTO stock_levels (sku_id, available) VALUES ($1, $2)
+                 ON CONFLICT (sku_id) DO UPDATE SET available = stock_levels.available + $2",
+            )
+            .bind(event.stream_id.as_uuid())
+            .bind(change)
+            .execute(&mut *tx)
+            .await?;
         }
         Ok(())
     }
@@ -104,96 +97,48 @@ impl handler::PgHandler for Balances {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    pges_examples::init_logging();
     run().await
 }
 
-/// Runs the example in a scratch database.
+/// Runs the example on a scratch database.
 pub async fn run() -> Result<()> {
-    let db = database::Database::create().await?;
-    let result = quickstart(&db).await;
-    db.cleanup().await?;
-    result
+    harness::run(quickstart).await
 }
 
-async fn quickstart(db: &database::Database) -> Result<()> {
-    let pool = db.pool().await?;
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS balances (account_id uuid PRIMARY KEY, balance int8 NOT NULL)",
-    )
-    .execute(&pool)
-    .await?;
-
-    let mut config = store::StoreConfig::new(pges::core::store_name!("bank"));
-    config.migrate = store::AutoMigrate::CreateOrMigrate(store::StoreDefinition::default());
-    let store = store::Store::open(pool.clone(), config).await?;
-    let admin = store.admin();
-    admin
-        .register_category(AccountEvent::CATEGORY, admin::CategoryConfig::default())
+async fn quickstart(env: &harness::Env) -> Result<()> {
+    let store = &env.store;
+    sqlx::query("CREATE TABLE stock_levels (sku_id uuid PRIMARY KEY, available int8 NOT NULL)")
+        .execute(&env.pool)
         .await?;
-    admin.maintain().await?;
-
-    // The README runs `pges-sequencer bootstrap` and `pges-sequencer` instead. The slot must exist before the
-    // first append, or it would never deliver that append.
-    let sequencer_pool = db.pool().await?;
-    let replication = config::Config::from_url(db.url())?;
-    let mut source = logical::LogicalSource::new(
-        sequencer_pool.clone(),
-        replication,
-        logical::LogicalConfig::default(),
-    );
-    source.bootstrap().await?;
-    let sequencer = sequencer::Sequencer::new(
-        sequencer_pool.clone(),
-        source,
-        sequencer::SequencerConfig::default(),
-    );
-    let watch = sequencer.watch();
-    let (stop_sequencer, sequencer_stopped) = oneshot::channel::<()>();
-    let sequencing = tokio::spawn(sequencer.run(async {
-        let _ = sequencer_stopped.await;
-    }));
-
-    let balances = store
-        .subscription(pges::subscribe::subscription_name!("balances.v1"))
-        .category::<AccountEvent>()
+    let levels = store
+        .subscription(pges::subscribe::subscription_name!("stock-levels.v1"))
+        .category::<StockEvent>()
         .start(subscription::Start::Beginning)
-        .waker(waker::inproc::InprocWaker::new(
-            watch.high_water(store.store_id()),
-        ))
-        .run_pg(Balances)
+        .waker(env.waker())
+        .run_pg(StockLevels)
         .spawn();
 
-    let account = stream::StreamId::new_v7();
-    store
-        .handle(account, |state: &Account| deposit(state, "ana", 100))
-        .await?;
+    // One stream per SKU: its id derives from the SKU. Receiving stock needs no expected version.
+    let sku = stream::StreamRef::from_key(StockEvent::CATEGORY, "brake-pad");
+    let received = [StockEvent::Received { quantity: 10 }];
+    store.append(sku.clone(), version::ExpectedVersion::Any, &received).await?;
+    store.handle(sku.id, |stock: &Stock| reserve(stock, 3)).await?;
 
     // A rejected command appends nothing.
-    let rejected = store
-        .handle(account, |state: &Account| deposit(state, "ana", 0))
-        .await;
+    let rejected = store.handle(sku.id, |stock: &Stock| reserve(stock, 20)).await;
     ensure!(
-        matches!(rejected, Err(command::HandleError::Rejected(ZeroDeposit))),
+        matches!(rejected, Err(command::HandleError::Rejected(OutOfStock { available: 7 }))),
         "expected a rejection, got {rejected:?}"
     );
 
-    // The first deposit appended two events, at positions 1 and 2.
-    let status = wait::handled(&balances, wait::position(2)?).await?;
-    println!("the projection is at position {}", status.position);
-
-    let (balance,): (i64,) = sqlx::query_as("SELECT balance FROM balances WHERE account_id = $1")
-        .bind(account.as_uuid())
-        .fetch_one(&pool)
+    wait::handled(&levels, wait::position(2)?).await?;
+    let available: i64 = sqlx::query_scalar("SELECT available FROM stock_levels WHERE sku_id = $1")
+        .bind(sku.id.as_uuid())
+        .fetch_one(&env.pool)
         .await?;
-    println!("balance: {balance}");
-    ensure!(balance == 100, "expected a balance of 100, read {balance}");
+    println!("brake-pad: {available} available");
+    ensure!(available == 7, "expected 7 available, read {available}");
 
-    balances.shutdown().await?;
-    let _ = stop_sequencer.send(());
-    sequencing.await??;
-
-    sequencer_pool.close().await;
-    pool.close().await;
+    levels.shutdown().await?;
     Ok(())
 }

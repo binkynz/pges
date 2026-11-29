@@ -36,10 +36,7 @@ impl Database {
         }
 
         let db = pges_testing::TestDb::new().await?;
-        Ok(Self {
-            url: db.url().to_owned(),
-            owner: Owner::Testing(db),
-        })
+        Ok(Self { url: db.url().to_owned(), owner: Owner::Testing(db) })
     }
 
     /// The database's connection URL.
@@ -73,9 +70,8 @@ impl Database {
         let mut url = Url::parse(server_url).context("parsing DATABASE_URL")?;
         url.set_path(&format!("/{name}"));
 
-        let mut admin = PgConnection::connect(server_url)
-            .await
-            .context("connecting to DATABASE_URL")?;
+        let mut admin =
+            PgConnection::connect(server_url).await.context("connecting to DATABASE_URL")?;
         admin
             .execute(sqlx::AssertSqlSafe(format!(r#"CREATE DATABASE "{name}""#)))
             .await
@@ -83,12 +79,20 @@ impl Database {
 
         Ok(Self {
             url: url.into(),
-            owner: Owner::Server {
-                admin_url: server_url.to_owned(),
-                name,
-            },
+            owner: Owner::Server { admin_url: server_url.to_owned(), name },
         })
     }
+}
+
+/// Runs `example` on a new [`Database`], then drops the database, whether or not `example` fails. Logs to
+/// stderr as [`crate::init_logging`] says.
+pub async fn scratch(example: impl AsyncFnOnce(&Database) -> Result<()>) -> Result<()> {
+    crate::init_logging();
+    let db = Database::create().await?;
+    let result = example(&db).await;
+    let cleaned = db.cleanup().await;
+
+    result.and(cleaned)
 }
 
 /// Who created the database, and so who drops it.

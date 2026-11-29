@@ -1,0 +1,2 @@
+# The examples are read as documentation: keep short expressions on one line, as the README does.
+use_small_heuristics = "Max"
