@@ -110,10 +110,17 @@ impl grpc::Endpoint {
             .keep_alive_timeout(config.keepalive_timeout.get())
             .keep_alive_while_idle(true)
             .tcp_nodelay(true);
+        // The handshake gets the attempt's whole connect timeout, which bounds the attempt anyway.
         #[cfg(feature = "wake-grpc-tls")]
         let endpoint = match endpoint.uri().scheme_str() {
             Some("https") => endpoint
-                .tls_config(config.tls.config.clone())
+                .tls_config(
+                    config
+                        .tls
+                        .config
+                        .clone()
+                        .timeout(config.connect_timeout.get()),
+                )
                 .map_err(|error| format!("TLS cannot be set up: {}", chain(&error))),
             _ => Ok(endpoint),
         };
@@ -267,6 +274,39 @@ mod tests {
     use pges_core::store;
 
     use super::*;
+
+    /// A TLS handshake the server never answers ends with the configured connect timeout, not a fixed one.
+    #[cfg(feature = "wake-grpc-tls")]
+    #[tokio::test]
+    async fn a_stalled_tls_handshake_ends_with_the_connect_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let holding = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let pki = pges_testing::tls::Pki::generate().unwrap();
+        let config = grpc::GrpcConfig {
+            connect_timeout: pges_core::interval!(1 s),
+            tls: grpc::ClientTls::ca(&pki.ca).unwrap(),
+            ..grpc::GrpcConfig::default()
+        };
+        let endpoint: grpc::Endpoint = format!("https://localhost:{port}").parse().unwrap();
+        let target = endpoint.configured(&config).endpoint.unwrap();
+
+        let started = Instant::now();
+        let connected = target.connect().await;
+
+        assert!(connected.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        holding.abort();
+    }
 
     fn rejected(endpoint: usize) -> grpc::Rejected {
         grpc::Rejected {
