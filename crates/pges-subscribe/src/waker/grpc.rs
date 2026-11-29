@@ -70,7 +70,7 @@ pub struct GrpcWaker {
     watching: Option<Watching>,
     seen: Seen,
     recheck: Recheck,
-    backoff: Backoff,
+    backoff: waker::backoff::Backoff,
     round: Round,
     unreachable_since: Option<Instant>,
 }
@@ -101,7 +101,7 @@ impl GrpcWaker {
             watching: None,
             seen: Seen::default(),
             recheck: Recheck::NotDue,
-            backoff: Backoff::default(),
+            backoff: waker::backoff::Backoff::default(),
             round: Round::default(),
             unreachable_since: None,
         }
@@ -703,12 +703,6 @@ const TLS: bool = cfg!(feature = "wake-grpc-tls");
 #[cfg(feature = "wake-grpc-tls")]
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The first wait before trying again after a failed round.
-const MIN_BACKOFF: Duration = Duration::from_millis(100);
-
-/// The longest wait before trying again; also how long a stream must stay open to reset it.
-const MAX_BACKOFF: Duration = Duration::from_secs(5);
-
 /// An endpoint, ready to connect, or why it cannot be.
 struct Target {
     uri: String,
@@ -836,41 +830,6 @@ enum Recheck {
 enum Term {
     New,
     Known,
-}
-
-/// When the waker may try to connect again.
-#[derive(Debug, Default)]
-struct Backoff {
-    /// Failed rounds and short-lived streams since the last stream that stayed open.
-    failures: u32,
-    retry_at: Option<Instant>,
-}
-
-impl Backoff {
-    fn failed(&mut self, now: Instant) {
-        self.failures = self.failures.saturating_add(1);
-        self.retry_at = Some(now + self.delay());
-    }
-
-    fn connected(&mut self) {
-        self.retry_at = None;
-    }
-
-    fn lost(&mut self, opened: Instant, now: Instant) {
-        if now.saturating_duration_since(opened) >= MAX_BACKOFF {
-            self.failures = 0;
-            self.retry_at = None;
-            return;
-        }
-
-        self.failed(now);
-    }
-
-    fn delay(&self) -> Duration {
-        let doublings = self.failures.saturating_sub(1).min(16);
-
-        MIN_BACKOFF.saturating_mul(1 << doublings).min(MAX_BACKOFF)
-    }
 }
 
 /// The highest positions every leader announced.
@@ -1091,41 +1050,6 @@ mod tests {
             refused(&pki.client_cert, GARBAGE_KEY),
             TlsError::Rejected { .. }
         ));
-    }
-
-    #[test]
-    fn the_backoff_doubles_up_to_its_cap_and_resets_after_a_lasting_stream() {
-        let now = Instant::now();
-        let mut backoff = Backoff::default();
-
-        let mut delays = Vec::new();
-        for _ in 0..8 {
-            backoff.failed(now);
-            delays.push(backoff.retry_at.unwrap() - now);
-        }
-        let ms = Duration::from_millis;
-        assert_eq!(
-            delays,
-            [
-                ms(100),
-                ms(200),
-                ms(400),
-                ms(800),
-                ms(1600),
-                ms(3200),
-                ms(5000),
-                ms(5000)
-            ]
-        );
-
-        backoff.connected();
-        backoff.lost(now, now + ms(10));
-        assert_eq!(backoff.retry_at, Some(now + ms(10) + MAX_BACKOFF));
-        backoff.connected();
-        backoff.lost(now, now + MAX_BACKOFF);
-        assert_eq!(backoff.retry_at, None);
-        backoff.failed(now);
-        assert_eq!(backoff.retry_at, Some(now + MIN_BACKOFF));
     }
 
     /// Endpoints that accept connections and never answer, so each attempt lasts the whole connect timeout.
