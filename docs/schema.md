@@ -1484,7 +1484,10 @@ matching CHECK constraint lets it skip the validation scan. Each attach still in
   (`crates/pges-postgres/sql/category/attach_partition.sql`).
 - **Time leaves**, from the later of the newest leaf's upper bound and the bucket holding `now() - 1 hour`, up
   to three buckets after the current one (`admin::LEAVES_AHEAD`), so retries have slack
-  (`crates/pges-postgres/sql/leaf/to_create.sql`). The newest upper bound is read from the catalog. Leaves are
+  (`crates/pges-postgres/sql/leaf/to_create.sql`). The newest upper bound is read from the catalog. Every
+  statement that reads a leaf's bound from the catalog matches only a 36-character commit id there: the planner
+  may read the bound of every partition in the database before the join keeps the category's leaves, and a log
+  partition's bound is a position, which does not cast to `uuid`. Leaves are
   named `commits_<cat>__<suffix>` with the bucket's suffix format (`YYYYMMDD`, `YYYYMM`). A first leaf whose
   lower bound is not a bound of the bucket (after a bucket change) ends at the next bound and is named by its
   lower bound as `YYYYMMDD`. Each returned leaf that is not attached yet is created detached

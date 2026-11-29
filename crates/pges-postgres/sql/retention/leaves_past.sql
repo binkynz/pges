@@ -7,9 +7,12 @@
 -- A leaf qualifies once its upper bound is older than keep plus the skew, and older than max_txn_age plus
 -- twice the skew, so no append can still write to it: appends check that their commit id is within the skew
 -- of the clock, and no writer transaction lives longer than max_txn_age.
+--
+-- The bound pattern matches only a commit id. The filter on it can run on every partition in the database
+-- before the join keeps the category's leaves, and a log partition's bound is a position.
 WITH leaves AS (
   SELECT c.relname::text AS leaf, i.inhdetachpending AS detaching,
-         substring(pg_get_expr(c.relpartbound, c.oid) FROM 'TO \(''([0-9a-f-]+)''\)')::uuid AS upper
+         substring(pg_get_expr(c.relpartbound, c.oid) FROM 'TO \(''([0-9a-f-]{36})''\)')::uuid AS upper
   FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
   WHERE i.inhparent = to_regclass($1)
 )
