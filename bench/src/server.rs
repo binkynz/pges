@@ -68,10 +68,12 @@ pub struct NameArgs {
 pub enum Replica {
     /// No replica.
     None,
-    /// A hot standby the primary does not wait for.
+    /// A hot standby the primary does not wait for. `pges-bench sync-replica` makes it synchronous for
+    /// its `sync` mode.
     Async,
     /// A hot standby every commit waits for (`synchronous_standby_names`, `synchronous_commit = on`, so
-    /// the standby has flushed the commit's WAL).
+    /// the standby has flushed the commit's WAL), and logical decoding of failover slots too
+    /// (`synchronized_standby_slots`).
     Sync,
 }
 
@@ -99,6 +101,7 @@ pub const DURABLE: &[(&str, &str)] = &[
     ("max_wal_senders", "16"),
     ("max_replication_slots", "16"),
     ("max_slot_wal_keep_size", "50GB"),
+    ("idle_replication_slot_timeout", "1h"),
     ("max_locks_per_transaction", "256"),
     ("random_page_cost", "1.1"),
     ("effective_io_concurrency", "64"),
@@ -134,6 +137,15 @@ pub async fn run(args: &Args) -> Result<()> {
 }
 
 const DEFAULT_NAME: &str = "pges-bench-durable";
+
+/// The replica's own settings: the name the primary knows it by (`pges-bench sync-replica` and
+/// `sql/server` use it), and slot synchronisation, so the sequencer's failover slot survives a promotion.
+const STANDBY_ARGS: &[&str] = &[
+    "-c",
+    "cluster_name=pges_standby",
+    "-c",
+    "sync_replication_slots=on",
+];
 
 /// Run by the primary's entrypoint on first start: the image's `pg_hba.conf` accepts replication
 /// connections only from inside the container.
@@ -235,21 +247,33 @@ async fn start_containers(
         return Ok((url, None));
     }
 
-    // The replica gets the primary's settings: a hot standby needs at least its max_connections,
-    // max_wal_senders and max_locks_per_transaction. pg_basebackup is retried until the primary's name
-    // resolves.
+    // The replica streams through the physical slot pges_standby, created here so a retried base backup
+    // finds it. Its cluster_name is the application_name the primary sees, and with dbname in its
+    // primary_conninfo (pg_basebackup -R writes it) it synchronises failover slots. It gets the primary's
+    // settings: a hot standby needs at least its max_connections, max_wal_senders and
+    // max_locks_per_transaction. pg_basebackup is retried until the primary's name resolves.
+    sql::statement::create_standby_slot::Query::fixed()
+        .bind(sql::statement::create_standby_slot::Params {})
+        .fetch_one(&mut conn)
+        .await
+        .context("creating the standby's slot")?;
     let replica = format!("{name}-replica");
+    let replica_args: Vec<String> = server_args
+        .iter()
+        .cloned()
+        .chain(STANDBY_ARGS.iter().map(|arg| (*arg).to_owned()))
+        .collect();
     let script = format!(
         "set -e
          mkdir -p /var/lib/postgresql/replica
          chown postgres:postgres /var/lib/postgresql/replica
-         until gosu postgres pg_basebackup -d 'host={name} user=postgres application_name=replica' \
+         until gosu postgres pg_basebackup -d 'host={name} user=postgres dbname=postgres' -S pges_standby \
                -D /var/lib/postgresql/replica/data -R -X stream -c fast; do
            rm -rf /var/lib/postgresql/replica/data
            sleep 0.5
          done
          exec gosu postgres postgres -D /var/lib/postgresql/replica/data {}",
-        server_args
+        replica_args
             .iter()
             .map(|arg| shell_quoted(arg))
             .collect::<Vec<_>>()
@@ -286,6 +310,7 @@ async fn start_containers(
     if args.replica == Replica::Sync {
         conn.execute(sql::statement::SYNCHRONOUS_STANDBY.sql())
             .await?;
+        conn.execute(sql::statement::STANDBY_SLOTS.sql()).await?;
         conn.execute(sql::statement::RELOAD.sql()).await?;
     }
 

@@ -109,7 +109,14 @@ pub async fn run(server: &database::Server, args: &Args) -> Result<report::Repor
     for payload in &args.payloads {
         for source in &args.sources {
             let scratch = server.scratch().await?;
-            let result = measure_pair(&scratch, *source, *payload, args).await;
+            let result = measure_pair(
+                &scratch,
+                *source,
+                *payload,
+                args,
+                logical::SlotFailover::Keep,
+            )
+            .await;
             scratch.cleanup().await?;
             let measured = result?;
 
@@ -169,35 +176,35 @@ pub async fn run(server: &database::Server, args: &Args) -> Result<report::Repor
 }
 
 /// What one (source, payload) pair measured.
-struct Measured {
+pub(crate) struct Measured {
     /// The backlog's sequencing; `None` without a backlog.
-    drain: Option<Drain>,
+    pub(crate) drain: Option<Drain>,
     /// The sustained phase's appends.
-    load: measure::Load,
+    pub(crate) load: measure::Load,
     /// From the sustained phase's start until its last event was sequenced.
-    sequenced: Duration,
+    pub(crate) sequenced: Duration,
     /// Commit-to-watch lag of each sustained event.
-    lag: measure::Latency,
+    pub(crate) lag: measure::Latency,
     /// Sustained events the watch announced before their append returned.
-    early: u64,
+    pub(crate) early: u64,
     /// How often the sequencer reported `Recovering`.
-    recovering: u64,
+    pub(crate) recovering: u64,
 }
 
 /// Events sequenced from `Leading` until the backlog was, and how long that took.
 #[derive(Debug, Clone, Copy)]
-struct Drain {
-    events: u64,
-    elapsed: Duration,
+pub(crate) struct Drain {
+    pub(crate) events: u64,
+    pub(crate) elapsed: Duration,
 }
 
 /// A single-event append that records its commit id and when it returned.
 #[derive(Clone)]
-struct TimedAppend {
-    store: store::Store,
-    streams: Arc<[stream::StreamId]>,
-    events: Arc<[event::BenchEvent]>,
-    returned: Arc<Mutex<Vec<(Uuid, Instant)>>>,
+pub(crate) struct TimedAppend {
+    pub(crate) store: store::Store,
+    pub(crate) streams: Arc<[stream::StreamId]>,
+    pub(crate) events: Arc<[event::BenchEvent]>,
+    pub(crate) returned: Arc<Mutex<Vec<(Uuid, Instant)>>>,
 }
 
 impl measure::Operation for TimedAppend {
@@ -222,11 +229,13 @@ impl measure::Operation for TimedAppend {
     }
 }
 
-async fn measure_pair(
+/// Measures one (source, payload) pair in `scratch`. A logical source's slot is created with `failover`.
+pub(crate) async fn measure_pair(
     scratch: &database::Scratch,
     source: Source,
     payload: usize,
     args: &Args,
+    failover: logical::SlotFailover,
 ) -> Result<Measured> {
     let outbox_option = match source {
         Source::Logical => store::Outbox::Disabled,
@@ -257,11 +266,10 @@ async fn measure_pair(
     let (watch, sequencing) = match source {
         Source::Logical => {
             let replication = config::Config::from_url(scratch.url())?;
-            let mut source = logical::LogicalSource::new(
-                sequencer_pool.clone(),
-                replication,
-                logical::LogicalConfig::default(),
-            );
+            let mut logical_config = logical::LogicalConfig::default();
+            logical_config.failover = failover;
+            let mut source =
+                logical::LogicalSource::new(sequencer_pool.clone(), replication, logical_config);
             source.bootstrap().await.context("creating the slot")?;
             append_backlog(&store, &streams, &events, args.backlog).await?;
             let sequencer = sequencer::Sequencer::new(sequencer_pool.clone(), source, config);
@@ -377,7 +385,7 @@ async fn measure_sequenced(
 }
 
 /// The log position of each sustained append, in the order of `returned`.
-async fn sustained_positions(
+pub(crate) async fn sustained_positions(
     store: &store::Store,
     returned: &[(Uuid, Instant)],
     limit: Duration,
@@ -465,7 +473,7 @@ async fn append_backlog(
 
 /// Records when the watch announces each high-water mark of the store, until `stop` fires. The marks only
 /// grow, so the timeline is sorted by both time and mark.
-async fn record_timeline(
+pub(crate) async fn record_timeline(
     mut high_water: channel::Receiver<high_water::HighWater>,
     mut stop: oneshot::Receiver<()>,
 ) -> Vec<(Instant, u64)> {
@@ -489,7 +497,7 @@ async fn record_timeline(
 }
 
 /// Counts `Recovering` statuses in the background. The count is in the returned receiver.
-fn count_recovering(watch: &watch::Watch) -> channel::Receiver<u64> {
+pub(crate) fn count_recovering(watch: &watch::Watch) -> channel::Receiver<u64> {
     let mut status = watch.status();
     let (count, counted) = channel::channel(0_u64);
     tokio::spawn(async move {
@@ -508,7 +516,7 @@ fn count_recovering(watch: &watch::Watch) -> channel::Receiver<u64> {
 }
 
 /// Waits until the sequencer leads; fails if its run ends or after `limit`.
-async fn leading(watch: &watch::Watch, limit: Duration) -> Result<()> {
+pub(crate) async fn leading(watch: &watch::Watch, limit: Duration) -> Result<()> {
     let mut status = watch.status();
     let waited = tokio::time::timeout(
         limit,
@@ -537,7 +545,7 @@ async fn leading(watch: &watch::Watch, limit: Duration) -> Result<()> {
 }
 
 /// Waits until the store's high-water mark reaches `position`.
-async fn reach(
+pub(crate) async fn reach(
     high_water: &mut channel::Receiver<high_water::HighWater>,
     position: u64,
     limit: Duration,
@@ -560,7 +568,7 @@ async fn reach(
     }
 }
 
-fn label(source: Source) -> String {
+pub(crate) fn label(source: Source) -> String {
     source.to_possible_value().map_or_else(
         || format!("{source:?}"),
         |value| value.get_name().to_owned(),

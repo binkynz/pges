@@ -149,6 +149,7 @@ const SETTINGS: &[&str] = &[
     "checkpoint_timeout",
     "max_connections",
     "io_method",
+    "synchronous_standby_names",
 ];
 
 async fn read_settings(scratch: &database::Scratch) -> Result<Map<String, Value>> {

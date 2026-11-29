@@ -433,3 +433,146 @@ async fn retention_load_runs() {
     }
     assert!(dropped > 0.0, "{:?}", report.records);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failover_of_the_sequencer_runs() {
+    let report = run(&[
+        "failover",
+        "--targets",
+        "sequencer",
+        "--rate",
+        "200",
+        "--concurrency",
+        "2",
+        "--streams",
+        "100",
+        "--before",
+        "500ms",
+        "--after",
+        "2s",
+        "--sequencer-lease",
+        "1s",
+        "--acquire-interval",
+        "100ms",
+    ])
+    .await;
+
+    assert_eq!(report.records.len(), 2);
+    for record in &report.records {
+        assert!(number(record, "events") > 0.0, "{record}");
+        assert_eq!(number(record, "errors"), 0.0, "{record}");
+        assert_eq!(
+            record["lag"]["count"].as_u64(),
+            record["events"].as_u64(),
+            "{record}"
+        );
+        assert!(number(record, "takeover_seconds") < 2.0, "{record}");
+        assert!(number(record, "first_new_seconds") >= 0.0, "{record}");
+        assert_eq!(number(record, "recovering"), 0.0, "{record}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failover_of_a_subscription_runs() {
+    let report = run(&[
+        "failover",
+        "--targets",
+        "subscription",
+        "--shards",
+        "1,2",
+        "--rate",
+        "200",
+        "--concurrency",
+        "2",
+        "--streams",
+        "100",
+        "--before",
+        "500ms",
+        "--after",
+        "2s",
+        "--subscription-lease",
+        "1s",
+        "--acquire-interval",
+        "100ms",
+    ])
+    .await;
+
+    assert_eq!(report.records.len(), 8);
+    for record in &report.records {
+        assert!(number(record, "events") > 0.0, "{record}");
+        assert_eq!(number(record, "errors"), 0.0, "{record}");
+        assert_eq!(number(record, "missing"), 0.0, "{record}");
+        if record["variant"]["delivery"] == "run-pg" {
+            assert_eq!(number(record, "duplicates"), 0.0, "{record}");
+        }
+        assert_eq!(
+            record["lag"]["count"].as_u64(),
+            record["events"].as_u64(),
+            "{record}"
+        );
+        assert!(number(record, "takeover_seconds") < 2.0, "{record}");
+        assert_eq!(number(record, "recovering"), 0.0, "{record}");
+    }
+}
+
+/// A private primary and standby (`replica::Pair`): the run changes the primary's configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_replica_runs() {
+    let pair = pges_testing::replica::Pair::start_failover().await.unwrap();
+    // The standby reports its application_name from primary_conninfo; sync-replica waits for pges_standby.
+    let mut replica =
+        <sqlx::PgConnection as sqlx::Connection>::connect(&pair.replica_url("postgres").unwrap())
+            .await
+            .unwrap();
+    let conninfo: String = sqlx::query_scalar("SELECT current_setting('primary_conninfo')")
+        .fetch_one(&mut replica)
+        .await
+        .unwrap();
+    let named = format!(
+        "ALTER SYSTEM SET primary_conninfo = '{} application_name=pges_standby'",
+        conninfo.replace('\'', "''")
+    );
+    sqlx::Executor::execute(&mut replica, sqlx::AssertSqlSafe(named))
+        .await
+        .unwrap();
+    sqlx::Executor::execute(&mut replica, "SELECT pg_reload_conf()")
+        .await
+        .unwrap();
+    sqlx::Connection::close(replica).await.unwrap();
+
+    let primary = pair.primary_url("postgres").unwrap();
+    let report = run(&[
+        "--database-url",
+        &primary,
+        "sync-replica",
+        "--standby-host",
+        "same-host",
+        "--rate",
+        "200",
+        "--concurrency",
+        "2",
+        "--duration",
+        "1s",
+        "--backlog",
+        "200",
+        "--streams",
+        "100",
+    ])
+    .await;
+    pair.stop().await.unwrap();
+
+    assert_eq!(report.records.len(), 2);
+    for (record, mode) in report.records.iter().zip(["async", "sync"]) {
+        assert_eq!(record["mode"], mode, "{record}");
+        assert_eq!(record["standby"]["sync_state"], mode, "{record}");
+        assert_eq!(record["standby"]["host"], "same-host", "{record}");
+        assert!(number(record, "events") > 0.0, "{record}");
+        assert_eq!(number(record, "errors"), 0.0, "{record}");
+        assert_eq!(
+            record["lag"]["count"].as_u64(),
+            record["events"].as_u64(),
+            "{record}"
+        );
+        assert_eq!(number(record, "recovering"), 0.0, "{record}");
+    }
+}
