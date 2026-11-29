@@ -348,8 +348,8 @@ pub enum AppendError {
     #[error(transparent)]
     Encode(event::CodecError),
     /// The snapshot passed to [`Append::snapshot_after`] could not be encoded.
-    #[error("could not encode the snapshot: {0}")]
-    SnapshotEncode(event::BoxError),
+    #[error("could not encode the snapshot")]
+    SnapshotEncode(#[source] event::BoxError),
     /// The append inside a [`unit_of_work::UnitOfWork`] needed to register its event type, which takes a
     /// second connection from the store's pool, but the pool has a single connection and the unit of work
     /// holds it. Call [`store::Store::register`] for the type before beginning, or use a larger pool.

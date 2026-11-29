@@ -242,8 +242,8 @@ impl From<error::DbError> for LoadError {
 #[non_exhaustive]
 pub enum SnapshotError {
     /// The state could not be encoded.
-    #[error("could not encode the snapshot: {0}")]
-    Encode(event::BoxError),
+    #[error("could not encode the snapshot")]
+    Encode(#[source] event::BoxError),
     /// The aggregate's category is not registered in the store.
     #[error("category {0} is not registered in the store")]
     UnknownCategory(category::CategoryName),
