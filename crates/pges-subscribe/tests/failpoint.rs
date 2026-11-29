@@ -138,7 +138,7 @@ async fn crash_first(
     crashed?;
 
     let position = doomed.status.borrow().position.get();
-    let errors = doomed.crash().await;
+    let errors = doomed.panicked().await?;
     ensure!(
         errors.is_empty(),
         "the crashed instance recovered from {errors:?}"
