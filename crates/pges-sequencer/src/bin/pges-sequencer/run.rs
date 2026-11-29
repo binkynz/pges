@@ -236,7 +236,7 @@ pub(crate) async fn run(args: Args, failover_env: Option<&str>) -> ExitCode {
     match sequence(plan).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            tracing::error!(%error, "the sequencer stopped");
+            tracing::error!(target: crate::LOG_TARGET, %error, "the sequencer stopped");
             ExitCode::FAILURE
         }
     }
@@ -274,7 +274,10 @@ async fn sequence(plan: Plan) -> Result<(), Box<dyn std::error::Error>> {
         };
         tokio::select! {
             received = signals.recv() => signal::log_shutdown(received),
-            () = failed => tracing::error!("the gRPC watch server stopped; shutting down"),
+            () = failed => tracing::error!(
+                target: crate::LOG_TARGET,
+                "the gRPC watch server stopped; shutting down",
+            ),
         }
         signal::exit_on_next_signal(signals);
     };
@@ -284,7 +287,7 @@ async fn sequence(plan: Plan) -> Result<(), Box<dyn std::error::Error>> {
         signal::exit_on_next_signal(signals);
     };
 
-    tracing::info!(source = ?kind, "starting");
+    tracing::info!(target: crate::LOG_TARGET, source = ?kind, "starting");
     let result = sequencer.run(stopping).await;
 
     #[cfg(feature = "watch-grpc")]
@@ -295,7 +298,7 @@ async fn sequence(plan: Plan) -> Result<(), Box<dyn std::error::Error>> {
     result?;
     #[cfg(feature = "watch-grpc")]
     served?;
-    tracing::info!("stopped");
+    tracing::info!(target: crate::LOG_TARGET, "stopped");
     Ok(())
 }
 
@@ -320,18 +323,27 @@ fn log_status(watch: watch::Watch) {
     tokio::spawn(async move {
         while status.changed().await.is_ok() {
             match &*status.borrow_and_update() {
-                sequencer::Status::Standby => tracing::info!("standing by"),
-                sequencer::Status::Leading(fence) => tracing::info!(%fence, "leading"),
+                sequencer::Status::Standby => {
+                    tracing::info!(target: crate::LOG_TARGET, "standing by")
+                }
+                sequencer::Status::Leading(fence) => {
+                    tracing::info!(target: crate::LOG_TARGET, %fence, "leading")
+                }
                 sequencer::Status::Recovering(error) => {
-                    tracing::warn!(%error, "recovering");
+                    tracing::warn!(target: crate::LOG_TARGET, %error, "recovering");
                 }
                 // `run` logs the error `sequence` returned.
                 sequencer::Status::Halted(_) => {}
-                sequencer::Status::Stopped => tracing::info!("run ended"),
-                sequencer::Status::Abandoned => {
-                    tracing::error!("run abandoned; the lease stays until it expires");
+                sequencer::Status::Stopped => {
+                    tracing::info!(target: crate::LOG_TARGET, "run ended")
                 }
-                other => tracing::info!(status = ?other, "status"),
+                sequencer::Status::Abandoned => {
+                    tracing::error!(
+                        target: crate::LOG_TARGET,
+                        "run abandoned; the lease stays until it expires",
+                    );
+                }
+                other => tracing::info!(target: crate::LOG_TARGET, status = ?other, "status"),
             }
         }
     });

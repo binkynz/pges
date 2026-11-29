@@ -52,6 +52,10 @@ mod run;
 mod serve;
 mod signal;
 
+/// The target of every log event the binary emits, whichever module emits it, so `RUST_LOG` filters and
+/// log lines name the binary rather than its internal layout.
+const LOG_TARGET: &str = "pges_sequencer";
+
 use std::process::ExitCode;
 
 use clap::Parser;

@@ -46,6 +46,8 @@ impl grpc::GrpcWaker {
                     let last = format!("{endpoint}: {}", failed.reason);
                     let rejected = failed.rejection.map(|rejection| {
                         tracing::warn!(
+                            // The gRPC waker's module target, not this submodule's: log filters match on it.
+                            target: "pges_subscribe::waker::grpc",
                             store = self.store.get(),
                             endpoint,
                             reason = failed.reason,

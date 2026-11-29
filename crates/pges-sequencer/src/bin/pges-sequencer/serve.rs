@@ -110,7 +110,12 @@ pub(crate) async fn start(
     #[cfg(not(feature = "watch-grpc-tls"))]
     let tls = false;
     for listener in listeners.iter() {
-        tracing::info!(addr = %listener.local_addr()?, tls, "serving the gRPC watch");
+        tracing::info!(
+            target: crate::LOG_TARGET,
+            addr = %listener.local_addr()?,
+            tls,
+            "serving the gRPC watch",
+        );
     }
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (ended, ended_rx) = tokio::sync::oneshot::channel::<()>();
@@ -144,7 +149,12 @@ async fn bind_all(
         match tokio::net::TcpListener::bind(addr).await {
             Ok(listener) => listeners.push(listener),
             Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => {
-                tracing::warn!(%addr, %error, "cannot serve the gRPC watch on this address; skipped");
+                tracing::warn!(
+                    target: crate::LOG_TARGET,
+                    %addr,
+                    %error,
+                    "cannot serve the gRPC watch on this address; skipped",
+                );
             }
             Err(error) => {
                 return Err(format!("--grpc-listen {} ({addr}): {error}", listen.0).into());
