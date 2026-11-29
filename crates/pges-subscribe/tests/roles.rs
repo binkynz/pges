@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures_util::TryStreamExt as _;
-use sqlx::{Executor, PgPool, postgres::PgPoolOptions};
+use sqlx::{Connection as _, Executor, PgPool, postgres::PgPoolOptions};
 
 use pges_core::{event::Event as _, stream, version};
 use pges_postgres::{admin, migrate, store};
@@ -136,6 +136,10 @@ async fn scenario(
         )))
         .await
         .context("granting")?;
+    let sequencer_url = db
+        .url()
+        .replacen("postgres:postgres@", &format!("{sequencer}:pw@"), 1);
+    sequencer_cannot_change_what_it_does_not_write(&sequencer_url).await?;
 
     owned
         .admin()
@@ -158,9 +162,6 @@ async fn scenario(
     }
 
     // Sequencer. The logical source needs a login for its replication connection.
-    let sequencer_url = db
-        .url()
-        .replacen("postgres:postgres@", &format!("{sequencer}:pw@"), 1);
     let sequencer_pool = PgPoolOptions::new()
         .max_connections(4)
         .connect(&sequencer_url)
@@ -271,6 +272,30 @@ async fn scenario(
     Ok(())
 }
 
+/// The sequencer's column grants leave it no way to change a store's options or limits, a category's
+/// retention, or the sequencer row's key, and no way to take the migration lock.
+async fn sequencer_cannot_change_what_it_does_not_write(sequencer_url: &str) -> Result<()> {
+    let mut conn = sqlx::PgConnection::connect(sequencer_url).await?;
+    for denied in [
+        "UPDATE pges.stores SET outbox = outbox",
+        "UPDATE pges.stores SET max_txn_age = max_txn_age",
+        "UPDATE es.categories SET retention = retention",
+        "UPDATE es.categories SET horizon_position = horizon_position",
+        "UPDATE pges.sequencer SET singleton = singleton",
+        "SELECT 1 FROM pges.scopes WHERE scope = 'pges' FOR UPDATE",
+    ] {
+        let error = conn.execute(denied).await.unwrap_err();
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.code()).as_deref(),
+            Some("42501"),
+            "{denied}: {error}"
+        );
+    }
+
+    conn.close().await?;
+    Ok(())
+}
+
 /// schema.md, Roles, as written: each role's grants, the grants for category partitions created later, and
 /// the grants that depend on the source.
 fn grants(
@@ -295,7 +320,9 @@ fn grants(
          GRANT SELECT, INSERT, UPDATE, DELETE ON es.subscription_members TO {reader};
          GRANT SELECT ON pges.sequencer, pges.scopes, pges.stores, es.categories, es.log TO {sequencer};
          GRANT INSERT ON es.log TO {sequencer};
-         GRANT UPDATE ON es.categories, pges.stores, pges.sequencer TO {sequencer};"
+         GRANT UPDATE (last_position) ON es.categories, pges.stores TO {sequencer};
+         GRANT UPDATE (fence, lease_until, leader, halted, source, source_token) ON pges.sequencer
+           TO {sequencer};"
     );
     let source = match outbox {
         store::Outbox::Enabled => format!(
