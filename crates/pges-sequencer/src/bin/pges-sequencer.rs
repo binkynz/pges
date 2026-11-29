@@ -5,6 +5,12 @@
 //! Rust's status 101 and the run as `Status::Abandoned`: the lease is not released, and a standby takes
 //! over once it expires.
 //!
+//! `pges-sequencer migrate` migrates the shared schema and every store (`migrate::run_all`), then prints one
+//! line per migration scope to stdout: its schema version, `min_compatible`, this release's newest migration,
+//! its state and its pending migrations. With `--status` it only prints them (`migrate::status`). It exits 0
+//! when every scope is current or ahead of this release, and 1 otherwise or on an error. Run it as the owner
+//! of the schema `pges`, before a release that needs the new schema starts.
+//!
 //! `pges-sequencer resequence` recovers a halted database (`LogicalSource::resequence`): stop every
 //! sequencer, run it, then start the sequencers again. It replaces the lost slot, sequences the commits the
 //! sequencers never saw, clears `pges.sequencer.halted` and exits 0, or exits 1 if it refused or failed.
@@ -39,7 +45,7 @@ use std::path::PathBuf;
 use std::{num::NonZeroUsize, process::ExitCode, time::Duration};
 
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum, error::ErrorKind};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::{Connection, PgConnection, postgres::PgPoolOptions};
 use tracing_subscriber::EnvFilter;
 
 use pges_core::interval;
@@ -55,7 +61,6 @@ use pges_sequencer::{outbox, sequencer, source, watch};
 #[derive(Debug)]
 enum Cli {
     Run(Box<Args>),
-    #[cfg(feature = "source-logical")]
     Command(Command),
 }
 
@@ -71,12 +76,10 @@ impl CommandFactory for Cli {
                  leads.",
             );
         let command = <Args as clap::Args>::augment_args(command);
-        #[cfg(feature = "source-logical")]
-        let command = <Command as clap::Subcommand>::augment_subcommands(command)
-            .args_conflicts_with_subcommands(true)
-            .subcommand_negates_reqs(true);
 
-        command
+        <Command as clap::Subcommand>::augment_subcommands(command)
+            .args_conflicts_with_subcommands(true)
+            .subcommand_negates_reqs(true)
     }
 
     fn command_for_update() -> clap::Command {
@@ -90,7 +93,6 @@ impl FromArgMatches for Cli {
     }
 
     fn from_arg_matches_mut(matches: &mut clap::ArgMatches) -> Result<Self, clap::Error> {
-        #[cfg(feature = "source-logical")]
         if matches.subcommand_name().is_some() {
             return Ok(Self::Command(Command::from_arg_matches_mut(matches)?));
         }
@@ -107,15 +109,49 @@ impl FromArgMatches for Cli {
 
 impl Parser for Cli {}
 
-#[cfg(feature = "source-logical")]
 #[derive(Debug, clap::Subcommand)]
 enum Command {
+    /// Migrates the database: the shared schema pges, then every store. Run it as the owner of the schema
+    /// pges before a release that needs the new schema starts. With --status, only reports where each
+    /// migration scope stands.
+    Migrate(Migrate),
     /// Creates the logical source's publication and replication slot if they are missing, then exits. Run it
     /// after the migrations and before writers start, so the slot exists before the first append.
+    #[cfg(feature = "source-logical")]
     Bootstrap(Bootstrap),
     /// Recovers a halted database: replaces the lost replication slot, sequences the commits it never
     /// delivered, and clears pges.sequencer.halted. Stop every sequencer first.
+    #[cfg(feature = "source-logical")]
     Resequence(Resequence),
+}
+
+#[derive(Debug, clap::Args)]
+struct Migrate {
+    #[command(flatten)]
+    database: Database,
+
+    /// Only report each scope's schema version against this release's migrations, and change nothing. Exits
+    /// 1 when a scope is behind this release, no longer supports it, or has an edited migration.
+    #[arg(
+        long = "status",
+        value_enum,
+        num_args = 0,
+        default_value = "apply",
+        default_missing_value = "status"
+    )]
+    mode: MigrateMode,
+
+    /// How long to wait in all for the migration lock and the stores' maintenance locks while other
+    /// sessions hold them.
+    #[arg(long, env = "PGES_LOCK_WAIT", default_value = "60s", value_parser = interval_arg)]
+    lock_wait: interval::Interval,
+}
+
+// The values of `--status`, so the struct holds no bool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum MigrateMode {
+    Apply,
+    Status,
 }
 
 #[cfg(feature = "source-logical")]
@@ -592,10 +628,17 @@ async fn main() -> ExitCode {
     #[cfg(not(feature = "source-logical"))]
     let failover_env: Option<String> = None;
 
-    // Without `source-logical` the run is the only command.
-    #[allow(clippy::infallible_destructuring_match)]
     let args = match cli {
         Cli::Run(args) => *args,
+        Cli::Command(Command::Migrate(migrate)) => {
+            return match run_migrate(&migrate).await {
+                Ok(code) => code,
+                Err(error) => {
+                    tracing::error!(%error, "migrate failed");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         #[cfg(feature = "source-logical")]
         Cli::Command(Command::Bootstrap(bootstrap)) => {
             let logical = LogicalPlan::new(&bootstrap.logical, failover_env.as_deref())
@@ -630,6 +673,55 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Migrates every scope, or with `--status` only reports them, and prints the report to stdout.
+async fn run_migrate(migrate: &Migrate) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let mut conn = PgConnection::connect(&migrate.database.database_url).await?;
+    if migrate.mode == MigrateMode::Apply {
+        let config =
+            pges_postgres::migrate::MigrateConfig::default().with_lock_wait(migrate.lock_wait);
+        pges_postgres::migrate::run_all(&mut conn, config).await?;
+    }
+
+    let report = pges_postgres::migrate::status(&mut conn).await?;
+    conn.close().await?;
+    print!("{}", migrate_report(&report));
+    let ready = report.iter().all(|scope| {
+        matches!(
+            scope.state,
+            pges_postgres::migrate::ScopeState::Current | pges_postgres::migrate::ScopeState::Ahead
+        )
+    });
+
+    Ok(if ready {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// One line per scope: its name, schema version, `min_compatible`, this release's newest migration, its
+/// state and the migrations it is missing.
+fn migrate_report(report: &[pges_postgres::migrate::ScopeStatus]) -> String {
+    let mut text = format!(
+        "{:<48} {:>7} {:>14} {:>8}  {:<17} pending\n",
+        "scope", "version", "min_compatible", "embedded", "state"
+    );
+    for scope in report {
+        let pending: Vec<&str> = scope.pending.iter().map(|m| m.name()).collect();
+        text.push_str(&format!(
+            "{:<48} {:>7} {:>14} {:>8}  {:<17} {}\n",
+            scope.scope.to_string(),
+            scope.schema_version,
+            scope.min_compatible,
+            scope.embedded,
+            <&str>::from(scope.state),
+            pending.join(",")
+        ));
+    }
+
+    text
 }
 
 #[cfg(feature = "source-logical")]
@@ -1063,11 +1155,26 @@ mod tests {
     fn plan(args: &[&str], failover_env: Option<&str>) -> Result<Plan, clap::Error> {
         let mut argv = vec!["--database-url", "postgres://a/b"];
         argv.extend_from_slice(args);
-        #[allow(irrefutable_let_patterns)]
         let Cli::Run(run) = parse(&argv)? else {
             panic!("not the run: {argv:?}");
         };
         Plan::new(*run, failover_env)
+    }
+
+    #[test]
+    fn migrate_applies_unless_asked_for_the_status() {
+        let mode = |args: &[&str]| -> Result<MigrateMode, clap::Error> {
+            let mut argv = vec!["migrate", "--database-url", "postgres://a/b"];
+            argv.extend_from_slice(args);
+            match parse(&argv)? {
+                Cli::Command(Command::Migrate(migrate)) => Ok(migrate.mode),
+                other => panic!("not migrate: {other:?}"),
+            }
+        };
+
+        assert_eq!(mode(&[]).unwrap(), MigrateMode::Apply);
+        assert_eq!(mode(&["--status"]).unwrap(), MigrateMode::Status);
+        assert!(mode(&["--source", "outbox"]).is_err());
     }
 
     #[test]
@@ -1333,7 +1440,6 @@ mod tests {
     #[test]
     fn options_go_to_the_run_or_to_bootstrap() {
         let cli = parse(&["--database-url", "postgres://a/b"]).unwrap();
-        #[allow(irrefutable_let_patterns)]
         let Cli::Run(run) = cli else {
             panic!("not the run: {cli:?}");
         };
@@ -1351,7 +1457,6 @@ mod tests {
                 "0.0.0.0:50051",
             ])
             .unwrap();
-            #[allow(irrefutable_let_patterns)]
             let Cli::Run(run) = cli else {
                 panic!("not the run: {cli:?}");
             };

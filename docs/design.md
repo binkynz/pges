@@ -32,7 +32,7 @@ Detail: [schema.md](schema.md) (tables, column order, queries, partitions, roles
 
 Guardrails:
 
-- Deploy order with the logical source: migrations, then `pges-sequencer bootstrap` (creates the
+- Deploy order with the logical source: migrations (`pges-sequencer migrate`), then `pges-sequencer bootstrap` (creates the
   publication and the slot), then writers. A sequencer that creates the slot itself while writers already
   run may halt (`CommitsBeforeSlot`, or `Ahead` if interrupted mid-creation) until `pges-sequencer resequence`
   runs (schema.md, Logical source). A bootstrap run after writers started halts the same
