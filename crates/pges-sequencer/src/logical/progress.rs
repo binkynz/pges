@@ -9,8 +9,13 @@ use pges_core::lsn;
 
 use crate::source;
 
-/// A token is one LSN, big-endian; the stored format, so it never changes.
-const TOKEN_LEN: usize = 8;
+/// The first byte of every token this release writes: its format. Format 1 is the byte, then one LSN,
+/// big-endian. Tokens are stored, and a standby of the previous release may read one after a leader handoff,
+/// so a format never changes: a new one gets a new byte, and the release that writes it first raises the
+/// shared scope's `min_compatible`, so older releases refuse to lead instead of reading it.
+const TOKEN_FORMAT: u8 = 1;
+/// The length of a format-1 token.
+const TOKEN_LEN: usize = 1 + size_of::<u64>();
 
 /// Where one stream stands: where it resumed, what was handed out and acknowledged, and how far the WAL
 /// carried nothing to sequence.
@@ -132,18 +137,26 @@ pub(super) fn encode_token(lsn: lsn::Lsn) -> Vec<u8> {
         return Vec::new();
     }
 
-    lsn.get().to_be_bytes().to_vec()
+    let mut token = Vec::with_capacity(TOKEN_LEN);
+    token.push(TOKEN_FORMAT);
+    token.extend_from_slice(&lsn.get().to_be_bytes());
+    token
 }
 
 /// An empty token means none: nothing was delivered before it was stored.
 pub(super) fn decode_token(token: &[u8]) -> Result<Option<lsn::Lsn>, source::SourceError> {
-    if token.is_empty() {
+    let [format, lsn @ ..] = token else {
         return Ok(None);
+    };
+    if *format != TOKEN_FORMAT {
+        return Err(source::SourceError::Invalid(format!(
+            "logical token format {format} is unknown to this release, which reads format {TOKEN_FORMAT}"
+        )));
     }
 
-    let bytes: [u8; TOKEN_LEN] = token.try_into().map_err(|_| {
+    let bytes: [u8; TOKEN_LEN - 1] = lsn.try_into().map_err(|_| {
         source::SourceError::Invalid(format!(
-            "a logical token has {TOKEN_LEN} bytes, not {}",
+            "a format-{TOKEN_FORMAT} logical token has {TOKEN_LEN} bytes, not {}",
             token.len()
         ))
     })?;
@@ -334,6 +347,28 @@ mod tests {
         assert_eq!(decode_token(&[]).unwrap(), None);
         assert!(matches!(
             decode_token(&[1, 2, 3]),
+            Err(source::SourceError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn a_token_starts_with_its_format() {
+        let token = encode_token(lsn::Lsn::new(0x0102_0304_0506_0708));
+
+        assert_eq!(token, [1, 1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn a_token_of_an_unknown_format_is_refused() {
+        let unknown = [2, 0, 0, 0, 0, 0, 0, 0, 1];
+        let unformatted = 0x16_B374_D848_u64.to_be_bytes();
+
+        assert!(matches!(
+            decode_token(&unknown),
+            Err(source::SourceError::Invalid(reason)) if reason.contains("format 2 is unknown")
+        ));
+        assert!(matches!(
+            decode_token(&unformatted),
             Err(source::SourceError::Invalid(_))
         ));
     }

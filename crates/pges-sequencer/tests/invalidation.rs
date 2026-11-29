@@ -177,7 +177,7 @@ async fn invalidate(container: &ContainerAsync<Postgres>) -> Result<()> {
     assert_eq!(halted, None);
     assert_eq!(
         token,
-        Some(resequenced.consistent_point.get().to_be_bytes().to_vec())
+        Some(common::logical_token(resequenced.consistent_point))
     );
 
     let running = f.start(common::fast()).await?;

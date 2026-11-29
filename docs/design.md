@@ -1073,7 +1073,8 @@ the halt, 43 recovered, 335 after.
 - Logical source (2026-11-25):
   - Slot `pges_<database oid>` (or `LogicalConfig::slot`), publication `pges`. Both are created if missing,
     and the publication is repaired: `ALTER PUBLICATION` adds missing non-outbox stores, with a warning.
-  - Token = the end LSN of the batch's last transaction, 8 bytes big-endian; empty means none.
+  - Token = format byte 1, then the end LSN of the batch's last transaction, 8 bytes big-endian; empty means
+    none. A new format gets a new first byte (schema.md, logical source).
   - `Source::keep_alive` stays a trait hook whose default never resolves, rather than a background task
     owning the stream.
   - Slot loss is a typed `logical::SlotLost` boxed in `SourceError::Halt`, for now. `SourceError::Halt` is a
