@@ -2341,70 +2341,82 @@ impl handler::PgHandler for FirstWaits {
 /// the fence where they were, so reading the cursor again tells nothing: reading the same page and being
 /// refused again would go on forever, the handler called again each time. A `run_pg` batch is refused
 /// earlier, by the lock on the subscription's row that begins its transaction (`subscription/hold.sql`,
-/// which checks the crate's version as the renewal does), so its handler is not called at all.
+/// which checks the crate's version as the renewal does), so its handler is not called at all. A schema
+/// behind the crate stops it the same way, with `SchemaBehind`.
 ///
-/// The first batch's handler waits while the test raises `min_compatible` and locks the log, so the next page
-/// is read only after more than half of the lease has gone: its checkpoint renews the lease, and no renewal
-/// runs before it.
+/// The first batch's handler waits while the test raises `min_compatible` (or sets the schema back) and locks
+/// the log, so the next page is read only after more than half of the lease has gone: its checkpoint renews
+/// the lease, and no renewal runs before it.
 #[tokio::test]
 async fn a_migration_past_the_crate_stops_a_subscription_at_a_renewing_checkpoint() -> Result<()> {
-    for pg in [false, true] {
-        for empty in [false, true] {
-            let case = format!("run_pg {pg}, empty page {empty}");
-            let f = Fixture::new(pges_postgres::store::Outbox::Disabled).await?;
-            f.append(Cat::Jobs, stream::StreamId::new_v7(), 1).await?;
-            let next = if empty { Cat::Orders } else { Cat::Jobs };
-            f.append(next, stream::StreamId::new_v7(), 1).await?;
-            f.sequence_all().await?;
+    for behind in [false, true] {
+        for pg in [false, true] {
+            for empty in [false, true] {
+                let case = format!("schema behind {behind}, run_pg {pg}, empty page {empty}");
+                let f = Fixture::new(pges_postgres::store::Outbox::Disabled).await?;
+                f.append(Cat::Jobs, stream::StreamId::new_v7(), 1).await?;
+                let next = if empty { Cat::Orders } else { Cat::Jobs };
+                f.append(next, stream::StreamId::new_v7(), 1).await?;
+                f.sequence_all().await?;
 
-            let handler = FirstWaits::new();
-            let builder = f
-                .store
-                .subscription(subscription_name!("old"))
-                .categories(non_empty![category!("jobs")])
-                .batch_size(NonZeroU32::new(1).unwrap())
-                .lease(interval!(400 ms));
-            let running = common::Running::spawn(if pg {
-                builder.run_pg(handler.clone())
-            } else {
-                builder.run(handler.clone())
-            });
+                let handler = FirstWaits::new();
+                let builder = f
+                    .store
+                    .subscription(subscription_name!("old"))
+                    .categories(non_empty![category!("jobs")])
+                    .batch_size(NonZeroU32::new(1).unwrap())
+                    .lease(interval!(400 ms));
+                let running = common::Running::spawn(if pg {
+                    builder.run_pg(handler.clone())
+                } else {
+                    builder.run(handler.clone())
+                });
 
-            tokio::time::timeout(Duration::from_secs(10), handler.entered.notified())
-                .await
-                .context("the first batch was not delivered")?;
-            let updated = sqlx::query(
-                "UPDATE pges.scopes SET schema_version = 9, min_compatible = 9 WHERE scope = 'es'",
+                tokio::time::timeout(Duration::from_secs(10), handler.entered.notified())
+                    .await
+                    .context("the first batch was not delivered")?;
+                let updated = sqlx::query(
+                "UPDATE pges.scopes SET schema_version = $1, min_compatible = $1 WHERE scope = 'es'",
             )
+            .bind(if behind { 0 } else { 9 })
             .execute(&f.pool)
             .await?;
-            assert_eq!(updated.rows_affected(), 1);
-            let mut lock = f.pool.begin().await?;
-            sqlx::query("LOCK TABLE es.log IN ACCESS EXCLUSIVE MODE")
-                .execute(&mut *lock)
-                .await?;
-            handler.go.notify_one();
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            lock.rollback().await?;
+                assert_eq!(updated.rows_affected(), 1);
+                let mut lock = f.pool.begin().await?;
+                sqlx::query("LOCK TABLE es.log IN ACCESS EXCLUSIVE MODE")
+                    .execute(&mut *lock)
+                    .await?;
+                handler.go.notify_one();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                lock.rollback().await?;
 
-            let stopped = running.stopped().await;
-            let calls = handler.calls();
-            let error =
-                stopped.with_context(|| format!("{case}: the handler was called {calls} times"))?;
-            assert!(
-                matches!(
-                    &error,
-                    subscription::SubscribeError::CrateTooOld { scope, min_compatible, .. }
-                        if scope == "es" && min_compatible.get() == 9
-                ),
-                "{case}: {error}"
-            );
-            assert_eq!(
-                calls,
-                if empty || pg { 1 } else { 2 },
-                "{case}: the refused batch was handled again, or a run batch not at all"
-            );
-            f.finish().await?;
+                let stopped = running.stopped().await;
+                let calls = handler.calls();
+                let error = stopped
+                    .with_context(|| format!("{case}: the handler was called {calls} times"))?;
+                assert!(
+                    if behind {
+                        matches!(
+                            &error,
+                            subscription::SubscribeError::SchemaBehind { scope, database, .. }
+                                if scope == "es" && database.get() == 0
+                        )
+                    } else {
+                        matches!(
+                            &error,
+                            subscription::SubscribeError::CrateTooOld { scope, min_compatible, .. }
+                                if scope == "es" && min_compatible.get() == 9
+                        )
+                    },
+                    "{case}: {error}"
+                );
+                assert_eq!(
+                    calls,
+                    if empty || pg { 1 } else { 2 },
+                    "{case}: the refused batch was handled again, or a run batch not at all"
+                );
+                f.finish().await?;
+            }
         }
     }
     Ok(())
