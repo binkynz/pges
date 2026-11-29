@@ -1093,7 +1093,8 @@ The first `.categories(..)` takes a `NonEmpty<CategoryName>`, later ones any ite
   start (schema.md, All categories). It cannot be combined with listed categories (it does not compile); a
   builder with neither has no `run`. A cursor behind any category's horizon fails with
   `CursorBeforeHorizon`. A deleted stream's log rows are skipped; a log row whose commit is missing for
-  any other reason, with no horizon past the cursor, fails with `Corrupt`. Wakers get an empty
+  any other reason, with no horizon past the cursor, is read again until the commit is visible, and fails
+  with `Corrupt` after 10 s (schema.md, Missing commits). Wakers get an empty
   `known.categories()`, which means the whole store.
 - `.sharded(n)`: `n` shards (1 to 1024) by the stream id's hash (schema.md, Sharded reads), each with its own
   cursor, lease and fence. Order holds within a stream only; a handler sees no order between streams of
@@ -1733,6 +1734,9 @@ pub enum ResequenceError {
 - Requirements: `wal_level = logical`; a role with `REPLICATION`, allowed by `pg_hba.conf` to connect to the
   database; room in `max_replication_slots` and `max_wal_senders`. Writers with `synchronous_commit = off`
   add up to `wal_writer_delay` to sequencing latency.
+- A transaction is sequenced only once it is visible on the primary (schema.md, Logical source). Writers
+  that wait for a synchronous standby (`synchronous_commit = remote_apply`, or a standby that is slow to
+  confirm) hold back the commits after theirs until the wait ends.
 
 The outbox source keeps causal order because each `pending` row is inserted at the end of its append: if B
 saw A's commit, B's insert ran after A committed, so B's `seq` is higher. It needs an uncached sequence, and

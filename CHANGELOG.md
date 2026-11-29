@@ -6,6 +6,19 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 
 ## [Unreleased]
 
+### Fixed
+
+- The logical source no longer sequences a commit before it is visible on the primary. A writer waiting for
+  a synchronous standby (such as `synchronous_commit = remote_apply`) could be decoded first, and listed
+  subscriptions then skipped its events while store-wide ones stopped with `Corrupt`.
+- Subscriptions and backfills no longer skip a log row whose commit is missing for no known reason. They read
+  the page again until the commit is visible and fail with `Corrupt` after 10 s. Listed reads now check
+  `deleted_commits` like store-wide reads.
+
+### Added
+
+- `pges-testing`: `replica::Pair::start_synchronous`, a production-like primary with a synchronous standby.
+
 ## [0.1.0] - 2026-11-28
 
 The first release: `pges`, `pges-core`, `pges-derive`, `pges-postgres`, `pges-subscribe`, `pges-sequencer`,

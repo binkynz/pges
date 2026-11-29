@@ -701,8 +701,9 @@ In two steps:
   reads the category's horizon and start again (`horizons.sql`). If the horizon is now above the read's
   floor and above `skip_through`, the read raises `CursorBeforeHorizon`; if the category's horizon is at or
   below `skip_through` and its start is above the floor, the page is read again from the new start.
-  Otherwise the log row is skipped, as for a stream `delete_stream` deleted; listed-category reads do not
-  consult `deleted_commits`, so they cannot tell such a commit from a corrupt one.
+  Otherwise, as for a store-wide read, a commit that `deleted_commits` records (`delete_stream`), or that
+  retention dropped from a category the reader skips, is skipped. Any other missing commit is not visible
+  yet (Missing commits, below).
 - The cut comes from the log rows (`$4` rows read means a full page), not from the commits fetched, so
   skipped rows still move the cursor.
 - `$3` is `H`, below. A single-category subscription uses it too, so one rule covers one or more categories.
@@ -717,7 +718,8 @@ each has its own snapshot and its own `LIMIT`. The client:
 
 1. Reads `H`, the store's newest position, 0 for an empty log (`crates/pges-subscribe/sql/read/head.sql`). The
    sequencer writes log rows in order, one transaction at a time, so every position at or below `H` is already
-   visible. If `H` is at or below the cursor, no category is read.
+   visible. It writes a log row only for a commit visible on the primary, so the commits are visible too. If
+   `H` is at or below the cursor, no category is read.
 2. Runs each category's log query with `$3 = H`, each against that category's horizon (or start, above).
 3. Lets `cut` be the smallest last row position over the categories that returned exactly `LIMIT` rows, or
    `H` if none did.
@@ -776,13 +778,21 @@ a type id not yet loaded.
 - The client keys fetched commits and the `deleted_commits` records by (category, commit id), like the
   tables: caller-chosen commit ids may repeat across categories, and two such commits in one page keep their
   own data.
-- Any other missing commit means retention ran in between: the client checks the highest horizon above
+- Any other missing commit may mean retention ran in between: the client checks the highest horizon above
   `skip_through`, which is at or above the dropped commit's own category horizon. If that horizon is not
-  past the cursor, the missing commit is `Corrupt`.
+  past the cursor, the commit is not visible yet (Missing commits, below).
 - The lookup runs on the primary, also for replica reads: a commit missing from a replica's fetch was
   deleted by a transaction the primary already shows. It runs after the fetch, and the delete and its
   `deleted_commits` insert are one statement, so a delete landing between the log read and the fetch is
   already visible to it.
+
+**Missing commits.** A log row whose commit neither the fetch, `deleted_commits` nor retention explains names
+a commit that is not visible yet: a source sequenced it while its writer still waited for a synchronous
+standby. The built-in sources never do, so this is defence in depth. The page decision is a pure function
+(`crates/pges-subscribe/src/read/plan.rs`): the page delivers the rows before that row and ends just below
+the commit's first position, so the next page starts with it. When no row comes before it, the page is empty
+and the subscription reads it again after 1 ms, doubling up to 50 ms, renewing its lease meanwhile. A commit
+still missing after 10 s fails the read with `Corrupt` ("a log row whose commit did not become visible").
 
 **Sharded reads** (`.sharded(n)`). The shard of a stream (`crates/pges-subscribe/sql/read/commits_sharded.sql`)
 is the first 8 bytes of the SHA-256 of the id's 16 bytes, as a big-endian integer without its sign bit, modulo
@@ -963,6 +973,16 @@ consistent point stored as the token (`crates/pges-sequencer/sql/logical/store_i
   were skipped.
 - Token: `source = 'logical'`; `source_token` is the end LSN of the last transaction of the batch, 8 bytes
   big-endian; empty means none. `open` drops every transaction that ends at or below it.
+- A transaction is handed out only once it is visible on the primary
+  (`crates/pges-sequencer/sql/logical/running.sql`, on the sequencer's pool, outside the batch transaction).
+  Decoding sends a commit once it is flushed, or with `synchronized_standby_slots` once those standbys
+  flushed it. The writer's rows become visible only when it leaves the running set, after its wait for
+  synchronous standbys: with `synchronous_commit = remote_apply`, after the standby replayed the commit.
+  `pg_xact_status` already reports `committed` during that wait, so the check reads a new snapshot's running
+  transactions instead. `ready` checks the buffered transactions' xids (pgoutput's `Begin.xid`, 32 bits) and
+  returns once the front one is visible; `next` hands out only that visible prefix, so WAL order holds and
+  one waiting writer holds back the transactions after it. It checks again after 1 ms, doubling up to 50 ms,
+  keeps sending status updates, and logs a warning every 10 s. The wait ends when the writer's does.
 - `ack` confirms only persisted tokens, and nothing else confirms the slot. While idle (nothing buffered, no
   transaction open), a keepalive's `wal_end`, or the end LSN of a transaction with nothing to sequence,
   becomes the idle position. Once `status_interval` has passed since the last one, `ready` returns and
