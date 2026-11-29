@@ -29,15 +29,31 @@ pub(crate) struct Keepalive {
 }
 
 impl Keepalive {
-    /// Probes after a third of the lease idle, then every sixth, and gives up after 3 unanswered probes:
-    /// about 5/6 of the lease, at least 4 s, since the settings count whole seconds.
-    pub(crate) fn for_lease(lease: Duration) -> Self {
-        let seconds = |d: Duration| i32::try_from(d.as_secs()).unwrap_or(i32::MAX).max(1);
+    /// Probes after a third of the lease idle, then every sixth, and gives up after [`KEEPALIVE_PROBES`]
+    /// unanswered probes: about 5/6 of the lease, at least 4 s, since the settings count whole seconds.
+    pub(crate) const fn for_lease(lease: Duration) -> Self {
+        let seconds = lease.as_secs();
+
         Self {
-            idle: seconds(lease / 3),
-            interval: seconds(lease / 6),
-            count: 3,
+            idle: whole_seconds(seconds / 3),
+            interval: whole_seconds(seconds / 6),
+            count: KEEPALIVE_PROBES,
         }
+    }
+}
+
+/// Unanswered keepalive probes before the server drops the connection. With a probe every sixth of the
+/// lease after a third of it idle, three end the connection at about 5/6 of the lease, inside it.
+const KEEPALIVE_PROBES: i32 = 3;
+
+/// `seconds` as a keepalive setting: at least 1, since 0 means the system default, and at most `i32::MAX`.
+const fn whole_seconds(seconds: u64) -> i32 {
+    if seconds == 0 {
+        1
+    } else if seconds > i32::MAX.unsigned_abs() as u64 {
+        i32::MAX
+    } else {
+        seconds as i32
     }
 }
 
@@ -54,6 +70,56 @@ pub(super) struct Term {
     pub(super) stored: Vec<category::CategoryId>,
     pub(super) stored_shards: i16,
     pub(super) cursor_state: checkpoint::CursorState,
+}
+
+impl Term {
+    /// The term an acquire's `row` opened, with its lease lasting until `deadline`; `None` if the row took
+    /// no shard. A taken shard with a NULL column is [`Corrupt`](subscription::SubscribeError::Corrupt).
+    pub(super) fn taken(
+        row: sql::statement::acquire::Row,
+        deadline: Instant,
+    ) -> Result<Option<Self>, subscription::SubscribeError> {
+        let Some(shard) = row.shard else {
+            return Ok(None);
+        };
+        let (Some(fence), Some(position), Some(skip_through), Some(shards), Some(category_ids)) = (
+            row.fence,
+            row.position,
+            row.skip_through,
+            row.shards,
+            row.category_ids,
+        ) else {
+            return Err(subscription::SubscribeError::Corrupt {
+                position: position::Position::BEGINNING,
+                reason: "a taken subscription lease came back with a NULL column",
+            });
+        };
+
+        let mut stored: Vec<category::CategoryId> = category_ids
+            .into_iter()
+            .map(category::CategoryId::new)
+            .collect();
+        stored.sort_unstable();
+
+        Ok(Some(Self {
+            shard,
+            fence,
+            cursor: position::Position::from_i64(position).unwrap_or(position::Position::BEGINNING),
+            skip_through: position::Position::from_i64(skip_through)
+                .unwrap_or(position::Position::BEGINNING),
+            deadline,
+            stored,
+            stored_shards: shards,
+            cursor_state: checkpoint::CursorState::Confirmed,
+        }))
+    }
+
+    /// When the lease is due for renewal: once less than half of `lease` is left.
+    pub(super) fn renew_at(&self, lease: Duration) -> Instant {
+        self.deadline
+            .checked_sub(lease / 2)
+            .unwrap_or_else(Instant::now)
+    }
 }
 
 /// Whether the lease was still held after renewals on the side connection.
@@ -93,39 +159,7 @@ impl ctx::Ctx {
             };
         }
 
-        let Some(shard) = row.shard else {
-            return Ok(None);
-        };
-        let (Some(fence), Some(position), Some(skip_through), Some(shards), Some(category_ids)) = (
-            row.fence,
-            row.position,
-            row.skip_through,
-            row.shards,
-            row.category_ids,
-        ) else {
-            return Err(subscription::SubscribeError::Corrupt {
-                position: position::Position::BEGINNING,
-                reason: "a taken subscription lease came back with a NULL column",
-            });
-        };
-
-        let mut stored: Vec<category::CategoryId> = category_ids
-            .into_iter()
-            .map(category::CategoryId::new)
-            .collect();
-        stored.sort_unstable();
-
-        Ok(Some(Term {
-            shard,
-            fence,
-            cursor: position::Position::from_i64(position).unwrap_or(position::Position::BEGINNING),
-            skip_through: position::Position::from_i64(skip_through)
-                .unwrap_or(position::Position::BEGINNING),
-            deadline: sent + self.lease,
-            stored,
-            stored_shards: shards,
-            cursor_state: checkpoint::CursorState::Confirmed,
-        }))
+        Term::taken(row, sent + self.lease)
     }
 
     /// Renews the lease in autocommit on a pool connection. Returns the new deadline, or `None` if the fence
@@ -160,9 +194,7 @@ impl ctx::Ctx {
 
     /// When the lease is due for renewal: once less than half of it is left.
     pub(super) fn renew_at(&self, term: &Term) -> Instant {
-        term.deadline
-            .checked_sub(self.lease / 2)
-            .unwrap_or_else(Instant::now)
+        term.renew_at(self.lease)
     }
 
     /// Ends a term whose lease renewal or fenced checkpoint was refused. Renewals are also refused once a
@@ -273,5 +305,114 @@ pub(super) async fn renewing<T>(
 pub(super) fn renew(term: &mut Term, renewed: Option<Instant>) {
     if let Some(deadline) = renewed {
         term.deadline = deadline;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn taken_row(shard: Option<i16>) -> sql::statement::acquire::Row {
+        sql::statement::acquire::Row {
+            incompatible: Some(false),
+            shard,
+            fence: Some(7),
+            position: Some(42),
+            skip_through: Some(0),
+            shards: Some(2),
+            category_ids: Some(vec![3, 1, 2]),
+        }
+    }
+
+    #[test]
+    fn a_row_without_a_shard_takes_no_term() {
+        let taken = Term::taken(taken_row(None), Instant::now()).unwrap();
+
+        assert!(taken.is_none());
+    }
+
+    #[test]
+    fn a_taken_row_opens_a_term_with_sorted_categories() {
+        let deadline = Instant::now();
+
+        let term = Term::taken(taken_row(Some(1)), deadline).unwrap().unwrap();
+
+        assert_eq!((term.shard, term.fence, term.stored_shards), (1, 7, 2));
+        assert_eq!(term.cursor, pges_core::position!(42));
+        assert_eq!(term.skip_through, position::Position::BEGINNING);
+        assert_eq!(term.deadline, deadline);
+        assert_eq!(
+            term.stored,
+            [1, 2, 3].map(category::CategoryId::new).to_vec()
+        );
+        assert_eq!(term.cursor_state, checkpoint::CursorState::Confirmed);
+    }
+
+    #[test]
+    fn a_taken_row_with_a_null_column_is_corrupt() {
+        let mut row = taken_row(Some(0));
+        row.category_ids = None;
+
+        let taken = Term::taken(row, Instant::now());
+
+        assert!(matches!(
+            taken,
+            Err(subscription::SubscribeError::Corrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn renewal_is_due_at_half_the_lease() {
+        let now = Instant::now();
+        let mut term = Term::taken(taken_row(Some(0)), now + Duration::from_secs(15))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            term.renew_at(Duration::from_secs(15)),
+            now + Duration::from_millis(7_500)
+        );
+
+        term.deadline = now;
+        assert!(term.renew_at(Duration::from_secs(15)) <= Instant::now());
+    }
+
+    #[test]
+    fn keepalives_follow_the_lease() {
+        assert_eq!(
+            Keepalive::for_lease(Duration::from_secs(15)),
+            Keepalive {
+                idle: 5,
+                interval: 2,
+                count: 3
+            }
+        );
+        assert_eq!(
+            Keepalive::for_lease(Duration::from_millis(1)),
+            Keepalive {
+                idle: 1,
+                interval: 1,
+                count: 3
+            }
+        );
+        assert_eq!(Keepalive::for_lease(Duration::MAX).idle, i32::MAX);
+    }
+
+    proptest! {
+        /// Whole seconds of a fraction of the lease are the fraction of its whole seconds.
+        #[test]
+        fn keepalives_count_whole_seconds_of_the_lease(secs in 0..100_000_u64, nanos in 0..1_000_000_000_u32) {
+            let lease = Duration::new(secs, nanos);
+            let seconds = |d: Duration| i32::try_from(d.as_secs()).unwrap_or(i32::MAX).max(1);
+
+            let keepalive = Keepalive::for_lease(lease);
+
+            prop_assert_eq!(keepalive.idle, seconds(lease / 3));
+            prop_assert_eq!(keepalive.interval, seconds(lease / 6));
+        }
     }
 }

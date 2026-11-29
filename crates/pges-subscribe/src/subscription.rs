@@ -833,13 +833,18 @@ impl Default for RetryPolicy {
     /// 100 ms backoff, 5 attempts.
     fn default() -> Self {
         Self {
-            backoff: pges_core::interval!(100 ms),
+            backoff: DEFAULT_BACKOFF,
             max_attempts: DEFAULT_MAX_ATTEMPTS,
         }
     }
 }
 
-/// Attempts of [`RetryPolicy::default`].
+/// First backoff of [`RetryPolicy::default`]: short, as most transient errors (a serialization failure, a
+/// lock timeout) clear at once.
+const DEFAULT_BACKOFF: interval::Interval = pges_core::interval!(100 ms);
+
+/// Attempts of [`RetryPolicy::default`]: with its 100 ms backoff, a batch is given up after about 1.5 s of
+/// transient failures.
 const DEFAULT_MAX_ATTEMPTS: NonZeroU32 = match NonZeroU32::new(5) {
     Some(attempts) => attempts,
     None => NonZeroU32::MIN,
@@ -1066,13 +1071,20 @@ impl From<sqlx::Error> for SubscribeError {
     }
 }
 
-/// The longest wait between handler attempts.
+/// The longest wait between handler attempts: a handler that keeps failing is still retried about twice a
+/// minute.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-const DEFAULT_LEASE: interval::Interval = pges_core::interval!(15 s);
+/// [`Builder::lease`]'s default: a standby takes over within 15 s of its holder dying, and a holder renews
+/// every 7.5 s or so.
+pub(crate) const DEFAULT_LEASE: interval::Interval = pges_core::interval!(15 s);
+/// [`Builder::acquire_interval`]'s default: a standby notices a free lease within a second.
 const DEFAULT_ACQUIRE_INTERVAL: interval::Interval = pges_core::interval!(1 s);
+/// [`Builder::retry_interval`]'s default: a database or waker outage costs one try a second.
 const DEFAULT_RETRY_INTERVAL: interval::Interval = pges_core::interval!(1 s);
+/// [`Builder::max_idle`]'s default: one read of the log per 30 s bounds how late a silent waker delivers.
 const DEFAULT_MAX_IDLE: interval::Interval = pges_core::interval!(30 s);
+/// [`Builder::batch_size`]'s default: fewer reads per event while catching up, small batches once caught up.
 const DEFAULT_BATCH_SIZE: NonZeroU32 = match NonZeroU32::new(1024) {
     Some(size) => size,
     None => NonZeroU32::MIN,
