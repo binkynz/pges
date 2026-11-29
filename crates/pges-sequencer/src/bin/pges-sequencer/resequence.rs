@@ -47,7 +47,7 @@ pub(crate) async fn run(resequence: Resequence, failover_env: Option<&str>) -> E
     match recover(&resequence.database, logical, &config).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            tracing::error!(%error, "resequence failed");
+            tracing::error!(target: crate::LOG_TARGET, %error, "resequence failed");
             ExitCode::FAILURE
         }
     }
@@ -83,6 +83,7 @@ async fn recover(
     let resequenced = outcome?;
     for store in &resequenced.stores {
         tracing::info!(
+            target: crate::LOG_TARGET,
             store = %store.store,
             commits = store.commits,
             last_position = %store.last_position,
@@ -90,6 +91,7 @@ async fn recover(
         );
     }
     tracing::info!(
+        target: crate::LOG_TARGET,
         slot = %resequenced.slot,
         consistent_point = %resequenced.consistent_point,
         "resequenced; start the sequencers"

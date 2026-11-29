@@ -44,7 +44,7 @@ pub(crate) async fn run(migrate: &Migrate) -> ExitCode {
     match migrate_and_report(migrate).await {
         Ok(code) => code,
         Err(error) => {
-            tracing::error!(%error, "migrate failed");
+            tracing::error!(target: crate::LOG_TARGET, %error, "migrate failed");
             ExitCode::FAILURE
         }
     }

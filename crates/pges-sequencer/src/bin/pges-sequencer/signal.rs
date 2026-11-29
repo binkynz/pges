@@ -38,7 +38,12 @@ impl Signals {
             let listen = |kind: SignalKind, name: &str| match signal(kind) {
                 Ok(listener) => Some(listener),
                 Err(error) => {
-                    tracing::warn!(%error, signal = name, "cannot listen for the signal");
+                    tracing::warn!(
+                        target: crate::LOG_TARGET,
+                        %error,
+                        signal = name,
+                        "cannot listen for the signal",
+                    );
                     None
                 }
             };
@@ -87,6 +92,7 @@ impl Received {
 /// Logs the signal that began the shutdown.
 pub(crate) fn log_shutdown(signal: Received) {
     tracing::info!(
+        target: crate::LOG_TARGET,
         ?signal,
         "shutting down; a second SIGINT or SIGTERM exits at once"
     );
@@ -100,6 +106,7 @@ pub(crate) fn exit_on_next_signal(mut signals: Signals) {
     tokio::spawn(async move {
         let signal = signals.recv().await;
         tracing::error!(
+            target: crate::LOG_TARGET,
             ?signal,
             "shutdown forced by a second signal; exiting without waiting to release the lease"
         );

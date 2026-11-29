@@ -28,7 +28,7 @@ pub(crate) async fn run(bootstrap: Bootstrap, failover_env: Option<&str>) -> Exi
     match create(&bootstrap.database, logical).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            tracing::error!(%error, "bootstrap failed");
+            tracing::error!(target: crate::LOG_TARGET, %error, "bootstrap failed");
             ExitCode::FAILURE
         }
     }
@@ -45,12 +45,20 @@ async fn create(
     pool.close().await;
     let slot = source.slot().map(ToString::to_string).unwrap_or_default();
     match outcome? {
-        logical::Bootstrap::Created => tracing::info!(%slot, "created the replication slot"),
-        logical::Bootstrap::Exists => tracing::info!(%slot, "the replication slot exists"),
-        logical::Bootstrap::FailoverChanged => {
-            tracing::info!(%slot, "changed the replication slot's failover setting")
+        logical::Bootstrap::Created => {
+            tracing::info!(target: crate::LOG_TARGET, %slot, "created the replication slot")
         }
-        other => tracing::info!(%slot, outcome = ?other, "bootstrapped"),
+        logical::Bootstrap::Exists => {
+            tracing::info!(target: crate::LOG_TARGET, %slot, "the replication slot exists")
+        }
+        logical::Bootstrap::FailoverChanged => {
+            tracing::info!(
+                target: crate::LOG_TARGET,
+                %slot,
+                "changed the replication slot's failover setting",
+            )
+        }
+        other => tracing::info!(target: crate::LOG_TARGET, %slot, outcome = ?other, "bootstrapped"),
     }
 
     Ok(())
