@@ -103,7 +103,8 @@ pub(super) struct Term {
 
 impl Term {
     /// The term an acquire's `row` opened, with its lease lasting until `deadline`; `None` if the row took
-    /// no shard. A taken shard with a NULL column is [`Corrupt`](subscription::SubscribeError::Corrupt).
+    /// no shard. A taken shard with a NULL column or a negative position is
+    /// [`Corrupt`](subscription::SubscribeError::Corrupt).
     pub(super) fn taken(
         row: sql::statement::acquire::Row,
         deadline: Instant,
@@ -124,6 +125,15 @@ impl Term {
             });
         };
 
+        let (Some(cursor), Some(skip_through)) = (
+            position::Position::from_i64(position),
+            position::Position::from_i64(skip_through),
+        ) else {
+            return Err(subscription::SubscribeError::Corrupt {
+                position: position::Position::BEGINNING,
+                reason: "a taken subscription lease came back with a negative position",
+            });
+        };
         let mut stored: Vec<category::CategoryId> = category_ids
             .into_iter()
             .map(category::CategoryId::new)
@@ -133,9 +143,8 @@ impl Term {
         Ok(Some(Self {
             shard,
             fence,
-            cursor: position::Position::from_i64(position).unwrap_or(position::Position::BEGINNING),
-            skip_through: position::Position::from_i64(skip_through)
-                .unwrap_or(position::Position::BEGINNING),
+            cursor,
+            skip_through,
             deadline,
             stored,
             stored_shards: shards,
@@ -411,6 +420,22 @@ mod tests {
 
         term.deadline = now;
         assert!(term.renew_at(Duration::from_secs(15)) <= Instant::now());
+    }
+
+    #[test]
+    fn a_taken_row_with_a_negative_position_is_corrupt() {
+        for (position, skip_through) in [(-1, 0), (42, -1)] {
+            let mut row = taken_row(Some(0));
+            row.position = Some(position);
+            row.skip_through = Some(skip_through);
+
+            let taken = Term::taken(row, Instant::now());
+
+            assert!(
+                matches!(taken, Err(subscription::SubscribeError::Corrupt { .. })),
+                "{position} {skip_through}"
+            );
+        }
     }
 
     #[test]

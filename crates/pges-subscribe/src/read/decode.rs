@@ -127,21 +127,21 @@ pub(super) struct CommitRow {
     pub(super) payload: Vec<u8>,
 }
 
-/// The position and version of a commit's first event, from its last event's and its `event_count` (at
-/// least 1, as the `commits` CHECK requires). The error is why the row is corrupt.
+/// The position and version of a commit's first event, from its last event's and its `event_count`. The
+/// error is why the row is corrupt: a count of 0, which the `commits` CHECK rules out, is one.
 fn first_event(
     last_position: position::Position,
     last_version: i64,
     event_count: u16,
 ) -> Result<(u64, u64), &'static str> {
-    let count = u64::from(event_count);
+    let span = event_count.checked_sub(1).ok_or("event_count 0")?;
     let first_position = last_position
         .get()
-        .checked_sub(count - 1)
+        .checked_sub(u64::from(span))
         .filter(|first| *first >= 1)
         .ok_or("event_count larger than last_position")?;
     let first_version = last_version
-        .checked_sub(i64::from(event_count) - 1)
+        .checked_sub(i64::from(span))
         .and_then(|first| u64::try_from(first).ok())
         .ok_or("event_count larger than last_version")?;
 
@@ -174,6 +174,11 @@ mod tests {
             first_event(at(9), -1, 1),
             Err("event_count larger than last_version")
         );
+    }
+
+    #[test]
+    fn a_commit_of_no_events_is_corrupt() {
+        assert_eq!(first_event(at(5), 5, 0), Err("event_count 0"));
     }
 
     #[test]
