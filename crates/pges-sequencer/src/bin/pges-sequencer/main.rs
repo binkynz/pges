@@ -32,8 +32,8 @@
 //! client certificates signed by that CA. The files are read, and checked, before anything connects.
 //!
 //! Every option can also be set through the environment variable named in `--help`. Durations take a unit:
-//! `250ms`, `10s`, `1m`; each is at most 30 days, and every one except `--token-interval` at least 1 ms. An
-//! invalid option, or an option of the other source (`--slot`, `--replication-url`, `--failover`,
+//! `250ms`, `10s`, `1m`, `2h`; each is at most 30 days, and every one except `--token-interval` at least
+//! 1 ms. An invalid option, or an option of the other source (`--slot`, `--replication-url`, `--failover`,
 //! `--no-failover` or `PGES_FAILOVER` with `--source outbox`; `--recheck-interval` with `--source logical`),
 //! exits with status 2 before anything connects. Logs go to stderr; `RUST_LOG` filters them (default
 //! `info`).
