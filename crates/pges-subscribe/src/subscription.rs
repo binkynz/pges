@@ -288,6 +288,8 @@ mod sealed {
     pub trait Store {}
 
     impl Store for super::store::Store {}
+
+    pub trait Tuple {}
 }
 
 /// Configures a subscription. Choose its categories first ([`Builder::category`], [`Builder::categories_of`],
@@ -887,14 +889,16 @@ const DEFAULT_MAX_ATTEMPTS: NonZeroU32 = match NonZeroU32::new(5) {
 };
 
 /// The event types of a tuple of [`event::Event`]s, for [`Builder::categories_of`]. Implemented for tuples of
-/// one to eight event types.
-pub trait Categories {
+/// one to eight event types. Sealed.
+pub trait Categories: sealed::Tuple {
     /// The categories of the tuple's event types, in order.
     fn names() -> non_empty::NonEmpty<category::CategoryName>;
 }
 
 macro_rules! categories_for_tuple {
     ($first:ident $(, $rest:ident)*) => {
+        impl<$first: event::Event $(, $rest: event::Event)*> sealed::Tuple for ($first, $($rest,)*) {}
+
         impl<$first: event::Event $(, $rest: event::Event)*> Categories for ($first, $($rest,)*) {
             fn names() -> non_empty::NonEmpty<category::CategoryName> {
                 non_empty::NonEmpty::new($first::CATEGORY, [$($rest::CATEGORY),*])

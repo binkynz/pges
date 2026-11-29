@@ -85,6 +85,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 - `RawEvent::data` is a `bytes::Bytes` instead of a `Vec<u8>`. The events of a commit share its payload, so
   a batch no longer copies each event's data out of it. It derefs to `&[u8]`; `data.to_vec()` gives a
   `Vec<u8>`.
+- `subscription::Categories` is sealed; it stays implemented for tuples of one to eight event types.
 - `DbError::code` returns `Option<&str>` instead of `Option<String>`: `error.code().as_deref() == Some("40001")`
   becomes `error.code() == Some("40001")`.
 ### Removed
