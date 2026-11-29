@@ -6,6 +6,7 @@ published crate.
 
 Detail: [schema.md](schema.md) (tables, column order, queries, partitions, roles), [api.md](api.md)
 (crates, features, Rust API, sources, wake-ups, versioning), DDL in `../crates/pges-postgres/migrations/`.
+The sequencer and subscription protocol is model checked in TLA+: [../spec/README.md](../spec/README.md).
 
 ## Goals
 
