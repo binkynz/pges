@@ -71,10 +71,14 @@ pub(crate) enum Command {
     /// Creates the logical source's publication and replication slot if they are missing, then exits. Run it
     /// after the migrations and before writers start, so the slot exists before the first append.
     #[cfg(feature = "source-logical")]
+    #[command(mut_arg("database_url", |arg| {
+        arg.help("The database whose publication and slot to create")
+    }))]
     Bootstrap(bootstrap::Bootstrap),
     /// Recovers a halted database: replaces the lost replication slot, sequences the commits it never
     /// delivered, and clears pges.sequencer.halted. Stop every sequencer first.
     #[cfg(feature = "source-logical")]
+    #[command(mut_arg("database_url", |arg| arg.help("The halted database to recover")))]
     Resequence(resequence::Resequence),
 }
 

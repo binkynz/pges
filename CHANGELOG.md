@@ -35,6 +35,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 
 ### Fixed
 
+- `pges-sequencer bootstrap --help` and `resequence --help` describe `--database-url` as the database they
+  act on, not "the database to sequence".
 - The logical source no longer sequences a commit before it is visible on the primary. A writer waiting for
   a synchronous standby (such as `synchronous_commit = remote_apply`) could be decoded first, and listed
   subscriptions then skipped its events while store-wide ones stopped with `Corrupt`.
