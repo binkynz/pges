@@ -1,11 +1,7 @@
 //! Recovery after a halt of the logical source: a new slot, and log rows for the commits the old slot never
 //! delivered, found in the snapshot the new slot exports.
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    future::Future,
-    time::Duration,
-};
+use std::{collections::BTreeMap, future::Future, time::Duration};
 
 use sqlx::{
     Connection, Executor, PgConnection, PgPool, Postgres, pool::PoolConnection,
@@ -20,7 +16,7 @@ use pges_postgres::{
 };
 use pges_replication::{connection, error, name};
 
-use super::{progress, slot};
+use super::{progress, route, slot};
 use crate::{lease, log, logical, sequencer, source, sql::statement};
 
 /// Log rows written per statement.
@@ -33,7 +29,7 @@ pub(super) async fn run(
     let ttl = sequencer::pg_interval(config.lease.ttl());
     let renew_every = config.lease.renew();
 
-    let mut conn = source.pool.acquire().await?;
+    let mut conn = source.slot.pool().acquire().await?;
     check_writer_roles(&mut conn, &config.writer_roles).await?;
     let fence = match lease::acquire_halted(&mut conn, ttl).await? {
         lease::HaltedLease::Taken(fence) => fence,
@@ -112,16 +108,8 @@ impl logical::LogicalSource {
     /// Replaces the slot and finds the orphans in the snapshot exported at the new slot's consistent point.
     /// The new slot is dropped again if the search fails.
     async fn replace_slot_and_scan(&mut self) -> Result<Found, logical::ResequenceError> {
-        let prepared = self.prepare().await?;
-        if self
-            .routes
-            .values()
-            .any(|route| *route == logical::Route::Skipped)
-            && !self
-                .routes
-                .values()
-                .any(|route| matches!(route, logical::Route::Store(_)))
-        {
+        let prepared = self.slot.prepare(self.decoder.routes_mut()).await?;
+        if self.decoder.routes().only_outbox() {
             return Err(source::SourceError::Invalid(
                 "the database's stores use the outbox; there is no slot to resequence".to_owned(),
             )
@@ -131,7 +119,7 @@ impl logical::LogicalSource {
         let mut failover = connection::Failover::Disabled;
         if let Some(state) = &prepared.existing {
             if state.database.as_deref() != Some(prepared.database.name.as_str())
-                || state.plugin.as_deref() != Some("pgoutput")
+                || state.plugin.as_deref() != Some(slot::PLUGIN)
             {
                 return Err(source::SourceError::Invalid(format!(
                     "replication slot {slot} belongs to database {:?} with plugin {:?}; it is not this database's slot",
@@ -150,7 +138,7 @@ impl logical::LogicalSource {
             failover = set;
         }
 
-        let mut replication = self.connect_checked(&prepared.database).await?;
+        let mut replication = self.slot.connect_checked(&prepared.database).await?;
         if prepared.existing.is_some() {
             tracing::warn!(%slot, "dropping the old replication slot");
             match replication
@@ -177,7 +165,7 @@ impl logical::LogicalSource {
         tracing::info!(%slot, consistent_point = %created.consistent_point, "created a new replication slot");
 
         let scanned = match &created.snapshot {
-            Some(snapshot) => scan(&self.pool, snapshot, &self.routes).await,
+            Some(snapshot) => scan(self.slot.pool(), snapshot, self.decoder.routes()).await,
             None => Err(logical::transient_message("the new slot exported no snapshot").into()),
         };
         // The exported snapshot ends with the next command on this connection, so the drop comes after the
@@ -201,7 +189,7 @@ impl logical::LogicalSource {
     /// Drops the slot created by a resequence that then failed, so a sequencer cannot stream from it.
     async fn drop_new_slot(&self, slot: &name::SlotName) {
         let dropped = async {
-            let mut replication = slot::connect(&self.replication).await?;
+            let mut replication = self.slot.connect().await?;
             let dropped = replication
                 .drop_slot(slot, connection::DropWait::NoWait)
                 .await
@@ -274,13 +262,11 @@ async fn check_writer_roles(
 async fn scan(
     pool: &PgPool,
     snapshot: &name::SnapshotName,
-    routes: &HashMap<String, logical::Route>,
+    routes: &route::Routes,
 ) -> Result<Vec<StoreOrphans>, logical::ResequenceError> {
     let mut stores: BTreeMap<store::StoreId, store::StoreName> = BTreeMap::new();
-    for (schema, route) in routes {
-        if let logical::Route::Store(store) = route {
-            stores.insert(*store, slot::store_name(schema)?);
-        }
+    for (schema, store) in routes.stores() {
+        stores.insert(store, slot::store_name(schema)?);
     }
 
     let mut conn = pool.acquire().await?;
@@ -537,7 +523,7 @@ async fn release(
     if lease::release(conn, fence).await.is_ok() {
         return;
     }
-    let released = match source.pool.acquire().await {
+    let released = match source.slot.pool().acquire().await {
         Ok(mut fresh) => lease::release(&mut fresh, fence).await,
         Err(error) => Err(error),
     };
