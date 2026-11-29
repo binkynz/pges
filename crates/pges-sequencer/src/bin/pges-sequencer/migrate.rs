@@ -7,12 +7,12 @@ use sqlx::{Connection, PgConnection};
 
 use pges_core::interval;
 
-use crate::{arg::interval_arg, cli::Database};
+use crate::{arg, cli};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Migrate {
     #[command(flatten)]
-    pub(crate) database: Database,
+    pub(crate) database: cli::Database,
 
     /// Only report each scope's schema version against this release's migrations, and change nothing. Exits
     /// 1 when a scope is behind this release, no longer supports it, or has an edited migration.
@@ -27,19 +27,30 @@ pub(crate) struct Migrate {
 
     /// How long to wait in all for the migration lock and the stores' maintenance locks while other
     /// sessions hold them.
-    #[arg(long, env = "PGES_LOCK_WAIT", default_value = "60s", value_parser = interval_arg)]
+    #[arg(long, env = "PGES_LOCK_WAIT", default_value = "60s", value_parser = arg::interval_arg)]
     pub(crate) lock_wait: interval::Interval,
 }
 
-// The values of `--status`, so the struct holds no bool.
+/// The values of `--status`, so the struct holds no bool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum MigrateMode {
     Apply,
     Status,
 }
 
-/// Migrates every scope, or with `--status` only reports them, and prints the report to stdout.
-pub(crate) async fn run_migrate(migrate: &Migrate) -> Result<ExitCode, Box<dyn std::error::Error>> {
+/// Migrates every scope, or with `--status` only reports them, and prints the report to stdout. Exits 0
+/// when every scope is current or ahead of this release, and 1 otherwise or on an error.
+pub(crate) async fn run(migrate: &Migrate) -> ExitCode {
+    match migrate_and_report(migrate).await {
+        Ok(code) => code,
+        Err(error) => {
+            tracing::error!(%error, "migrate failed");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn migrate_and_report(migrate: &Migrate) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut conn = PgConnection::connect(&migrate.database.database_url).await?;
     if migrate.mode == MigrateMode::Apply {
         let config =
@@ -49,7 +60,7 @@ pub(crate) async fn run_migrate(migrate: &Migrate) -> Result<ExitCode, Box<dyn s
 
     let report = pges_postgres::migrate::status(&mut conn).await?;
     conn.close().await?;
-    print!("{}", migrate_report(&report));
+    print!("{}", report_text(&report));
     let ready = report.iter().all(|scope| {
         matches!(
             scope.state,
@@ -66,7 +77,7 @@ pub(crate) async fn run_migrate(migrate: &Migrate) -> Result<ExitCode, Box<dyn s
 
 /// One line per scope: its name, schema version, `min_compatible`, this release's newest migration, its
 /// state and the migrations it is missing.
-pub(crate) fn migrate_report(report: &[pges_postgres::migrate::ScopeStatus]) -> String {
+fn report_text(report: &[pges_postgres::migrate::ScopeStatus]) -> String {
     let mut text = format!(
         "{:<48} {:>7} {:>14} {:>8}  {:<17} pending\n",
         "scope", "version", "min_compatible", "embedded", "state"

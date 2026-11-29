@@ -1,28 +1,44 @@
 //! `pges-sequencer bootstrap`.
 
+use std::process::ExitCode;
+
 use pges_sequencer::logical;
 
-use crate::{
-    cli::Database,
-    replication::{Logical, LogicalPlan},
-};
+use crate::{cli, replication};
 
-#[cfg(feature = "source-logical")]
+/// Connections in `bootstrap`'s pool: it runs one query at a time, and the replication connection is not
+/// one of them.
+const POOL_SIZE: u32 = 2;
+
 #[derive(Debug, clap::Args)]
 pub(crate) struct Bootstrap {
     #[command(flatten)]
-    pub(crate) database: Database,
+    pub(crate) database: cli::Database,
 
     #[command(flatten)]
-    pub(crate) logical: Logical,
+    pub(crate) logical: replication::Logical,
 }
 
-#[cfg(feature = "source-logical")]
-pub(crate) async fn run_bootstrap(
-    database: &Database,
-    logical: LogicalPlan,
+/// Creates the publication and the slot if they are missing. Exits 0, or 1 on an error; invalid options
+/// exit 2 before anything connects.
+pub(crate) async fn run(bootstrap: Bootstrap, failover_env: Option<&str>) -> ExitCode {
+    let logical = replication::LogicalPlan::new(&bootstrap.logical, failover_env)
+        .unwrap_or_else(|error| error.exit());
+
+    match create(&bootstrap.database, logical).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(%error, "bootstrap failed");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn create(
+    database: &cli::Database,
+    logical: replication::LogicalPlan,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let pool = database.pool(2)?;
+    let pool = database.pool(POOL_SIZE)?;
     let mut source = logical.source(database, pool.clone())?;
 
     let outcome = source.bootstrap().await;

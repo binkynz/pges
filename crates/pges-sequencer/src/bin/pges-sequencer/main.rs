@@ -1,9 +1,9 @@
 //! `pges-sequencer`: runs a [`Sequencer`](pges_sequencer::sequencer::Sequencer) for one database until
 //! SIGINT or SIGTERM, then finishes its batch, stores its token and releases the lease. A second SIGINT or
 //! SIGTERM during that shutdown exits at once, with status 130 (SIGINT) or 143 (SIGTERM), without waiting
-//! for the release: the lease may be left to expire. It exits with status 1 when the sequencer stops on an error (`Status::Halted`). A panic in the run ends the process with
-//! Rust's status 101 and the run as `Status::Abandoned`: the lease is not released, and a standby takes
-//! over once it expires.
+//! for the release: the lease may be left to expire. It exits with status 1 when the sequencer stops on an
+//! error (`Status::Halted`). A panic in the run ends the process with Rust's status 101 and the run as
+//! `Status::Abandoned`: the lease is not released, and a standby takes over once it expires.
 //!
 //! `pges-sequencer migrate` migrates the shared schema and every store (`migrate::run_all`), then prints one
 //! line per migration scope to stdout: its schema version, `min_compatible`, this release's newest migration,
@@ -28,8 +28,8 @@
 //! start, and the watch is served on each of its addresses; an address the host does not have is skipped
 //! with a warning. If the gRPC server fails, the sequencer shuts down and the process exits with status 1.
 //! `--grpc-max-streams` caps the streams served at once (default 10 000). With `--grpc-tls-cert` and
-//! `--grpc-tls-key` (feature `watch-grpc-tls`) it serves over TLS; `--grpc-tls-client-ca` also requires client
-//! certificates signed by that CA. The files are read, and checked, before anything connects.
+//! `--grpc-tls-key` (feature `watch-grpc-tls`) it serves over TLS; `--grpc-tls-client-ca` also requires
+//! client certificates signed by that CA. The files are read, and checked, before anything connects.
 //!
 //! Every option can also be set through the environment variable named in `--help`. Durations take a unit:
 //! `250ms`, `10s`, `1m`; each is at most 30 days, and every one except `--token-interval` at least 1 ms. An
@@ -57,18 +57,6 @@ use std::process::ExitCode;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-#[cfg(feature = "source-logical")]
-use crate::{
-    bootstrap::run_bootstrap,
-    replication::{FAILOVER_ENV, LogicalPlan},
-    resequence::{resequence_config, run_resequence},
-};
-use crate::{
-    cli::{Cli, Command},
-    migrate::run_migrate,
-    run::{Plan, run},
-};
-
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -77,55 +65,22 @@ async fn main() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
-    let cli = Cli::parse();
+    let cli = cli::Cli::parse();
     #[cfg(feature = "source-logical")]
-    let failover_env = std::env::var(FAILOVER_ENV).ok();
+    let failover_env = std::env::var(replication::FAILOVER_ENV).ok();
     #[cfg(not(feature = "source-logical"))]
     let failover_env: Option<String> = None;
 
-    let args = match cli {
-        Cli::Run(args) => *args,
-        Cli::Command(Command::Migrate(migrate)) => {
-            return match run_migrate(&migrate).await {
-                Ok(code) => code,
-                Err(error) => {
-                    tracing::error!(%error, "migrate failed");
-                    ExitCode::FAILURE
-                }
-            };
+    match cli {
+        cli::Cli::Run(args) => run::run(*args, failover_env.as_deref()).await,
+        cli::Cli::Command(cli::Command::Migrate(options)) => migrate::run(&options).await,
+        #[cfg(feature = "source-logical")]
+        cli::Cli::Command(cli::Command::Bootstrap(options)) => {
+            bootstrap::run(options, failover_env.as_deref()).await
         }
         #[cfg(feature = "source-logical")]
-        Cli::Command(Command::Bootstrap(bootstrap)) => {
-            let logical = LogicalPlan::new(&bootstrap.logical, failover_env.as_deref())
-                .unwrap_or_else(|error| error.exit());
-            return match run_bootstrap(&bootstrap.database, logical).await {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    tracing::error!(%error, "bootstrap failed");
-                    ExitCode::FAILURE
-                }
-            };
-        }
-        #[cfg(feature = "source-logical")]
-        Cli::Command(Command::Resequence(resequence)) => {
-            let logical = LogicalPlan::new(&resequence.logical, failover_env.as_deref())
-                .unwrap_or_else(|error| error.exit());
-            let config = resequence_config(&resequence).unwrap_or_else(|error| error.exit());
-            return match run_resequence(&resequence.database, logical, &config).await {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    tracing::error!(%error, "resequence failed");
-                    ExitCode::FAILURE
-                }
-            };
-        }
-    };
-    let plan = Plan::new(args, failover_env.as_deref()).unwrap_or_else(|error| error.exit());
-    match run(plan).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            tracing::error!(%error, "the sequencer stopped");
-            ExitCode::FAILURE
+        cli::Cli::Command(cli::Command::Resequence(options)) => {
+            resequence::run(options, failover_env.as_deref()).await
         }
     }
 }
@@ -134,19 +89,26 @@ async fn main() -> ExitCode {
 mod tests {
     use std::time::Duration;
 
-    use clap::{CommandFactory, error::ErrorKind};
+    use clap::{CommandFactory, Parser, error::ErrorKind};
 
     use pges_core::interval;
     #[cfg(feature = "source-logical")]
     use pges_sequencer::logical;
     use pges_sequencer::sequencer;
 
-    use super::*;
-    #[cfg(feature = "source-logical")]
-    use crate::replication::Logical;
     #[cfg(feature = "watch-grpc")]
     use crate::serve::ListenAddress;
-    use crate::{arg::interval_arg, migrate::MigrateMode, run::SourcePlan};
+    use crate::{
+        arg::interval_arg,
+        cli::{Cli, Command},
+        migrate::MigrateMode,
+        run::{Plan, SourcePlan},
+    };
+    #[cfg(feature = "source-logical")]
+    use crate::{
+        replication::{Logical, LogicalPlan},
+        resequence::resequence_config,
+    };
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("pges-sequencer").chain(args.iter().copied()))
@@ -377,6 +339,28 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
         let zero = [&listen[..], &["--grpc-max-streams", "0"]].concat();
         assert!(plan(&zero, None).is_err());
+    }
+
+    /// The options' defaults, written out for `--help`, are the library's.
+    #[test]
+    fn the_defaults_are_the_library_defaults() {
+        let library = sequencer::SequencerConfig::default();
+        let run = plan(&[], None).unwrap().sequencer;
+        assert_eq!(run.batch_size, library.batch_size);
+        assert_eq!(run.lease, library.lease);
+        assert_eq!(run.acquire_interval, library.acquire_interval);
+        assert_eq!(run.token_interval, library.token_interval);
+        assert_eq!(run.retry_interval, library.retry_interval);
+
+        // Without `source-logical` the outbox is the only source.
+        #[allow(irrefutable_let_patterns)]
+        let SourcePlan::Outbox(outbox) = plan(&["--source", "outbox"], None).unwrap().source else {
+            panic!("not the outbox");
+        };
+        assert_eq!(
+            outbox.recheck_interval,
+            pges_sequencer::outbox::OutboxConfig::default().recheck_interval
+        );
     }
 
     #[test]

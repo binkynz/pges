@@ -1,13 +1,23 @@
 //! The shutdown signals.
 
+/// What a shell reports for a process a signal ended, before the signal's number is added.
+const SIGNALLED: i32 = 128;
+
+/// SIGINT's number.
+const SIGINT: i32 = 2;
+
+/// SIGTERM's number.
+#[cfg(unix)]
+const SIGTERM: i32 = 15;
+
 /// The shutdown signals: SIGINT and, on Unix, SIGTERM. Listening replaces a signal's default action, which
 /// ends the process, for the rest of the run, so a signal that arrives once shutdown has begun must be
 /// handled too ([`exit_on_next_signal`]).
 pub(crate) struct Signals {
     #[cfg(unix)]
-    pub(crate) interrupt: Option<tokio::signal::unix::Signal>,
+    interrupt: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
-    pub(crate) terminate: Option<tokio::signal::unix::Signal>,
+    terminate: Option<tokio::signal::unix::Signal>,
 }
 
 /// A shutdown signal that arrived.
@@ -67,13 +77,14 @@ impl Received {
     /// The status a shell gives a process this signal ended: 128 plus the signal's number.
     fn exit_code(self) -> i32 {
         match self {
-            Self::Sigint => 130,
+            Self::Sigint => SIGNALLED + SIGINT,
             #[cfg(unix)]
-            Self::Sigterm => 143,
+            Self::Sigterm => SIGNALLED + SIGTERM,
         }
     }
 }
 
+/// Logs the signal that began the shutdown.
 pub(crate) fn log_shutdown(signal: Received) {
     tracing::info!(
         ?signal,
@@ -98,12 +109,24 @@ pub(crate) fn exit_on_next_signal(mut signals: Signals) {
 
 /// Resolves on the listener's next signal, or never without a listener.
 #[cfg(unix)]
-pub(crate) async fn next(listener: &mut Option<tokio::signal::unix::Signal>) {
+async fn next(listener: &mut Option<tokio::signal::unix::Signal>) {
     let received = match listener {
         Some(listener) => listener.recv().await,
         None => None,
     };
     if received.is_none() {
         std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_forced_exit_reports_the_signal_as_a_shell_does() {
+        assert_eq!(Received::Sigint.exit_code(), 130);
+        #[cfg(unix)]
+        assert_eq!(Received::Sigterm.exit_code(), 143);
     }
 }

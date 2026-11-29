@@ -4,13 +4,13 @@ use clap::{CommandFactory, FromArgMatches, Parser, error::ErrorKind};
 use sqlx::postgres::PgPoolOptions;
 
 #[cfg(feature = "source-logical")]
-use crate::{bootstrap::Bootstrap, resequence::Resequence};
-use crate::{migrate::Migrate, run::Args};
+use crate::{bootstrap, resequence};
+use crate::{migrate, run};
 
 /// The command line: the run's options, or a subcommand.
 #[derive(Debug)]
 pub(crate) enum Cli {
-    Run(Box<Args>),
+    Run(Box<run::Args>),
     Command(Command),
 }
 
@@ -25,7 +25,7 @@ impl CommandFactory for Cli {
                 "Orders committed appends into each store's log. Run one or more per database; one \
                  leads.",
             );
-        let command = <Args as clap::Args>::augment_args(command);
+        let command = <run::Args as clap::Args>::augment_args(command);
 
         <Command as clap::Subcommand>::augment_subcommands(command)
             .args_conflicts_with_subcommands(true)
@@ -47,7 +47,9 @@ impl FromArgMatches for Cli {
             return Ok(Self::Command(Command::from_arg_matches_mut(matches)?));
         }
 
-        Ok(Self::Run(Box::new(Args::from_arg_matches_mut(matches)?)))
+        Ok(Self::Run(Box::new(run::Args::from_arg_matches_mut(
+            matches,
+        )?)))
     }
 
     fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
@@ -64,15 +66,15 @@ pub(crate) enum Command {
     /// Migrates the database: the shared schema pges, then every store. Run it as the owner of the schema
     /// pges before a release that needs the new schema starts. With --status, only reports where each
     /// migration scope stands.
-    Migrate(Migrate),
+    Migrate(migrate::Migrate),
     /// Creates the logical source's publication and replication slot if they are missing, then exits. Run it
     /// after the migrations and before writers start, so the slot exists before the first append.
     #[cfg(feature = "source-logical")]
-    Bootstrap(Bootstrap),
+    Bootstrap(bootstrap::Bootstrap),
     /// Recovers a halted database: replaces the lost replication slot, sequences the commits it never
     /// delivered, and clears pges.sequencer.halted. Stop every sequencer first.
     #[cfg(feature = "source-logical")]
-    Resequence(Resequence),
+    Resequence(resequence::Resequence),
 }
 
 /// Where the database is.
@@ -84,6 +86,7 @@ pub(crate) struct Database {
 }
 
 impl Database {
+    /// A pool of at most `max_connections`, which connects on first use.
     pub(crate) fn pool(
         &self,
         max_connections: u32,
@@ -94,6 +97,7 @@ impl Database {
     }
 }
 
+/// The value of an option that turns something on or off, so no struct holds a bool.
 #[cfg(any(feature = "watch-notify", feature = "source-logical"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Switch {
