@@ -25,7 +25,7 @@ pub(crate) fn event_impl(event: &input::EventEnum) -> TokenStream {
     });
     let schema_version_arms = event.variants.iter().map(|variant| {
         let pattern = wildcard_pattern(variant);
-        let version = variant.version;
+        let version = variant.write_version;
         quote! {
             #pattern => {
                 const __PGES_VERSION: #krate::event::SchemaVersion =
@@ -108,6 +108,12 @@ fn codec_module(krate: &syn::Path, codec: input::Codec) -> TokenStream {
 fn upcaster_type(krate: &syn::Path, codec: input::Codec) -> TokenStream {
     match codec {
         input::Codec::Json => quote! { #krate::codec::json::Upcaster },
+    }
+}
+
+fn downcaster_type(krate: &syn::Path, codec: input::Codec) -> TokenStream {
+    match codec {
+        input::Codec::Json => quote! { #krate::codec::json::Downcaster },
     }
 }
 
@@ -197,6 +203,8 @@ fn serde_helpers(
     }
 }
 
+/// The variant's encoding: directly at its version, or through its downcasters when it is written at an
+/// older one.
 fn encode_arm(
     krate: &syn::Path,
     codec: input::Codec,
@@ -205,23 +213,37 @@ fn encode_arm(
     let ident = &variant.ident;
     let name = &variant.name;
     let module = codec_module(krate, codec);
+    let encode = |value: TokenStream| {
+        if variant.downcasters.is_empty() {
+            return quote! { #module::encode(#name, #value, out) };
+        }
+
+        let downcaster = downcaster_type(krate, codec);
+        let downcasters = &variant.downcasters;
+        quote! {
+            {
+                let __pges_downcasters: &[#downcaster] = &[#(#downcasters),*];
+                #module::encode_downcast(#name, #value, __pges_downcasters, out)
+            }
+        }
+    };
 
     match &variant.shape {
         input::Shape::Struct(fields) => {
-            let encode = encode_helper(variant);
+            let helper = encode_helper(variant);
             let field_idents: Vec<&syn::Ident> = fields.iter().map(|field| &field.ident).collect();
             let bindings = field_bindings(fields);
+            let encode = encode(quote! { &#helper { #(#field_idents: #bindings),* } });
             quote! {
-                Self::#ident { #(#field_idents: #bindings),* } => #module::encode(
-                    #name,
-                    &#encode { #(#field_idents: #bindings),* },
-                    out,
-                )
+                Self::#ident { #(#field_idents: #bindings),* } => #encode
             }
         }
-        input::Shape::Newtype => quote! {
-            Self::#ident(__pges_inner) => #module::encode(#name, __pges_inner, out)
-        },
+        input::Shape::Newtype => {
+            let encode = encode(quote! { __pges_inner });
+            quote! {
+                Self::#ident(__pges_inner) => #encode
+            }
+        }
     }
 }
 
