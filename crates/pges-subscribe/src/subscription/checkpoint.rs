@@ -1,6 +1,8 @@
 //! Moving a shard's cursor: in autocommit after a `run` batch, or in a `run_pg` batch's transaction, which
 //! locks the shard's row first.
 
+use std::time::Duration;
+
 use sqlx::PgConnection;
 use tokio::time::Instant;
 
@@ -71,19 +73,15 @@ impl ctx::Ctx {
         Ok(Some(read::to_position(row.position)?))
     }
 
-    /// Moves the cursor to `to` in autocommit on `conn`, renewing the lease when less than half of it
-    /// is left. A renewal that would not move the deadline (a side renewal went further) is skipped, so the
-    /// checkpoint never shortens the lease.
+    /// Moves the cursor to `to` in autocommit on `conn`, renewing the lease when [`renewal`] says so.
     pub(super) async fn checkpoint(
         &self,
         conn: &mut PgConnection,
         term: &lease::Term,
         to: position::Position,
     ) -> Result<Checkpoint, sqlx::Error> {
-        let renewed = Instant::now() + self.lease;
-        let due = term.deadline.saturating_duration_since(Instant::now()) < self.lease / 2
-            && renewed > term.deadline;
-        let updated = if due {
+        let renewal = renewal(term.deadline, Instant::now(), self.lease);
+        let updated = if renewal.is_some() {
             self.sql
                 .checkpoint_renew
                 .bind(sql::statement::checkpoint_renew::Params {
@@ -117,7 +115,7 @@ impl ctx::Ctx {
             return Ok(Checkpoint::Refused);
         }
 
-        Ok(Checkpoint::Moved(due.then_some(renewed)))
+        Ok(Checkpoint::Moved(renewal))
     }
 
     /// Locks the shard's row in a `run_pg` batch's transaction, before the handler runs, while the database
@@ -185,10 +183,85 @@ impl ctx::Ctx {
             ));
         };
 
-        Ok(match (in_batch, moved) {
-            (false, _) => HeldCheckpoint::OutsideBatch,
-            (true, false) => HeldCheckpoint::Refused,
-            (true, true) => HeldCheckpoint::Moved(sent + self.lease),
-        })
+        Ok(HeldCheckpoint::of(in_batch, moved, sent + self.lease))
+    }
+}
+
+impl HeldCheckpoint {
+    /// The outcome of a `run_pg` checkpoint that ran `in_batch` or not, and `moved` the cursor or not; a
+    /// moved cursor's lease lasts until `deadline`.
+    fn of(in_batch: bool, moved: bool, deadline: Instant) -> Self {
+        match (in_batch, moved) {
+            (false, _) => Self::OutsideBatch,
+            (true, false) => Self::Refused,
+            (true, true) => Self::Moved(deadline),
+        }
+    }
+}
+
+/// The deadline a checkpoint sent at `now` renews the lease to, if it renews: only once less than half of
+/// `lease` is left before `deadline`, and only if that moves the deadline (a side renewal may have gone
+/// further), so a checkpoint never shortens the lease.
+fn renewal(deadline: Instant, now: Instant, lease: Duration) -> Option<Instant> {
+    let renewed = now + lease;
+    let due = deadline.saturating_duration_since(now) < lease / 2 && renewed > deadline;
+
+    due.then_some(renewed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEASE: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_checkpoint_renews_once_half_the_lease_is_gone() {
+        let now = Instant::now();
+
+        assert_eq!(renewal(now + Duration::from_secs(6), now, LEASE), None);
+        assert_eq!(renewal(now + Duration::from_secs(5), now, LEASE), None);
+        assert_eq!(
+            renewal(now + Duration::from_secs(4), now, LEASE),
+            Some(now + LEASE)
+        );
+        assert_eq!(renewal(now, now, LEASE), Some(now + LEASE));
+    }
+
+    #[test]
+    fn a_lapsed_lease_is_renewed_from_now() {
+        let now = Instant::now() + LEASE;
+
+        assert_eq!(renewal(now - LEASE, now, LEASE), Some(now + LEASE));
+    }
+
+    #[test]
+    fn a_checkpoint_never_shortens_the_lease() {
+        let now = Instant::now();
+        let short = Duration::from_secs(1);
+
+        assert_eq!(renewal(now + LEASE, now, short), None);
+    }
+
+    #[test]
+    fn a_held_checkpoint_outside_the_batch_moves_nothing() {
+        let deadline = Instant::now();
+
+        assert!(matches!(
+            HeldCheckpoint::of(false, true, deadline),
+            HeldCheckpoint::OutsideBatch
+        ));
+        assert!(matches!(
+            HeldCheckpoint::of(false, false, deadline),
+            HeldCheckpoint::OutsideBatch
+        ));
+        assert!(matches!(
+            HeldCheckpoint::of(true, false, deadline),
+            HeldCheckpoint::Refused
+        ));
+        assert!(matches!(
+            HeldCheckpoint::of(true, true, deadline),
+            HeldCheckpoint::Moved(at) if at == deadline
+        ));
     }
 }

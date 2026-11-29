@@ -134,9 +134,14 @@ impl Runner {
         requested: &[category::CategoryId],
         shutdown: &mut Shutdown,
     ) -> Result<Ended, subscription::SubscribeError> {
-        if term.stored != requested || term.stored_shards != self.ctx.shards {
-            match setup.redefine {
-                Some(start) => match self.ctx.redefine(start, requested).await {
+        let stored = definition::Stored {
+            categories: &term.stored,
+            shards: term.stored_shards,
+        };
+        match definition::compare(stored, requested, self.ctx.shards, setup.redefine) {
+            definition::Compared::Same => {}
+            definition::Compared::Redefine(start) => {
+                match self.ctx.redefine(start, requested).await {
                     Ok(()) => return Ok(Ended::Redefined),
                     Err(error) if error.is_retried() => {
                         self.ctx.release(term).await;
@@ -151,21 +156,11 @@ impl Runner {
                         self.ctx.release(term).await;
                         return Err(error);
                     }
-                },
-                None if term.stored != requested => {
-                    self.ctx.release(term).await;
-                    return Err(subscription::SubscribeError::DefinitionChanged {
-                        stored: term.stored.clone(),
-                        requested: requested.to_vec(),
-                    });
                 }
-                None => {
-                    self.ctx.release(term).await;
-                    return Err(subscription::SubscribeError::ShardsChanged {
-                        stored: u16::try_from(term.stored_shards).unwrap_or_default(),
-                        requested: u16::try_from(self.ctx.shards).unwrap_or_default(),
-                    });
-                }
+            }
+            definition::Compared::Changed(error) => {
+                self.ctx.release(term).await;
+                return Err(error);
             }
         }
 

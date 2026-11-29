@@ -14,6 +14,53 @@ pub(super) struct StartAt {
     pub(super) skip_through: position::Position,
 }
 
+/// The definition a taken lease's row holds.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Stored<'a> {
+    /// The category ids, sorted.
+    pub(super) categories: &'a [category::CategoryId],
+    pub(super) shards: i16,
+}
+
+/// How the stored definition compares with the requested one.
+#[derive(Debug)]
+pub(super) enum Compared {
+    Same,
+    /// It differs, and [`subscription::Builder::redefine`] accepts the change: store the requested one and
+    /// move every cursor to this start.
+    Redefine(subscription::Start),
+    /// It differs, and nothing accepts the change: stop with this error.
+    Changed(subscription::SubscribeError),
+}
+
+/// Compares the `stored` definition with the `requested` categories (sorted ids) and number of shards. A
+/// change of categories is reported before a change of shards.
+pub(super) fn compare(
+    stored: Stored<'_>,
+    requested: &[category::CategoryId],
+    shards: i16,
+    redefine: Option<subscription::Start>,
+) -> Compared {
+    if stored.categories == requested && stored.shards == shards {
+        return Compared::Same;
+    }
+    if let Some(start) = redefine {
+        return Compared::Redefine(start);
+    }
+
+    Compared::Changed(if stored.categories != requested {
+        subscription::SubscribeError::DefinitionChanged {
+            stored: stored.categories.to_vec(),
+            requested: requested.to_vec(),
+        }
+    } else {
+        subscription::SubscribeError::ShardsChanged {
+            stored: u16::try_from(stored.shards).unwrap_or_default(),
+            requested: u16::try_from(shards).unwrap_or_default(),
+        }
+    })
+}
+
 impl ctx::Ctx {
     /// Stores the requested definition in every shard row, adds missing shards, moves every cursor to
     /// `start`, bumps every fence and clears every lease, so instances of the old definition stand down. A
@@ -159,4 +206,81 @@ pub(super) fn is_unique_violation(error: &sqlx::Error) -> bool {
         .as_database_error()
         .and_then(|error| error.code())
         .is_some_and(|code| code == "23505")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(ids: &[i32]) -> Vec<category::CategoryId> {
+        ids.iter().copied().map(category::CategoryId::new).collect()
+    }
+
+    fn stored(categories: &[category::CategoryId], shards: i16) -> Stored<'_> {
+        Stored { categories, shards }
+    }
+
+    #[test]
+    fn the_same_definition_needs_nothing() {
+        let categories = ids(&[1, 2]);
+
+        let compared = compare(stored(&categories, 4), &categories, 4, None);
+
+        assert!(matches!(compared, Compared::Same));
+    }
+
+    #[test]
+    fn the_same_definition_is_not_redefined() {
+        let categories = ids(&[1, 2]);
+
+        let compared = compare(
+            stored(&categories, 1),
+            &categories,
+            1,
+            Some(subscription::Start::Now),
+        );
+
+        assert!(matches!(compared, Compared::Same));
+    }
+
+    #[test]
+    fn a_change_is_redefined_when_accepted() {
+        let compared = compare(
+            stored(&ids(&[1]), 1),
+            &ids(&[1, 2]),
+            2,
+            Some(subscription::Start::Beginning),
+        );
+
+        assert!(matches!(
+            compared,
+            Compared::Redefine(subscription::Start::Beginning)
+        ));
+    }
+
+    #[test]
+    fn a_change_of_categories_is_reported_before_one_of_shards() {
+        let compared = compare(stored(&ids(&[1]), 1), &ids(&[2]), 2, None);
+
+        assert!(matches!(
+            compared,
+            Compared::Changed(subscription::SubscribeError::DefinitionChanged { stored, requested })
+                if stored == ids(&[1]) && requested == ids(&[2])
+        ));
+    }
+
+    #[test]
+    fn a_change_of_shards_alone_names_both_counts() {
+        let categories = ids(&[3]);
+
+        let compared = compare(stored(&categories, 8), &categories, 16, None);
+
+        assert!(matches!(
+            compared,
+            Compared::Changed(subscription::SubscribeError::ShardsChanged {
+                stored: 8,
+                requested: 16
+            })
+        ));
+    }
 }

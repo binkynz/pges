@@ -873,13 +873,9 @@ impl LaneCtx<'_> {
     }
 }
 
-/// The TCP keepalives of a lane batch's session: as for a subscription with the default 15 s lease (probes
-/// after 5 s idle, every 2 s, 3 of them).
-const LANE_KEEPALIVE: subscription::lease::Keepalive = subscription::lease::Keepalive {
-    idle: 5,
-    interval: 2,
-    count: 3,
-};
+/// The TCP keepalives of a lane batch's session: as for a subscription with the default lease.
+const LANE_KEEPALIVE: subscription::lease::Keepalive =
+    subscription::lease::Keepalive::for_lease(subscription::DEFAULT_LEASE.get());
 
 fn is_serialization_failure(error: &sqlx::Error) -> bool {
     error
