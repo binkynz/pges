@@ -4,14 +4,18 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    time::Duration,
 };
 
 use sqlx::PgPool;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use pges_core::{category, commit, event, frame, high_water, position, store, stream, version};
 
 use crate::{batch, ident, sql, sql::statement, subscription};
+
+mod plan;
 
 /// A category the subscription reads, with its statements and its event type names.
 #[derive(Debug, Clone)]
@@ -74,6 +78,9 @@ pub(crate) struct Page {
     pub(crate) batch: batch::Batch,
     /// `H`, the store's newest position when the page was read.
     pub(crate) head: position::Position,
+    /// `Some` when the page is empty because the commit of the first log row after the cursor is missing
+    /// for no known reason (not visible yet): read again after this pause.
+    pub(crate) pause: Option<Duration>,
 }
 
 impl Page {
@@ -103,6 +110,16 @@ pub(crate) struct Reader {
     /// not skip events it has not handled; the greater of the head and the highest horizon at creation for
     /// one started at [`subscription::Start::Retained`]; `MAX` for a backfill.
     skip_through: position::Position,
+    /// The wait for a log row's commit that is missing for no known reason.
+    invisible: Option<Invisible>,
+}
+
+/// A wait for the commit of the log row at `position` to become visible.
+#[derive(Debug, Clone, Copy)]
+struct Invisible {
+    position: position::Position,
+    since: Instant,
+    pause: Duration,
 }
 
 impl Reader {
@@ -127,6 +144,7 @@ impl Reader {
             reading,
             shard: 0,
             skip_through: position::Position::BEGINNING,
+            invisible: None,
         }
     }
 
@@ -239,20 +257,72 @@ impl Reader {
         head: position::Position,
     ) -> Result<Page, subscription::SubscribeError> {
         if head <= cursor {
-            return Ok(Page {
-                batch: batch::Batch::new(
-                    Vec::new(),
-                    cursor,
-                    self.reading.on_unknown,
-                    self.listed(),
-                ),
-                head,
+            return Ok(self.empty(cursor, head, None));
+        }
+
+        let read = match self.reading.scope {
+            Scope::Listed => self.read_listed(pool, cursor, head).await?,
+            Scope::All => self.read_all(pool, cursor, head).await?,
+        };
+        match read {
+            Read::Page(page) => {
+                self.invisible = None;
+                Ok(page)
+            }
+            Read::Wait(position) => {
+                let pause = self.wait_for(position)?;
+                Ok(self.empty(cursor, head, Some(pause)))
+            }
+        }
+    }
+
+    /// The pause before reading again while the commit of the log row at `position` is missing for no known
+    /// reason, from [`INVISIBLE_PAUSE_MIN`] doubling up to [`INVISIBLE_PAUSE_MAX`].
+    /// [`Corrupt`](subscription::SubscribeError::Corrupt) once it has been missing for
+    /// [`INVISIBLE_TIMEOUT`].
+    fn wait_for(
+        &mut self,
+        position: position::Position,
+    ) -> Result<Duration, subscription::SubscribeError> {
+        let invisible = match &mut self.invisible {
+            Some(invisible) if invisible.position == position => {
+                invisible.pause = (invisible.pause * 2).min(INVISIBLE_PAUSE_MAX);
+                invisible
+            }
+            _ => {
+                tracing::debug!(
+                    scope = ?self.reading.scope,
+                    position = position.get(),
+                    "a log row's commit is not visible yet; reading the page again"
+                );
+                self.invisible.insert(Invisible {
+                    position,
+                    since: Instant::now(),
+                    pause: INVISIBLE_PAUSE_MIN,
+                })
+            }
+        };
+        if invisible.since.elapsed() >= INVISIBLE_TIMEOUT {
+            self.invisible = None;
+            return Err(subscription::SubscribeError::Corrupt {
+                position,
+                reason: "a log row whose commit did not become visible",
             });
         }
 
-        match self.reading.scope {
-            Scope::Listed => self.read_listed(pool, cursor, head).await,
-            Scope::All => self.read_all(pool, cursor, head).await,
+        Ok(invisible.pause)
+    }
+
+    fn empty(
+        &self,
+        cursor: position::Position,
+        head: position::Position,
+        pause: Option<Duration>,
+    ) -> Page {
+        Page {
+            batch: batch::Batch::new(Vec::new(), cursor, self.reading.on_unknown, self.listed()),
+            head,
+            pause,
         }
     }
 
@@ -264,12 +334,14 @@ impl Reader {
     /// 3. Fetch the commits of the rows at or below the cut by id, and return them in position order. Rows
     ///    above the cut are read again by the next page, so their commits are not fetched. For a shard,
     ///    other shards' commits come without payload and are skipped.
+    /// 4. Skip the rows of commits `delete_stream` deleted or retention dropped; a commit missing for no known
+    ///    reason ends the page just below it ([`plan::plan`]).
     async fn read_listed(
         &mut self,
         pool: &PgPool,
         cursor: position::Position,
         head: position::Position,
-    ) -> Result<Page, subscription::SubscribeError> {
+    ) -> Result<Read, subscription::SubscribeError> {
         loop {
             // At or past `skip_through`, every skipped category's start is at or below the cursor.
             let floors = if cursor < self.skip_through {
@@ -278,7 +350,7 @@ impl Reader {
                 vec![cursor; self.categories.len()]
             };
             match self.read_listed_from(pool, cursor, &floors, head).await? {
-                Some(page) => return Ok(page),
+                Some(read) => return Ok(read),
                 // Retention raised a skipped category's start between the statements; read again from it.
                 None => continue,
             }
@@ -294,7 +366,7 @@ impl Reader {
         cursor: position::Position,
         floors: &[position::Position],
         head: position::Position,
-    ) -> Result<Option<Page>, subscription::SubscribeError> {
+    ) -> Result<Option<Read>, subscription::SubscribeError> {
         let mut logs = Vec::with_capacity(self.categories.len());
         for (category, floor) in self.categories.iter().zip(floors) {
             logs.push(self.read_category_log(pool, category, *floor, head).await?);
@@ -307,47 +379,128 @@ impl Reader {
             logs.iter()
                 .map(|log| (log.len(), log.last().map(|row| row.last_position))),
         );
+        let empty: Vec<bool> = logs.iter().map(Vec::is_empty).collect();
 
-        let mut pages = Vec::with_capacity(self.categories.len());
-        for (category, log) in self.categories.iter().zip(&logs) {
-            pages.push(self.fetch_category(pool, category, log, cut).await?);
+        let mut rows: Vec<LogRow> = Vec::new();
+        let mut fetched: HashMap<(category::CategoryId, Uuid), CommitData> = HashMap::new();
+        for (category, mut log) in self.categories.iter().zip(logs) {
+            log.truncate(log.partition_point(|row| row.last_position <= cut));
+            if log.is_empty() {
+                continue;
+            }
+            let commit_ids: Vec<Uuid> = log.iter().map(|row| row.commit_id).collect();
+            for (commit_id, data) in self
+                .fetch_commits(pool, &category.fetch, &commit_ids)
+                .await?
+            {
+                fetched.insert((category.id, commit_id), data);
+            }
+            rows.extend(log);
         }
+        rows.sort_unstable_by_key(|row| row.last_position);
+        let missing: Vec<&LogRow> = rows
+            .iter()
+            .filter(|row| !fetched.contains_key(&(row.category_id, row.commit_id)))
+            .collect();
 
         // A category is checked against its horizon when its log page is empty, which the statement also
         // returns below the horizon, or when a commit of its page is missing: retention may have raised the
-        // horizon and dropped the commit between the two statements. A commit missing without that, such as
-        // one `delete_stream` deleted, or one retention dropped from a category the reader skips, is
-        // skipped.
+        // horizon and dropped the commit between the two statements.
         let suspect: Vec<(category::CategoryId, position::Position)> = self
             .categories
             .iter()
             .zip(floors)
-            .zip(logs.iter().zip(&pages))
-            .filter(|(_, (log, page))| log.is_empty() || page.missing == Missing::Some)
+            .zip(empty)
+            .filter(|((category, _), empty)| {
+                *empty || missing.iter().any(|row| row.category_id == category.id)
+            })
             .map(|((category, floor), _)| (category.id, *floor))
             .collect();
-        match self.passed_horizon(&suspect).await? {
-            Some(Passed::Behind(error)) => return Err(error),
-            Some(Passed::Skipped) => return Ok(None),
-            None => {}
-        }
+        let horizon = match self.passed_horizon(&suspect).await? {
+            Some(Passed::Behind(error)) => plan::Horizon::Behind(error),
+            Some(Passed::Skipped) => plan::Horizon::Moved,
+            None => plan::Horizon::Clear,
+        };
+        let (deleted, dropped) = match horizon {
+            plan::Horizon::Clear => (
+                self.deleted_commits(&missing).await?,
+                self.dropped_commits(cursor, &missing).await?,
+            ),
+            plan::Horizon::Behind(_) | plan::Horizon::Moved => (HashSet::new(), HashSet::new()),
+        };
 
-        let mut commits: Vec<(usize, CommitRow)> = pages
-            .into_iter()
-            .enumerate()
-            .flat_map(|(index, page)| page.commits.into_iter().map(move |row| (index, row)))
+        self.planned(
+            cursor, cut, head, horizon, rows, fetched, &deleted, &dropped,
+        )
+        .await
+    }
+
+    /// Carries out [`plan::plan`] for the rows at or below `cut`, in position order: decodes the rows it
+    /// delivers. `None`: read the page again at once.
+    #[expect(clippy::too_many_arguments)]
+    async fn planned(
+        &mut self,
+        cursor: position::Position,
+        cut: position::Position,
+        head: position::Position,
+        horizon: plan::Horizon,
+        rows: Vec<LogRow>,
+        mut fetched: HashMap<(category::CategoryId, Uuid), CommitData>,
+        deleted: &HashSet<(category::CategoryId, Uuid)>,
+        dropped: &HashSet<(category::CategoryId, Uuid)>,
+    ) -> Result<Option<Read>, subscription::SubscribeError> {
+        let found: Vec<plan::Row> = rows
+            .iter()
+            .map(|row| {
+                let key = (row.category_id, row.commit_id);
+                let found = match fetched.get(&key) {
+                    Some(data) if data.payload.is_some() => plan::Found::Payload,
+                    Some(_) => plan::Found::OtherShard,
+                    None if deleted.contains(&key) => plan::Found::Deleted,
+                    None if dropped.contains(&key) => plan::Found::Dropped,
+                    None => plan::Found::Missing,
+                };
+                plan::Row {
+                    last_position: row.last_position,
+                    event_count: row.event_count,
+                    found,
+                }
+            })
             .collect();
-        commits.sort_unstable_by_key(|(_, row)| row.last_position);
+
+        let (cut, taken) = match plan::plan(cursor, cut, horizon, &found) {
+            plan::Plan::Deliver { cut, rows } => (cut, rows),
+            plan::Plan::ReadAgain => return Ok(None),
+            plan::Plan::Wait { position } => return Ok(Some(Read::Wait(position))),
+            plan::Plan::Fail(error) => return Err(error),
+        };
 
         let mut records = Vec::new();
-        for (index, row) in commits {
-            self.decode(index, row, cursor, &mut records).await?;
+        for row in rows.into_iter().take(taken) {
+            let Some(data) = fetched.remove(&(row.category_id, row.commit_id)) else {
+                continue;
+            };
+            let Some(payload) = data.payload else {
+                continue;
+            };
+            let index = self.index_of(row.category_id, row.last_position)?;
+            let commit = CommitRow {
+                last_position: row.last_position,
+                event_count: row.event_count,
+                stream_id: data.stream_id,
+                last_version: data.last_version,
+                commit_id: data.commit_id,
+                format: data.format,
+                payload,
+            };
+            self.decode(index, commit, cursor, &mut records).await?;
         }
 
-        Ok(Some(Page {
+        Ok(Some(Read::Page(Page {
             batch: batch::Batch::new(records, cut, self.reading.on_unknown, self.listed()),
             head,
-        }))
+            pause: None,
+        })))
     }
 
     /// One category's next log rows after `floor`, up to `head`, in position order.
@@ -379,54 +532,6 @@ impl Reader {
                 })
             })
             .collect()
-    }
-
-    /// The commits of one category's log rows at or below `cut`, by id from the category's partition. A
-    /// statement planned for the ids prunes the category's time leaves to the ones the page touches, so its
-    /// cost does not grow with the leaves.
-    async fn fetch_category(
-        &self,
-        pool: &PgPool,
-        category: &Watched,
-        log: &[LogRow],
-        cut: position::Position,
-    ) -> Result<CategoryPage, subscription::SubscribeError> {
-        let below = log.partition_point(|row| row.last_position <= cut);
-        let log = &log[..below];
-        if log.is_empty() {
-            return Ok(CategoryPage {
-                commits: Vec::new(),
-                missing: Missing::None,
-            });
-        }
-
-        let commit_ids: Vec<Uuid> = log.iter().map(|row| row.commit_id).collect();
-        let mut fetched = self
-            .fetch_commits(pool, &category.fetch, &commit_ids)
-            .await?;
-
-        let mut missing = Missing::None;
-        let mut commits = Vec::with_capacity(log.len());
-        for row in log {
-            let Some(data) = fetched.remove(&row.commit_id) else {
-                missing = Missing::Some;
-                continue;
-            };
-            let Some(payload) = data.payload else {
-                continue;
-            };
-            commits.push(CommitRow {
-                last_position: row.last_position,
-                event_count: row.event_count,
-                stream_id: data.stream_id,
-                last_version: data.last_version,
-                commit_id: data.commit_id,
-                format: data.format,
-                payload,
-            });
-        }
-
-        Ok(CategoryPage { commits, missing })
     }
 
     /// The commits of one category by id, on `pool`; for a shard, other shards' commits without payload.
@@ -470,13 +575,27 @@ impl Reader {
     ///    last read. For a shard, other shards' commits come without payload and are skipped.
     /// 3. Skip the log rows of commits `delete_stream` deleted, and of commits retention dropped from a
     ///    category whose dropped commits the reader skips. Any other missing commit was dropped by retention,
-    ///    which the highest horizon shows, or the log is corrupt.
+    ///    which the highest horizon shows, or is not visible yet: the page ends just below it
+    ///    ([`plan::plan`]).
     async fn read_all(
         &mut self,
         pool: &PgPool,
         cursor: position::Position,
         head: position::Position,
-    ) -> Result<Page, subscription::SubscribeError> {
+    ) -> Result<Read, subscription::SubscribeError> {
+        loop {
+            if let Some(read) = self.read_all_once(pool, cursor, head).await? {
+                return Ok(read);
+            }
+        }
+    }
+
+    async fn read_all_once(
+        &mut self,
+        pool: &PgPool,
+        cursor: position::Position,
+        head: position::Position,
+    ) -> Result<Option<Read>, subscription::SubscribeError> {
         // Below `skip_through`, the rows at or below a category's start name dropped commits, and the
         // retained variant leaves them out. Past it, no row after the cursor is at or below a start.
         let read_log = if cursor < self.skip_through {
@@ -531,43 +650,30 @@ impl Reader {
             }
         }
 
-        let deleted = self.deleted_commits(&log, &fetched).await?;
-        let dropped = self.dropped_commits(cursor, &log, &fetched).await?;
-
-        let mut records = Vec::new();
-        for row in log {
-            let Some(data) = fetched.remove(&(row.category_id, row.commit_id)) else {
-                if deleted.contains(&(row.category_id, row.commit_id))
-                    || dropped.contains(&(row.category_id, row.commit_id))
-                {
-                    continue;
+        let missing: Vec<&LogRow> = log
+            .iter()
+            .filter(|row| !fetched.contains_key(&(row.category_id, row.commit_id)))
+            .collect();
+        let deleted = self.deleted_commits(&missing).await?;
+        let dropped = self.dropped_commits(cursor, &missing).await?;
+        let unexplained = missing.iter().any(|row| {
+            let key = (row.category_id, row.commit_id);
+            !deleted.contains(&key) && !dropped.contains(&key)
+        });
+        let horizon = if unexplained {
+            match self.check_highest_horizon(cursor).await {
+                Ok(()) => plan::Horizon::Clear,
+                Err(error @ subscription::SubscribeError::CursorBeforeHorizon { .. }) => {
+                    plan::Horizon::Behind(error)
                 }
-                self.check_highest_horizon(cursor).await?;
-                return Err(subscription::SubscribeError::Corrupt {
-                    position: row.last_position,
-                    reason: "a log row without its commit",
-                });
-            };
-            let Some(payload) = data.payload else {
-                continue;
-            };
-            let index = self.index_of(row.category_id, row.last_position)?;
-            let commit = CommitRow {
-                last_position: row.last_position,
-                event_count: row.event_count,
-                stream_id: data.stream_id,
-                last_version: data.last_version,
-                commit_id: data.commit_id,
-                format: data.format,
-                payload,
-            };
-            self.decode(index, commit, cursor, &mut records).await?;
-        }
+                Err(error) => return Err(error),
+            }
+        } else {
+            plan::Horizon::Clear
+        };
 
-        Ok(Page {
-            batch: batch::Batch::new(records, cut, self.reading.on_unknown, self.listed()),
-            head,
-        })
+        self.planned(cursor, cut, head, horizon, log, fetched, &deleted, &dropped)
+            .await
     }
 
     /// Adds the categories among `ids` that are not watched yet, with their event types: categories
@@ -606,17 +712,16 @@ impl Reader {
         self.load_types().await
     }
 
-    /// The log rows of `log` whose commit is missing from `fetched` because `delete_stream` deleted it, as
-    /// category and commit id. Read on the primary: a commit missing from a replica's fetch was deleted
-    /// there by a transaction the primary already shows.
+    /// The log rows of `missing`, whose commit the fetch did not return, whose commit `delete_stream`
+    /// deleted, as category and commit id. Read on the primary, after the fetch: a commit missing from a
+    /// replica's fetch was deleted there by a transaction the primary already shows, and the delete and its
+    /// record are one statement.
     async fn deleted_commits(
         &self,
-        log: &[LogRow],
-        fetched: &HashMap<(category::CategoryId, Uuid), CommitData>,
+        missing: &[&LogRow],
     ) -> Result<HashSet<(category::CategoryId, Uuid)>, subscription::SubscribeError> {
-        let (category_ids, commit_ids): (Vec<i32>, Vec<Uuid>) = log
+        let (category_ids, commit_ids): (Vec<i32>, Vec<Uuid>) = missing
             .iter()
-            .filter(|row| !fetched.contains_key(&(row.category_id, row.commit_id)))
             .map(|row| (row.category_id.get(), row.commit_id))
             .unzip();
         if commit_ids.is_empty() {
@@ -639,24 +744,19 @@ impl Reader {
             .collect())
     }
 
-    /// The log rows of `log` whose commit is missing from `fetched` because retention dropped it from a
-    /// category whose dropped commits the reader skips: the row is at or below the category's horizon, and
-    /// the horizon at or below `skip_through`. Read after the commits: retention raises the horizon before
-    /// it drops them.
+    /// The log rows of `missing`, whose commit the fetch did not return, whose commit retention dropped from
+    /// a category whose dropped commits the reader skips: the row is at or below the category's horizon,
+    /// and the horizon at or below `skip_through`. Read after the commits: retention raises the horizon
+    /// before it drops them.
     async fn dropped_commits(
         &self,
         cursor: position::Position,
-        log: &[LogRow],
-        fetched: &HashMap<(category::CategoryId, Uuid), CommitData>,
+        missing: &[&LogRow],
     ) -> Result<HashSet<(category::CategoryId, Uuid)>, subscription::SubscribeError> {
         // Past `skip_through`, every row is above the horizon of each skipped category.
         if cursor >= self.skip_through {
             return Ok(HashSet::new());
         }
-        let missing: Vec<&LogRow> = log
-            .iter()
-            .filter(|row| !fetched.contains_key(&(row.category_id, row.commit_id)))
-            .collect();
         if missing.is_empty() {
             return Ok(HashSet::new());
         }
@@ -667,7 +767,7 @@ impl Reader {
         let retained = self.retained(&ids).await?;
 
         Ok(missing
-            .into_iter()
+            .iter()
             .filter(|row| {
                 retained.get(&row.category_id).is_some_and(|retained| {
                     self.skips(retained.horizon) && row.last_position <= retained.horizon
@@ -1008,13 +1108,20 @@ struct CommitRow {
     payload: Vec<u8>,
 }
 
-/// The commits of one category's log rows at or below the cut, for a listed read.
+/// What reading a page found.
 #[derive(Debug)]
-struct CategoryPage {
-    /// In position order, without other shards' commits and missing ones.
-    commits: Vec<CommitRow>,
-    missing: Missing,
+enum Read {
+    Page(Page),
+    /// The commit of the first log row after the cursor, at this position, is missing for no known reason.
+    Wait(position::Position),
 }
+
+/// The first and the longest pause before reading a page again while a log row's commit is missing for no
+/// known reason.
+const INVISIBLE_PAUSE_MIN: Duration = Duration::from_millis(1);
+const INVISIBLE_PAUSE_MAX: Duration = Duration::from_millis(50);
+/// How long a log row's commit may stay missing for no known reason before the read fails with `Corrupt`.
+const INVISIBLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A category's retention horizon and start position.
 #[derive(Debug, Clone, Copy)]
@@ -1030,13 +1137,6 @@ enum Passed {
     Behind(subscription::SubscribeError),
     /// Behind the start of a category whose dropped commits the reader skips: read again from it.
     Skipped,
-}
-
-/// Whether a log row's commit was not found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Missing {
-    None,
-    Some,
 }
 
 /// One row of a page of the log: the whole store's, or one category's.

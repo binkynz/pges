@@ -362,6 +362,10 @@ impl Builder<subscription::Listed> {
                 .read_through(&pool, cursor, until)
                 .await
                 .map_err(BackfillError::from_read)?;
+            if let Some(pause) = page.pause {
+                tokio::time::sleep(pause).await;
+                continue;
+            }
             let cut = page.batch.last_position();
             let mut split: Vec<Vec<batch::RawRecorded>> = vec![Vec::new(); cursors.len()];
             for record in page.batch.into_records() {
