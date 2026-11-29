@@ -17,8 +17,13 @@ const STORE_NAME: pges::core::store::StoreName = pges::core::store_name!("bench"
 
 const BENCH: category::CategoryName = category!("bench");
 
-/// Changes the server's configuration, so it does not run against a shared test server.
-const NOT_RUN: &[&str] = &["server/synchronous_standby"];
+/// Change the server's configuration, so they do not run against a shared test server.
+const NOT_RUN: &[&str] = &[
+    "server/synchronous_standby",
+    "server/asynchronous_standby",
+    "server/standby_slots",
+    "server/no_standby_slots",
+];
 
 #[test]
 fn files_match_the_registry() -> Result<()> {
@@ -98,6 +103,7 @@ async fn ddl_statements_run() -> Result<()> {
         &statement::DATASET_CREATE,
         &statement::CREATE_PROJECTION,
         &statement::TRUNCATE_PROJECTION,
+        &statement::CREATE_HANDLED,
     ] {
         run(&mut conn, &mut ran, statement, &values).await?;
     }
@@ -167,11 +173,13 @@ async fn setup(db: &pges_testing::TestDb) -> Result<PgConnection> {
     .await?;
     pges_testing::register_category(&mut conn, &STORE_NAME, BENCH, 0, 1).await?;
     conn.execute(statement::WALINSPECT.sql()).await?;
-    // The scale statements call these functions and read this table.
+    // The scale statements call these functions and read this table; the failover statements use
+    // bench_handled.
     for scale in [
         &statement::COMMIT_ID_FUNCTION,
         &statement::STREAM_ID_FUNCTION,
         &statement::DATASET_CREATE,
+        &statement::CREATE_HANDLED,
     ] {
         conn.execute(scale.sql()).await?;
     }

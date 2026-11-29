@@ -148,7 +148,7 @@ pges::postgres::typed_query! {
     }
 }
 
-/// Makes the replica a synchronous standby.
+/// Makes the standby `pges_standby` synchronous.
 pub const SYNCHRONOUS_STANDBY: template::Statement = template::Statement {
     name: "server/synchronous_standby",
     files: &[sql_file!("server/synchronous_standby.sql")],
@@ -164,6 +164,87 @@ pges::postgres::typed_query! {
         files: [sql_file!("server/reload.sql")],
         params {},
         row { reloaded: bool as "pg_reload_conf" },
+    }
+}
+
+/// Makes every standby asynchronous.
+pub const ASYNCHRONOUS_STANDBY: template::Statement = template::Statement {
+    name: "server/asynchronous_standby",
+    files: &[sql_file!("server/asynchronous_standby.sql")],
+    kind: template::Kind::Ddl,
+    params: &[],
+    columns: &[],
+};
+
+/// Makes logical decoding of failover slots wait for the standby's slot `pges_standby`.
+pub const STANDBY_SLOTS: template::Statement = template::Statement {
+    name: "server/standby_slots",
+    files: &[sql_file!("server/standby_slots.sql")],
+    kind: template::Kind::Ddl,
+    params: &[],
+    columns: &[],
+};
+
+/// Makes logical decoding wait for no standby.
+pub const NO_STANDBY_SLOTS: template::Statement = template::Statement {
+    name: "server/no_standby_slots",
+    files: &[sql_file!("server/no_standby_slots.sql")],
+    kind: template::Kind::Ddl,
+    params: &[],
+    columns: &[],
+};
+
+pges::postgres::typed_query! {
+    /// Creates the standby's physical slot `pges_standby`.
+    pub CREATE_STANDBY_SLOT, mod create_standby_slot {
+        name: "server/create_standby_slot",
+        files: [sql_file!("server/create_standby_slot.sql")],
+        params {},
+        row { slot_name: String },
+    }
+}
+
+pges::postgres::typed_query! {
+    /// The standby streaming through the slot `pges_standby`, as the primary sees it.
+    pub STANDBY, mod standby {
+        name: "server/standby",
+        files: [sql_file!("server/standby.sql")],
+        params {},
+        row {
+            application_name: Option<String>,
+            client_addr: Option<String>,
+            state: Option<String>,
+            sync_state: Option<String>,
+        },
+    }
+}
+
+/// Creates the table the failover benchmark's handlers write to.
+pub const CREATE_HANDLED: template::Statement = template::Statement {
+    name: "failover/create_handled",
+    files: &[sql_file!("failover/create_handled.sql")],
+    kind: template::Kind::Ddl,
+    params: &[],
+    columns: &[],
+};
+
+pges::postgres::typed_query! {
+    /// Records the events an instance handled.
+    pub RECORD_HANDLED, mod record_handled {
+        name: "failover/record_handled",
+        files: [sql_file!("failover/record_handled.sql")],
+        params<'q> { positions: &'q [i64], instance: i16 },
+        row {},
+    }
+}
+
+pges::postgres::typed_query! {
+    /// Every event handled, by position and instance.
+    pub HANDLED, mod handled {
+        name: "failover/handled",
+        files: [sql_file!("failover/handled.sql")],
+        params {},
+        row { position: i64, instance: i16 },
     }
 }
 
@@ -692,6 +773,14 @@ pub const ALL: &[&template::Statement] = &[
     &IN_RECOVERY,
     &SYNCHRONOUS_STANDBY,
     &RELOAD,
+    &ASYNCHRONOUS_STANDBY,
+    &STANDBY_SLOTS,
+    &NO_STANDBY_SLOTS,
+    &CREATE_STANDBY_SLOT,
+    &STANDBY,
+    &CREATE_HANDLED,
+    &RECORD_HANDLED,
+    &HANDLED,
     &POSITIONS,
     &CATEGORY_ID,
     &LOG_PAGE,
@@ -752,6 +841,10 @@ pub const TYPED: &[typed::Shape] = &[
     typed::Shape::of::<fpi_bytes::Query>(),
     typed::Shape::of::<in_recovery::Query>(),
     typed::Shape::of::<reload::Query>(),
+    typed::Shape::of::<create_standby_slot::Query>(),
+    typed::Shape::of::<standby::Query>(),
+    typed::Shape::of::<record_handled::Query>(),
+    typed::Shape::of::<handled::Query>(),
     typed::Shape::of::<positions::Query>(),
     typed::Shape::of::<category_id::Query>(),
     typed::Shape::of::<log_page::Query>(),

@@ -23,9 +23,11 @@ pub mod append;
 pub mod command;
 pub mod database;
 pub mod event;
+pub mod failover;
 pub mod measure;
 pub mod outbox_notify;
 pub mod partitions;
+pub mod publish;
 pub mod read;
 pub mod report;
 pub mod retention_load;
@@ -35,6 +37,7 @@ pub mod sequencer;
 pub mod server;
 #[doc(hidden)]
 pub mod sql;
+pub mod sync_replica;
 pub mod wake;
 pub mod wal;
 
@@ -70,6 +73,11 @@ pub enum Command {
     /// Commit to subscriber: the delivery lag of live subscriptions woken in process or over gRPC, and the
     /// cost of many subscriptions on one store.
     Wake(wake::Args),
+    /// Append latency and sequencer lag with a synchronous standby, against the same run with it
+    /// asynchronous.
+    SyncReplica(sync_replica::Args),
+    /// The delivery gap while the sequencer's or a subscription's lease changes hands.
+    Failover(failover::Args),
     /// The scale targets: fills a lasting database with 100M+ streams or billions of events, then measures
     /// appends, loads, catch-up, the sequencer and retention in it.
     Scale(scale::Args),
@@ -83,6 +91,8 @@ pub enum Command {
     /// `Admin::apply_retention` dropping old leaves under appends, loads and a subscription: run time, and
     /// latency and lag against a baseline.
     RetentionLoad(retention_load::Args),
+    /// Not a measurement: writes the results of `bench/run.sh` as a Markdown page.
+    Report(publish::Args),
 }
 
 /// Runs `cli`'s benchmark: prints the environment, then each result as a JSON line as it completes, then
@@ -93,12 +103,18 @@ pub async fn run(cli: Cli) -> anyhow::Result<report::Report> {
             server::run(&args).await?;
             return Ok(report::Report::new("server", &[]));
         }
+        Command::Report(args) => {
+            publish::run(&args)?;
+            return Ok(report::Report::new("report", &[]));
+        }
         Command::Append(args) => Benchmark::Append(args),
         Command::Sequencer(args) => Benchmark::Sequencer(args),
         Command::OutboxNotify(args) => Benchmark::OutboxNotify(args),
         Command::Read(args) => Benchmark::Read(args),
         Command::Partitions(args) => Benchmark::Partitions(args),
         Command::Wake(args) => Benchmark::Wake(args),
+        Command::SyncReplica(args) => Benchmark::SyncReplica(args),
+        Command::Failover(args) => Benchmark::Failover(args),
         Command::Scale(args) => Benchmark::Scale(args),
         Command::Command(args) => Benchmark::Command(args),
         Command::RunPg(args) => Benchmark::RunPg(args),
@@ -116,6 +132,8 @@ pub async fn run(cli: Cli) -> anyhow::Result<report::Report> {
         Benchmark::Read(args) => read::run(&server, &args).await?,
         Benchmark::Partitions(args) => partitions::run(&server, &args).await?,
         Benchmark::Wake(args) => wake::run(&server, &args).await?,
+        Benchmark::SyncReplica(args) => sync_replica::run(&server, &args).await?,
+        Benchmark::Failover(args) => failover::run(&server, &args).await?,
         Benchmark::Scale(args) => scale::run(&server, &args).await?,
         Benchmark::Command(args) => command::run(&server, &args).await?,
         Benchmark::RunPg(args) => run_pg::run(&server, &args).await?,
@@ -154,6 +172,8 @@ enum Benchmark {
     Read(read::Args),
     Partitions(partitions::Args),
     Wake(wake::Args),
+    SyncReplica(sync_replica::Args),
+    Failover(failover::Args),
     Scale(scale::Args),
     Command(command::Args),
     RunPg(run_pg::Args),

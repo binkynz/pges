@@ -30,6 +30,14 @@ impl Server {
         database_url.map_or(Self::Testing, Self::Url)
     }
 
+    /// The URL of `--database-url`; `None` on `pges-testing`'s server.
+    pub fn url(&self) -> Option<&str> {
+        match self {
+            Self::Url(url) => Some(url),
+            Self::Testing => None,
+        }
+    }
+
     /// Creates a scratch database.
     pub async fn scratch(&self) -> Result<Scratch> {
         match self {
