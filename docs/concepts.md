@@ -54,7 +54,7 @@ The server refuses ids too far from its clock. The store's **writer limits** set
 ([Writer limits](operations.md#writer-limits)).
 
 `Store::append_many` appends to several streams in one transaction. A **unit of work** is a transaction
-that holds appends together with the caller's own statements.
+that holds appends and deletions together with the caller's own statements.
 
 ## Reading and commands
 
@@ -159,6 +159,41 @@ by stream into **lanes** that run in parallel; a stream's events stay in order. 
 handler's transaction, so a stopped backfill resumes where it stopped. Guard the backfill's writes, so they
 never overwrite a newer value from the live handler. The `backfill` module docs show the guard.
 
+## Constraints and uniqueness
+
+An append checks rules of its own stream, such as the expected version. Rules that span streams, such as
+"one customer per email address", need one of the patterns below.
+
+**A natural key as the stream.** `StreamRef::from_key` derives the stream id from a key and the category,
+so each key names one stream per category. Append its first events with `ExpectedVersion::NoStream`.
+Creating it again with the same key then fails with a conflict. This fits keys that never change, such as a
+customer number: a deleted stream's id stays taken, and a changed key would need a new stream.
+
+**Your own constraint table.** A key that can change, such as an email address, needs a reservation table.
+It holds one row per key with the stream id, and the `UNIQUE`, foreign key or `CHECK` constraints you need.
+Write the row through `UnitOfWork::conn` in the unit of work that appends the events. Both commit or neither
+does, so the table is never behind the events. Normalise the key first, since `Ann@x.com` and `ann@x.com`
+are two keys to a `UNIQUE` constraint.
+
+- Insert with `INSERT … ON CONFLICT DO NOTHING RETURNING`, and treat no row as a taken key. A statement that
+  fails aborts the transaction, and `UnitOfWork::commit` then returns `TransactionError::Aborted`.
+- At READ COMMITTED, the default, a concurrent insert of the same key waits for the other transaction, then
+  sees its outcome.
+- To change a key, insert the new row, delete the old one and append the change, all in one unit of work.
+- To delete the stream, delete its rows and call `UnitOfWork::delete_stream` in one unit of work. The
+  deletion needs a READ COMMITTED transaction, so it never misses a snapshot saved meanwhile.
+
+The two combine: a stream keyed by an immutable id, such as a customer number, and a reservation table for
+the keys that change.
+
+**Read-model constraints are not validation.** A projection runs after the event committed, so its
+constraint cannot reject the command. A projection that violates one fails its batch, and the subscription
+retries or stops. Check rules before appending, with one of the patterns above.
+
+**No foreign keys onto pges's tables.** They are internal and partitioned. Retention drops their partitions,
+and `delete_stream` deletes a stream's commits and snapshot, so a foreign key would block or break both.
+Store stream ids in your tables as plain `uuid` columns.
+
 ## Retention
 
 Each category has a **retention policy**. A store has a default, which a category takes when it is
@@ -188,6 +223,8 @@ delete the key. That also covers replicas and backups.
 When that is not possible, `Store::delete_stream` deletes a stream's commits and snapshot at once. It
 leaves a **tombstone**, a `$stream-deleted` system event, so projections can purge their rows. Later appends
 and reads of the stream fail. The deletion does not reach replicas' history or backups.
+`UnitOfWork::delete_stream` deletes inside a READ COMMITTED unit of work, so the deletion commits with your
+own writes.
 
 ## Event versioning
 
@@ -216,7 +253,7 @@ it by default, so write a new type or version only once every reader knows it. T
 | upcaster | A function that turns an older schema version into the current one. | [Versioning](#event-versioning) |
 | aggregate | State folded from a stream's events. | [Reading](#reading-and-commands) |
 | snapshot | An aggregate's stored state at one version, with a state version. | [Reading](#reading-and-commands) |
-| unit of work | One transaction holding appends and the caller's own statements. | [Streams](#streams-versions-and-commits) |
+| unit of work | One transaction holding appends, deletions and the caller's own statements. | [Streams](#streams-versions-and-commits) |
 | log | A store's table of positions, one row per sequenced commit. | [Log](#the-log-and-the-sequencer) |
 | position | An event's gap-free number in its store's log, in commit order. | [Log](#the-log-and-the-sequencer) |
 | high-water mark | The newest position the sequencer has written, per store and per category. | [Log](#the-log-and-the-sequencer) |
@@ -247,6 +284,7 @@ it by default, so write a new type or version only once every reader knows it. T
 | horizon | The newest position retention dropped in a category. | [Retention](#retention) |
 | start position | Where a category's kept events begin. | [Retention](#retention) |
 | floor version | The newest version of a stream that retention dropped. | [Retention](#retention) |
+| reservation table | Your own table that claims a key for a stream, written in the same unit of work. | [Constraints](#constraints-and-uniqueness) |
 | tombstone | The `$stream-deleted` event that a deleted stream keeps. | [Deleting a stream](#deleting-a-stream) |
 | scope | A set of migrations with its own version: shared, store or outbox. | [schema.md](schema.md) |
 | `min_compatible` | The lowest schema version a crate may know and still use a scope. | [Upgrading](operations.md#upgrading) |
