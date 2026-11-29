@@ -3,9 +3,8 @@
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex, PoisonError},
+    time::SystemTime,
 };
-
-use time::OffsetDateTime;
 
 use pges_core::{category, commit, event, metadata, position, stream, version};
 
@@ -202,7 +201,7 @@ pub struct RawEvent {
     /// The commit that wrote it.
     pub commit_id: commit::CommitId,
     /// When the commit was recorded, from the commit id.
-    pub recorded_at: OffsetDateTime,
+    pub recorded_at: SystemTime,
     /// The commit's metadata, shared by every event of the commit.
     pub metadata: Arc<metadata::Metadata>,
     /// The stored type name.

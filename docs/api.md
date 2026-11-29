@@ -197,7 +197,7 @@ pub struct StreamEvent<E> {             // from read_stream and load
     pub category: CategoryName,
     pub version: Version,
     pub commit_id: CommitId,
-    pub recorded_at: OffsetDateTime,    // from the commit id
+    pub recorded_at: SystemTime,        // from the commit id (std::time)
     pub metadata: Arc<Metadata>,
     pub event: E,
 }
@@ -1036,7 +1036,7 @@ pub enum DecodeError {
 #[non_exhaustive]
 pub struct RawEvent {
     pub position: Position, pub stream_id: StreamId, pub category: CategoryName, pub category_id: CategoryId,
-    pub version: Version, pub commit_id: CommitId, pub recorded_at: OffsetDateTime,
+    pub version: Version, pub commit_id: CommitId, pub recorded_at: SystemTime,
     pub metadata: Arc<Metadata>, pub type_name: Arc<str>, pub schema_version: SchemaVersion, pub data: Vec<u8>,
 }
 impl RawEvent {
@@ -2085,10 +2085,10 @@ They are ordinary subscribers, so they get leases, checkpoints and backfills for
   (`crates/pges/tests/auto_traits.rs`) holds them to it.
 - Public dependencies: these crates' types appear in the pges API, so a semver-incompatible upgrade of one
   is a breaking pges release (a minor version before 1.0). sqlx 0.9 (`PgPool`, `PgConnection`, and
-  `From<sqlx::Error>` for `DbError` and `HandlerError`), uuid 1 (`from_uuid`, `as_uuid`), time 0.3
-  (`OffsetDateTime` in `recorded_at`), serde 1 and serde_json 1 (`Snapshotted`, `codec::json::Upcaster`),
-  tokio 1 (`tokio::sync::watch::Receiver` in `Watch::status` and `InprocWaker`), bytes 1
-  (`pges-replication`'s pgoutput and XLogData), prost 0.14 and tonic 0.14 (`pges-watch-proto`, the
+  `From<sqlx::Error>` for `DbError` and `HandlerError`), uuid 1 (`from_uuid`, `as_uuid`), serde 1 and
+  serde_json 1 (`Snapshotted`, `codec::json::Upcaster`), tokio 1 (`tokio::sync::watch::Receiver` in
+  `Watch::status` and `InprocWaker`), bytes 1 (`pges-replication`'s pgoutput and
+  XLogData), prost 0.14 and tonic 0.14 (`pges-watch-proto`, the
   sequencer's `grpc::WatchService`), and, behind `otel`, opentelemetry 0.33 (`opentelemetry::Context`
   from `trace_parent` and `to_context`). An application that names these types depends on the same
   versions.

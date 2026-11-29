@@ -1,9 +1,8 @@
 //! Streams: their identity and the events read from them.
 
-use std::{fmt, str, sync::Arc};
+use std::{fmt, str, sync::Arc, time::SystemTime};
 
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{category, commit, metadata, version};
@@ -104,7 +103,7 @@ pub struct StreamEvent<E> {
     /// The commit that wrote it, together with the other events of the same append.
     pub commit_id: commit::CommitId,
     /// When the commit was recorded, taken from the commit id (millisecond precision).
-    pub recorded_at: OffsetDateTime,
+    pub recorded_at: SystemTime,
     /// The commit's metadata, shared by every event of the commit.
     pub metadata: Arc<metadata::Metadata>,
     /// The event.
@@ -118,7 +117,7 @@ impl<E> StreamEvent<E> {
         category: category::CategoryName,
         version: version::Version,
         commit_id: commit::CommitId,
-        recorded_at: OffsetDateTime,
+        recorded_at: SystemTime,
         metadata: Arc<metadata::Metadata>,
         event: E,
     ) -> Self {
