@@ -1,8 +1,8 @@
 # Benchmarks
 
-Results are pending: no run has been published yet. `bench/run.sh` produces them on a dedicated machine, and `pges-bench report` writes this page from them ([Published run](../bench/README.md#published-run)).
+Results are pending: no run is published. `bench/run.sh` produces them on a dedicated machine, and `pges-bench report` writes this page from them ([Published run](../bench/README.md#published-run)).
 
-Each section will give the exact command, the commit, the machine, the PostgreSQL version and settings, and whether a standby was synchronous. Its table will give each case's throughput and its p50, p99 and max latency.
+Each section will give the exact command, the commit, the machine, the PostgreSQL version and settings, and whether a standby was synchronous. Its table will give each case's throughput, its p50, p99 and max latency, and results such as takeover times and missing events.
 
 ## What these numbers do not show
 

@@ -126,13 +126,15 @@ git clone https://github.com/binkynz/pges && cd pges && git checkout <commit>
 bench/run.sh            # everything; bench/run.sh --help lists the options
 ```
 
-It installs PostgreSQL 18 from the PGDG repository, build tools and Rust (the toolchain CI pins), builds
-`pges-bench --release`, and configures the main cluster with `pges-bench server settings`, sized for the
-machine's memory (`/etc/postgresql/18/main/conf.d/pges-bench.conf`). The benchmarks connect as the
-`postgres` user over the Unix socket. For `sync-replica` it starts a second cluster on the same machine as
-the synchronous standby, and removes it afterwards. It then runs every command in turn, writes each one's
-JSON lines, exact command and log to `bench/results/<commit>/`, with `machine.txt` and `machine.json`
-describing the machine and the server, and finally runs `pges-bench report` to write `docs/benchmarks.md`.
+It installs PostgreSQL 18 from the PGDG repository, build tools and the Rust toolchain CI pins. It builds
+`pges-bench --release` and configures the main cluster with `pges-bench server settings`, sized for the
+machine's memory. The settings go to `/etc/postgresql/18/main/conf.d/pges-bench.conf`. The benchmarks
+connect as the `postgres` user over the Unix socket.
+
+For `sync-replica`, a second cluster on the same machine is the synchronous standby; it is removed
+afterwards. Each command's JSON lines, exact command and log go to `bench/results/<commit>/`.
+`machine.txt` and `machine.json` describe the machine and the server. Last, `pges-bench report` writes
+`docs/benchmarks.md`.
 
 - A step whose results exist is skipped, so after a failure run it again. `--force` reruns everything.
 - `--quick` is a dry run at tiny sizes into `bench/results/<commit>-quick/`; it leaves `docs/` alone.

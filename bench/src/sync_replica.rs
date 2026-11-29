@@ -1,9 +1,9 @@
 //! Append latency and sequencer lag with a synchronous standby, against the same run with the standby
 //! asynchronous.
 //!
-//! It needs `--database-url` on a primary with one physical standby that streams through the slot
-//! `pges_standby` with the `application_name` `pges_standby`, as `pges-bench server start --replica async`
-//! and `bench/run.sh` set up. Its role must be a superuser: each mode changes the primary's configuration
+//! It needs `--database-url` on a primary with one physical standby. The standby streams through the slot
+//! `pges_standby` with the `application_name` `pges_standby`. `pges-bench server start --replica async` and
+//! `bench/run.sh` set it up. Its role must be a superuser: each mode changes the primary's configuration
 //! with `ALTER SYSTEM` and a reload, and the run puts back the mode it found at the end. A setting given on
 //! the server's command line cannot be changed that way, and the run fails.
 //!
@@ -148,6 +148,9 @@ async fn measure_modes(
         for payload in &args.payloads {
             for source in &args.sources {
                 let sequencer_args = sequencer_args(args, *source, *payload);
+                // Each measurement starts right after a checkpoint, so the full-page images that follow one
+                // weigh on every mode alike.
+                admin.execute(sql::statement::CHECKPOINT.sql()).await?;
                 let scratch = server.scratch().await?;
                 let result =
                     sequencer::measure_pair(&scratch, *source, *payload, &sequencer_args, failover)
