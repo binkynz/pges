@@ -494,7 +494,7 @@ async fn stored<E: event::Event, R>(
         })
         .fetch_optional(&store.inner.pool)
         .await
-        .map_err(|error| HandleError::Append(error.into()))?;
+        .map_err(|error| HandleError::Append(crate::error::DbError::from(error).into()))?;
     let Some(row) = row else {
         return Err(HandleError::Append(
             append::AppendError::CommitIdOutOfOrder {
