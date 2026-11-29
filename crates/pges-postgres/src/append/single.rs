@@ -52,6 +52,7 @@ pub(super) async fn append_with_snapshot(
 
     match result {
         Ok(result) => {
+            fail_point!("append-before-commit");
             tx.commit().await?;
             Ok(result)
         }
@@ -238,6 +239,7 @@ async fn append_locked(
         Ok(Attempt::NeedsLock) => return Err(prepared.out_of_order()),
         Err(error) => return Err(error),
     };
+    fail_point!("append-before-commit");
     tx.commit().await?;
 
     Ok(result)
