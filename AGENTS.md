@@ -282,12 +282,6 @@ as `deliver_pg` and `unit_of_work::Work` do.
   `min_compatible` stays at or below the newest released version of its scope until a later release
   contracts.
 - Every user-visible change gets a line under `## [Unreleased]` in `CHANGELOG.md`.
-- Releasing: bump the workspace version and the path dependencies' `version`, move `[Unreleased]` under a
-  dated heading for the new version, merge, then push a `v<version>` tag on that commit. The `release`
-  workflow (`.github/workflows/release.yml`) checks the tag matches the version and runs
-  `cargo publish --workspace` with crates.io Trusted Publishing, in the `release` environment; no token is
-  stored. crates.io limits how fast new crates are published, so a release that adds a crate may need the
-  workflow re-run for the crates after it.
 
 Releasing (maintainers):
 
@@ -297,8 +291,9 @@ Releasing (maintainers):
 3. Add the migrations the release ships for the first time to `RELEASED` in
    `crates/pges-postgres/tests/released.rs`.
 4. Merge, then push the tag `vx.y.z` on that commit. `.github/workflows/release.yml` runs CI on it, checks the
-   tag and the CHANGELOG section, and publishes the crates. If it stops partway, re-run it on the same tag: it
-   skips the crates already on crates.io.
+   tag and the CHANGELOG section, and publishes the crates with crates.io Trusted Publishing, in the `release`
+   environment; no token is stored. If it stops partway (an error, or crates.io's limit on new crates), re-run
+   it on the same tag: it skips the crates already on crates.io.
 5. Pin the new release in `ci/upgrade/Cargo.toml` (adapting `ci/upgrade` to its API), so the upgrade job
    starts from it.
 
