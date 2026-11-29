@@ -649,9 +649,11 @@ let headroom = admin.partition_headroom().await?;
 
 The migration functions begin transactions on the caller's connection. Run them on a connection outside a
 transaction: each migration then runs in a transaction of its own, which a dropped future rolls back. On a
-connection already inside a transaction each is a savepoint, and a future of `migrate::run`, `run_shared` or
-`run_store` dropped while one begins rolls back the caller's whole transaction without its `Transaction`
-knowing, so its `commit` does nothing (sqlx 0.9.1's savepoint begin; design.md, Decided, sqlx 0.9.1).
+connection already inside a transaction each is a savepoint, and a future of `migrate::run`, `run_shared`,
+`run_store` or `run_all` dropped while one begins rolls back the caller's whole transaction without its
+`Transaction` knowing, so its `commit` does nothing (sqlx 0.9.1's savepoint begin; design.md, Decided, sqlx
+0.9.1). The settings a migration makes with `SET LOCAL` (`lock_timeout`, `TimeZone`, and a store's
+`search_path`) then also stay set until the caller's transaction ends.
 `Store::open` runs them on a pooled connection outside a transaction.
 
 `ScopeState` is `Current`, `Ahead` (a newer release migrated it, and it still supports this one), `Behind`
