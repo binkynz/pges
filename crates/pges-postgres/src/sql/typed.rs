@@ -22,6 +22,8 @@ use sqlx::{
 };
 use uuid::Uuid;
 
+use pges_core::lsn;
+
 use crate::sql::template;
 
 /// A query with its arguments bound, as sqlx runs it.
@@ -431,49 +433,50 @@ impl Value for PgLsn {
     const TYPE: template::PgType = template::PgType::named(PgLsn::TYPE_NAME);
 }
 
-/// A `pg_lsn`: a position in the WAL, as a byte offset. sqlx has no type for it. It is written `X/Y`, the high
-/// and low 32 bits in hexadecimal.
+/// A `pg_lsn` as sqlx binds it: [`lsn::Lsn`], which sqlx has no type for. It formats and parses as `Lsn` does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PgLsn(u64);
+pub struct PgLsn(lsn::Lsn);
 
 impl PgLsn {
     const TYPE_NAME: &'static str = "pg_lsn";
 
     /// The position `offset` bytes into the WAL.
     pub const fn new(offset: u64) -> Self {
-        Self(offset)
+        Self(lsn::Lsn::new(offset))
     }
 
     /// The byte offset.
     pub const fn get(self) -> u64 {
-        self.0
+        self.0.get()
+    }
+}
+
+impl From<lsn::Lsn> for PgLsn {
+    fn from(lsn: lsn::Lsn) -> Self {
+        Self(lsn)
+    }
+}
+
+impl From<PgLsn> for lsn::Lsn {
+    fn from(lsn: PgLsn) -> Self {
+        lsn.0
     }
 }
 
 impl fmt::Display for PgLsn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:X}/{:X}", self.0 >> 32, self.0 & 0xFFFF_FFFF)
+        self.0.fmt(f)
     }
 }
 
 impl std::str::FromStr for PgLsn {
-    type Err = InvalidPgLsn;
+    type Err = lsn::ParseLsnError;
 
     /// Parses `X/Y`, as PostgreSQL writes a `pg_lsn`.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let invalid = || InvalidPgLsn(text.to_owned());
-        let (high, low) = text.split_once('/').ok_or_else(invalid)?;
-        let high = u32::from_str_radix(high, 16).map_err(|_| invalid())?;
-        let low = u32::from_str_radix(low, 16).map_err(|_| invalid())?;
-
-        Ok(Self((u64::from(high) << 32) | u64::from(low)))
+        text.parse().map(Self)
     }
 }
-
-/// A text that is not a `pg_lsn` (`X/Y` in hexadecimal).
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("not a pg_lsn: {0:?}")]
-pub struct InvalidPgLsn(String);
 
 impl sqlx::Type<Postgres> for PgLsn {
     fn type_info() -> PgTypeInfo {
@@ -487,7 +490,7 @@ impl sqlx::Encode<'_, Postgres> for PgLsn {
         buf: &mut PgArgumentBuffer,
     ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
         // The binary form of a pg_lsn is its offset as a big-endian 64-bit integer (pg_lsn_send).
-        buf.extend_from_slice(&self.0.to_be_bytes());
+        buf.extend_from_slice(&self.get().to_be_bytes());
 
         Ok(sqlx::encode::IsNull::No)
     }
@@ -799,8 +802,20 @@ mod tests {
         assert_eq!(lsn.get(), 0x16_B374_D848);
         assert_eq!(lsn.to_string(), "16/B374D848");
         assert_eq!("0/0".parse::<PgLsn>().unwrap(), PgLsn::new(0));
+        assert_eq!(PgLsn::new(0xAB).to_string(), "0/000000AB");
         assert_eq!(PgLsn::new(u64::MAX).to_string(), "FFFFFFFF/FFFFFFFF");
-        for invalid in ["", "16", "16/", "/1", "g/1", "1/100000000", "1/2/3"] {
+        assert_eq!(lsn::Lsn::from(lsn), lsn::Lsn::new(0x16_B374_D848));
+        for invalid in [
+            "",
+            "16",
+            "16/",
+            "/1",
+            "g/1",
+            "1/100000000",
+            "1/2/3",
+            "+1/0",
+            "000000001/0",
+        ] {
             assert!(invalid.parse::<PgLsn>().is_err(), "{invalid:?}");
         }
     }
