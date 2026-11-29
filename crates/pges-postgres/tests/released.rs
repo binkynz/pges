@@ -38,8 +38,8 @@ impl Scope {
 
 /// Every released migration. When a release is tagged, add each migration it ships for the first time.
 ///
-/// 0.2.0 replaced the shared migration 0001 of 0.1.x, which has no upgrade path to 0.2; the store migration
-/// 0001 and `opt_outbox` kept their 0.1.0 text.
+/// 0.2.0 replaced the shared and store migrations 0001 of 0.1.x, which have no upgrade path to 0.2;
+/// `opt_outbox` kept its 0.1.0 text.
 const RELEASED: &[Released] = &[
     Released {
         scope: Scope::Shared,
@@ -50,8 +50,8 @@ const RELEASED: &[Released] = &[
     Released {
         scope: Scope::Store,
         name: "0001_init",
-        checksum: "ecd8ea38c4f41c5cad7949e2e87e608b8d74c2f25ed802a0d0e4c601b0e89ee5",
-        release: "0.1.0",
+        checksum: "5f520b2eb40a23e6c5747485f9af7d01d9ff4450eaf05503d48d92bbc1e78468",
+        release: "0.2.0",
     },
     Released {
         scope: Scope::Outbox,
