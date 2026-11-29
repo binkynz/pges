@@ -421,11 +421,35 @@ pub struct SystemIdentity {
 
 /// A cluster's system identifier (`pg_control_system().system_identifier`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SystemId(pub u64);
+pub struct SystemId(u64);
+
+impl SystemId {
+    /// The system identifier with this number.
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
+
+    /// The number.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
 
 /// A WAL timeline id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TimelineId(pub u32);
+pub struct TimelineId(u32);
+
+impl TimelineId {
+    /// The timeline with this number.
+    pub const fn new(id: u32) -> Self {
+        Self(id)
+    }
+
+    /// The number.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// A slot created by [`ReplicationConnection::create_slot`].
 #[derive(Debug, Clone, PartialEq, Eq)]

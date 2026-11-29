@@ -185,7 +185,7 @@ impl fmt::Debug for ReplicationStream {
 }
 
 /// A message from the server while streaming.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReplicationMessage {
     /// A decoded change.
@@ -195,32 +195,69 @@ pub enum ReplicationMessage {
 }
 
 /// One `pgoutput` message with its WAL position.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct XLogData {
+    wal_start: lsn::Lsn,
+    wal_end: lsn::Lsn,
+    server_time: SystemTime,
+    message: pgoutput::Message,
+}
+
+impl XLogData {
     /// The LSN of the WAL record the message was decoded from.
-    pub wal_start: lsn::Lsn,
+    pub fn wal_start(&self) -> lsn::Lsn {
+        self.wal_start
+    }
+
     /// For logical replication the server sends the same LSN as `wal_start`.
-    pub wal_end: lsn::Lsn,
+    pub fn wal_end(&self) -> lsn::Lsn {
+        self.wal_end
+    }
+
     /// When the server sent the message.
-    pub server_time: SystemTime,
+    pub fn server_time(&self) -> SystemTime {
+        self.server_time
+    }
+
     /// The decoded message.
-    pub message: pgoutput::Message,
+    pub fn message(&self) -> &pgoutput::Message {
+        &self.message
+    }
+
+    /// The decoded message, taken out.
+    pub fn into_message(self) -> pgoutput::Message {
+        self.message
+    }
 }
 
 /// A primary keepalive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Keepalive {
+    wal_end: lsn::Lsn,
+    server_time: SystemTime,
+    reply: Reply,
+}
+
+impl Keepalive {
     /// The server's current WAL send position. Once every message received before this keepalive is durable
     /// and no transaction is open (no Begin without its Commit), confirming this LSN is safe; it lets the slot
     /// move past WAL that contained nothing for the publications.
-    pub wal_end: lsn::Lsn,
+    pub fn wal_end(&self) -> lsn::Lsn {
+        self.wal_end
+    }
+
     /// When the server sent it.
-    pub server_time: SystemTime,
+    pub fn server_time(&self) -> SystemTime {
+        self.server_time
+    }
+
     /// Whether the server asked for an immediate status update ([`ReplicationStream::next`] has already sent
     /// it).
-    pub reply: Reply,
+    pub fn reply(&self) -> Reply {
+        self.reply
+    }
 }
 
 /// Whether a status update or keepalive asks the other side to answer at once.

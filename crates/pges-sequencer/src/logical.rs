@@ -308,9 +308,9 @@ impl source::Source for LogicalSource {
                         Duration::ZERO
                     };
                     match self.streaming.receive(wait).await? {
-                        Some(stream::ReplicationMessage::XLogData(data)) => data.message,
+                        Some(stream::ReplicationMessage::XLogData(data)) => data.into_message(),
                         Some(stream::ReplicationMessage::Keepalive(keepalive)) => {
-                            self.note_idle(keepalive.wal_end);
+                            self.note_idle(keepalive.wal_end());
                             continue;
                         }
                         Some(_) => continue,

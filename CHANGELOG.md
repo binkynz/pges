@@ -103,6 +103,18 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   `Config::tcp(..).password(p).ssl_mode(m)` -> `Config::tcp(..).with_password(p).with_ssl_mode(m)` (likewise
   `with_database`, `with_application_name`, `with_root_certificates`, `with_ssl_negotiation`,
   `with_channel_binding`). `Config` also implements `FromStr`, as `Config::from_url`.
+- `pges-replication`: the decoded messages keep their fields private and expose them through methods of
+  the same name, so the decoder can change how it stores them: `begin.final_lsn` -> `begin.final_lsn()`,
+  `commit.end_lsn` -> `commit.end_lsn()`, `relation.namespace` -> `relation.namespace()` (a `&str`),
+  `relation.columns` -> `relation.columns()` (a slice), and so on for `pgoutput::{Begin, Commit, Origin,
+  Relation, Column, Type, Insert, Update, Delete, Truncate, LogicalMessage}` and `stream::{XLogData,
+  Keepalive}`. Exceptions: the rows are `insert.new` -> `insert.new_row()`, `update.old`/`update.new` ->
+  `update.old_row()`/`update.new_row()`, `delete.old` -> `delete.old_row()`, and `XLogData::into_message`
+  takes the message out (`data.message` -> `data.into_message()` or `data.message()`). The id newtypes
+  `pgoutput::{RelationId, TransactionId, TypeId}` and `connection::{SystemId, TimelineId}` hide their
+  number: `RelationId(n)` -> `RelationId::new(n)`, `id.0` -> `id.get()`. `pgoutput::Tuple` hides its
+  `Vec`: `tuple.0[i]` -> `tuple.get(i)`, and it gains `len`, `is_empty`, `iter` and `IntoIterator for
+  &Tuple`. `pgoutput::Message`, `stream::ReplicationMessage` and `XLogData` implement `Eq`.
 ### Removed
 
 - The `From<sqlx::Error>` impls of the operation error enums: `AppendError`, `ReadError`, `LoadError`,
