@@ -12,8 +12,8 @@ use sqlx::{ConnectOptions, PgConnection, PgPool, postgres::types::PgInterval};
 use pges_core::{category, event, frame, interval, store};
 
 use crate::{
-    admin, catalog, error, error::DbResult as _, migrate, read, route, sql, sql::typed::Query as _,
-    unit_of_work,
+    admin, catalog, delete, error, error::DbResult as _, migrate, read, route, sql,
+    sql::typed::Query as _, unit_of_work,
 };
 
 /// A store: one PostgreSQL schema holding streams, commits and the log of one bounded context.
@@ -186,7 +186,7 @@ impl Store {
         )
     }
 
-    /// Registers `E`'s event types, so their ids are cached.
+    /// Registers `E`'s event types, and the `$stream-deleted` type of its category, so their ids are cached.
     ///
     /// Optional: the store registers `E` before the first append or read that uses it. Registration runs on
     /// a pooled connection in its own transaction, never on a caller's connection, so the ids are committed
@@ -202,6 +202,7 @@ impl Store {
         let () = E::__CHECK;
         self.ensure_registered(TypeId::of::<E>(), E::CATEGORY, E::TYPES)
             .await?;
+        delete::register_tombstone::<E>(self).await?;
 
         Ok(())
     }

@@ -9,7 +9,9 @@ use anyhow::Result;
 use futures_util::TryStreamExt;
 
 use pges_core::{commit, metadata, stream, version};
-use pges_postgres::{admin, ambient, append, limit, migrate, retention, store, unit_of_work};
+use pges_postgres::{
+    admin, ambient, append, delete, limit, migrate, retention, store, unit_of_work,
+};
 
 use common::{Fixture, Job, JobEvent};
 
@@ -148,6 +150,24 @@ async fn operations_run_on_spawned_tasks() -> Result<()> {
         s.delete_stream::<JobEvent>(deleted.stream_id, deleted.last_version())
             .await
             .unwrap();
+
+        let [owned, wrapped] = [stream::StreamId::new_v7(), stream::StreamId::new_v7()];
+        for id in [owned, wrapped] {
+            s.append(id, version::ExpectedVersion::NoStream, &jobs)
+                .await
+                .unwrap();
+        }
+        let mut uow = s.begin().await.unwrap();
+        uow.delete_stream::<JobEvent>(owned, delete::DeleteExpected::Any)
+            .await
+            .unwrap();
+        uow.commit().await.unwrap();
+        let mut conn = s.pool().acquire().await.unwrap();
+        let mut work = unit_of_work::UnitOfWork::wrap(&s, &mut conn);
+        work.delete_stream::<JobEvent>(wrapped, delete::DeleteExpected::Any)
+            .await
+            .unwrap();
+        work.finish().await.unwrap();
     })
     .await?;
 

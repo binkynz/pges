@@ -233,7 +233,7 @@ target `<store>.commits_<cat>` directly, so their plans hold only that category'
 |---|---|---|
 | pges-postgres | `append/` | single appends (`head`, `commit`, `commit_outbox`), `append_many` (`many_head`, `many_commit`), stream locks, partition routing, and classifying a failed append |
 | pges-postgres | `category/` | registering a category, creating and attaching its partition, listing categories, changing the bucket |
-| pges-postgres | `delete/` | `delete_stream`: mark the stream deleted, delete its commits and its snapshot |
+| pges-postgres | `delete/` | `delete_stream`: begin at READ COMMITTED or check the caller's level, mark the stream deleted, delete its commits and its snapshot |
 | pges-postgres | `event_type/` | registering event types and loading their ids |
 | pges-postgres | `freeze/` | `freeze_closed_partitions`: find closed partitions, read their frozen state, vacuum them |
 | pges-postgres | `leaf/` | creating a time leaf: the list to create, the table, compression, its index, its bound, attach |

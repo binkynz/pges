@@ -85,7 +85,8 @@ async fn open_detects_edited_migrations() -> Result<()> {
     f.finish().await
 }
 
-/// Event type registration is idempotent and committed outside the caller's transaction.
+/// Event type registration is idempotent and committed outside the caller's transaction. `register` also
+/// registers the category's `$stream-deleted` type; an append registers only its own.
 #[tokio::test]
 async fn event_types_are_registered_once_outside_the_callers_transaction() -> Result<()> {
     let f = Fixture::new().await?;
@@ -101,10 +102,19 @@ async fn event_types_are_registered_once_outside_the_callers_transaction() -> Re
     .await?;
     uow.rollback().await?;
 
-    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM es.event_types ORDER BY name")
-        .fetch_all(&f.pool)
-        .await?;
-    assert_eq!(names, ["job.assigned", "job.created", "order.placed"]);
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM es.event_types ORDER BY name COLLATE \"C\"")
+            .fetch_all(&f.pool)
+            .await?;
+    assert_eq!(
+        names,
+        [
+            "$stream-deleted",
+            "job.assigned",
+            "job.created",
+            "order.placed"
+        ]
+    );
     f.finish().await
 }
 
