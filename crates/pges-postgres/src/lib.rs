@@ -3,6 +3,8 @@
 //! - [`store::Store`] opens a store (one schema), appends events to streams with optimistic concurrency, and
 //!   reads streams and aggregates back. Appends are one statement and safe to retry: commit ids are
 //!   generated on the client, and a retry of an append that already committed returns its original result.
+//! - [`store::Store::handle`] handles a command ([`command`]): it loads an aggregate, decides on its state
+//!   and appends the result, and loads and decides again after a version conflict.
 //! - [`unit_of_work::UnitOfWork`] puts appends to several streams and the caller's own writes in one
 //!   transaction.
 //! - [`migrate`] holds the embedded, checksummed migrations and the runner that applies them and creates
@@ -49,6 +51,7 @@ macro_rules! fail_point {
 pub mod admin;
 pub mod ambient;
 pub mod append;
+pub mod command;
 pub mod delete;
 pub mod error;
 pub mod freeze;

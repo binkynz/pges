@@ -8,6 +8,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 
 ### Added
 
+- `Store::handle`, `UnitOfWork::handle` and `WrappedUnitOfWork::handle` (module `command`): handle a command
+  on one stream. It loads the aggregate (from its snapshot with `.snapshots()`), calls a `decide` closure
+  with its state, and appends the events it returns at the loaded version; after a version conflict it loads
+  and decides again, up to `RetryPolicy::max_attempts` times. `.commit_id(id)` makes it safe to run again
+  after an unknown outcome: a run that finds its commit id in the stream returns that commit as
+  `Deduplicated` without deciding. Errors are `HandleError::{Rejected, Conflict, Load, Append}`.
 - `pges-testing`: `replica::Pair::start_synchronous`, a production-like primary with a synchronous standby.
 - `pges-testing`: `toxiproxy::ToxicProxy`, a Toxiproxy proxy (a Docker container) between a test and the
   server, with latency, reset, cut-after-bytes, timeout and bandwidth toxics.

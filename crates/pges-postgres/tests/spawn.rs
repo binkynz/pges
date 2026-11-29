@@ -8,7 +8,7 @@ mod common;
 use anyhow::Result;
 use futures_util::TryStreamExt;
 
-use pges_core::{metadata, stream, version};
+use pges_core::{commit, metadata, stream, version};
 use pges_postgres::{admin, ambient, append, limit, migrate, retention, store, unit_of_work};
 
 use common::{Fixture, Job, JobEvent};
@@ -40,6 +40,7 @@ async fn operations_run_on_spawned_tasks() -> Result<()> {
 
     let s = opened.clone();
     tokio::spawn(async move {
+        let assign = |_: &Job| Ok::<_, std::convert::Infallible>(vec![JobEvent::assigned()]);
         s.register::<JobEvent>().await.unwrap();
         let events = [JobEvent::created("a")];
         let created = s
@@ -59,12 +60,24 @@ async fn operations_run_on_spawned_tasks() -> Result<()> {
         )])
         .await
         .unwrap();
+        uow.handle(stream::StreamId::new_v7(), assign)
+            .await
+            .unwrap();
         uow.commit().await.unwrap();
+        s.handle(stream::StreamId::new_v7(), assign)
+            .commit_id(commit::CommitId::generate())
+            .snapshots()
+            .await
+            .unwrap();
 
         let mut conn = s.pool().acquire().await.unwrap();
         let mut wrapped = unit_of_work::UnitOfWork::wrap(&s, &mut conn);
         wrapped
             .append(id, version::ExpectedVersion::Any, &[JobEvent::assigned()])
+            .await
+            .unwrap();
+        wrapped
+            .handle(stream::StreamId::new_v7(), assign)
             .await
             .unwrap();
         wrapped.finish().await.unwrap();

@@ -301,6 +301,29 @@ async fn a_dropped_append_with_a_snapshot_leaves_no_transaction_open() -> Result
     f.finish().await
 }
 
+#[tokio::test]
+async fn a_dropped_command_leaves_no_transaction_open() -> Result<()> {
+    let f = Fixture::new().await?;
+    let store = &f.store;
+    let id = stream::StreamId::new_v7();
+    // One commit id for every run: a run dropped after its commit makes the next one read that commit back.
+    let commit_id = commit::CommitId::generate();
+
+    let (_, result) = cancel::drop_at_every_await(&f.pool, move || {
+        store
+            .handle(id, |_: &Job| {
+                Ok::<_, std::convert::Infallible>(vec![JobEvent::created("a")])
+            })
+            .commit_id(commit_id)
+            .snapshots()
+            .into_future()
+    })
+    .await?;
+
+    result?;
+    f.finish().await
+}
+
 /// A generated commit id below the stream's last one runs the append again in a transaction that locks
 /// the stream.
 #[tokio::test]

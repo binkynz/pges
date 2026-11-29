@@ -14,9 +14,9 @@ use sqlx::PgPool;
 use tokio::sync::Mutex;
 
 use pges_core::{commit, stream, version};
-use pges_postgres::{append, store};
+use pges_postgres::{append, command, store};
 
-use common::{Fixture, Job, JobEvent};
+use common::{BusyJob, Fixture, Job, JobEvent};
 
 const POINT: &str = "append-before-commit";
 
@@ -123,6 +123,48 @@ async fn a_crash_before_a_batch_commits_leaves_none_of_it() -> Result<()> {
     for id in [a, b] {
         ensure!(count(&f.pool, "commits", id).await? == 1);
     }
+
+    f.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_run_again_after_a_crash_before_its_commit_appends_once() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let f = Fixture::new().await?;
+    f.store.register::<JobEvent>().await?;
+    let id = stream::StreamId::new_v7();
+    let commit_id = commit::CommitId::generate();
+    // A command with snapshots appends in a transaction of its own, so it reaches the fail point.
+    let assign = |_: &BusyJob| Ok::<_, std::convert::Infallible>(vec![JobEvent::assigned()]);
+
+    let crashed = crash(&f, move |store| async move {
+        match store
+            .handle(id, assign)
+            .commit_id(commit_id)
+            .snapshots()
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(command::HandleError::Append(error)) => Err(error),
+            Err(error) => panic!("{error:?}"),
+        }
+    })
+    .await?;
+    ensure!(crashed, "the command never reached {POINT}");
+
+    for outcome in [append::Outcome::Appended, append::Outcome::Deduplicated] {
+        let handled = f
+            .store
+            .handle(id, assign)
+            .commit_id(commit_id)
+            .snapshots()
+            .await?;
+        let command::Handled::Committed { result, .. } = handled else {
+            panic!("not committed: {handled:?}");
+        };
+        ensure!(result.outcome == outcome && result.commit_id == commit_id);
+    }
+    ensure!(count(&f.pool, "commits", id).await? == 1);
 
     f.finish().await
 }

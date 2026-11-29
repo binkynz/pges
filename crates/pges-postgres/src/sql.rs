@@ -36,6 +36,8 @@ pub(crate) struct AppendSql {
     pub(crate) many: typed::Rendered<statement::append_many::Query>,
     pub(crate) plan_mode: typed::Rendered<statement::plan_mode::Query>,
     pub(crate) classify: typed::Rendered<statement::classify::Query>,
+    /// Finds a stored commit by id, for a command handled again.
+    pub(crate) stored_commit: typed::Rendered<statement::stored_commit::Query>,
     pub(crate) lock_stream: typed::Rendered<statement::lock_stream::Query>,
     pub(crate) try_lock_stream: typed::Rendered<statement::lock_stream::Query>,
 }
@@ -112,6 +114,7 @@ impl StoreSql {
                 many: append_many,
                 plan_mode: statement::plan_mode::Query::fixed(),
                 classify: statement::classify::Query::render(&values),
+                stored_commit: statement::stored_commit::Query::render(&values),
                 lock_stream: statement::lock_stream::Query::render(&values),
                 try_lock_stream: typed::Rendered::variant::<statement::try_lock_stream::Query>(
                     &values,

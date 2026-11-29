@@ -2277,6 +2277,30 @@ the halt, 43 recovered, 335 after.
   and restore per call, once per appended commit (about 0.1 µs: 200k calls took 162 ms instead of 140 ms), and `uuidv7_floor` is no longer inlined (constant
   arguments still fold, so partition bounds are unchanged).
 
+- A command helper, `Store::handle` (2026-11-29; api.md, Store). Load, decide, append at the loaded version,
+  and load and decide again after a version conflict (`RetryPolicy::max_attempts`, 5, no pause: a conflict
+  means another append committed, so the reload finds a newer version). `decide` is a closure on the state,
+  not a trait method, so one aggregate can take any number of command types and the domain error stays the
+  caller's type (`HandleError::Rejected(R)`). It is additive: the same steps by hand still work.
+  - Idempotency is the commit id's, as for `Append::commit_id`. Because commit ids increase within a stream,
+    a load whose last commit id is at or above the command's id knows the command appended or never will:
+    it reads that commit back (`append/stored_commit.sql`, then its events) and returns it as
+    `Deduplicated` without calling `decide`, which on the newer state could decide differently or reject
+    the command it already applied. Not found, it fails with `CommitIdOutOfOrder`. An append that
+    deduplicates (another run committed the id between the load and the append) is read back the same way,
+    since the append's own result counts this run's events, not the stored ones.
+  - Trade-off: a caller's commit id cannot be replaced, so a command with one whose stream gets a commit with
+    a later id first (a concurrent command that generated its id later) fails with `CommitIdOutOfOrder`
+    instead of being retried. Replacing the id within a run would break the next run's lookup of the id the
+    caller kept. Without `.commit_id`, each append generates its id and replaces it as usual, so conflicts
+    always retry.
+  - Inside a unit of work the aggregate is loaded on the pool, outside the transaction: loads read through
+    the store's pool, and a second load path on a borrowed connection is not worth it yet. A command on a
+    stream the same transaction appended to conflicts on every attempt.
+  - `.snapshots()` loads with `load_snapshotted` and, for `EveryN`, writes the snapshot of the state after
+    the command in the append's transaction. A `Manual` aggregate gets no snapshot from a command: the
+    application did not ask for one.
+
 ## Open decisions
 
 - Multi-tenancy: a tenant column only, or LIST sub-partitioning.
