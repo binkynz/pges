@@ -30,8 +30,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   `commit::CommitIdError` says why). `StoreId` and `CategoryId` serialize as their number.
 - Subscriptions and backfills log, through `tracing`, a handler's transient error before retrying the batch,
   each recovery of a subscription, and a lease release or shard group leave that failed.
-- `#[derive(Event)]` takes `write_version` and `downcast(N => f, ...)` on a variant, so a release can read a new
-  schema version while it still writes the previous one, until every reader decodes the new one.
+- `#[derive(Event)]` takes `write_version` and `downcast(N => f, ...)` on a variant, so a release can read a
+  new schema version while it still writes the previous one, until every reader decodes the new one.
   `codec::json::encode_downcast` and `codec::json::Downcaster` do the same for hand-written impls.
 
 ### Changed
@@ -92,7 +92,6 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   does, instead of a database error.
 - The gRPC waker gives an `https` endpoint's TLS handshake the whole `GrpcConfig::connect_timeout`. A fixed
   10 s handshake timeout cut attempts short when `connect_timeout` was longer.
-
 
 ## [0.1.0] - 2026-11-28
 
