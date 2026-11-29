@@ -97,6 +97,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
   the other errors. Print the chain (anyhow's `{:#}`, a tracing error field) to see it.
 - `DbError::code` returns `Option<&str>` instead of `Option<String>`: `error.code().as_deref() == Some("40001")`
   becomes `error.code() == Some("40001")`.
+- `pges-replication`: `config::Config`'s getters drop their `get_` prefix and its setters take a `with_`
+  prefix: `config.get_host()` -> `config.host()` (likewise `port`, `user`, `database`, `ssl_mode`,
+  `root_certificates`, `ssl_negotiation`, `channel_binding`, `application_name`), and
+  `Config::tcp(..).password(p).ssl_mode(m)` -> `Config::tcp(..).with_password(p).with_ssl_mode(m)` (likewise
+  `with_database`, `with_application_name`, `with_root_certificates`, `with_ssl_negotiation`,
+  `with_channel_binding`). `Config` also implements `FromStr`, as `Config::from_url`.
 ### Removed
 
 - The `From<sqlx::Error>` impls of the operation error enums: `AppendError`, `ReadError`, `LoadError`,

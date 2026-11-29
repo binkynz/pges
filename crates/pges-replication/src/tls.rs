@@ -37,9 +37,9 @@ pub(crate) async fn connect(
     config: &config::Config,
 ) -> Result<Negotiated, error::ConnectError> {
     let connector = TlsConnector::from(Arc::new(client_config(config)?));
-    let server_name = server_name(host, config.get_ssl_mode())?;
+    let server_name = server_name(host, config.ssl_mode())?;
 
-    if config.get_ssl_negotiation() == config::SslNegotiation::Postgres {
+    if config.ssl_negotiation() == config::SslNegotiation::Postgres {
         let mut request = BytesMut::new();
         frontend::ssl_request(&mut request);
         tcp.write_all(&request).await?;
@@ -79,7 +79,7 @@ pub(crate) fn server_end_point(certificate: &[u8]) -> Option<Vec<u8>> {
 
 fn client_config(config: &config::Config) -> Result<rustls::ClientConfig, error::TlsError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier: Arc<dyn ServerCertVerifier> = match (config.get_ssl_mode(), roots(config)?) {
+    let verifier: Arc<dyn ServerCertVerifier> = match (config.ssl_mode(), roots(config)?) {
         (config::SslMode::VerifyFull, Some(roots)) => {
             rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
                 .build()
@@ -108,10 +108,10 @@ fn client_config(config: &config::Config) -> Result<rustls::ClientConfig, error:
 /// The roots that verify the server, or `None` when the certificate is not checked.
 fn roots(config: &config::Config) -> Result<Option<Arc<RootCertStore>>, error::TlsError> {
     let verifies = matches!(
-        config.get_ssl_mode(),
+        config.ssl_mode(),
         config::SslMode::VerifyCa | config::SslMode::VerifyFull
     );
-    match config.get_root_certificates() {
+    match config.root_certificates() {
         Some(config::RootCertificates::File(path)) => load_file(path).map(Some),
         Some(config::RootCertificates::System) => system_roots().map(Some),
         None if verifies => system_roots().map(Some),

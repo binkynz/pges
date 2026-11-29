@@ -6,8 +6,8 @@ use percent_encoding::percent_decode_str;
 
 /// Connection settings for a replication connection.
 ///
-/// Build one with [`Config::tcp`] or [`Config::unix`], or parse a `postgres://` URL with
-/// [`Config::from_url`]. The connection always uses `replication=database`, so the server runs logical
+/// Build one with [`Config::tcp`] or [`Config::unix`] and the `with_*` setters, or parse a `postgres://` URL
+/// with [`Config::from_url`] (or [`str::parse`]). The connection always uses `replication=database`, so the server runs logical
 /// replication commands against [`Config::database`].
 ///
 /// # TLS
@@ -220,43 +220,43 @@ impl Config {
     }
 
     /// Sets the password, used for cleartext, MD5 and SCRAM-SHA-256 authentication.
-    pub fn password(mut self, password: impl Into<String>) -> Self {
+    pub fn with_password(mut self, password: impl Into<String>) -> Self {
         self.password = Some(password.into());
         self
     }
 
     /// Sets the database. Logical replication slots belong to one database.
-    pub fn database(mut self, database: impl Into<String>) -> Self {
+    pub fn with_database(mut self, database: impl Into<String>) -> Self {
         self.database = database.into();
         self
     }
 
     /// Sets `application_name`, shown in `pg_stat_replication` and `pg_stat_activity`.
-    pub fn application_name(mut self, name: impl Into<String>) -> Self {
+    pub fn with_application_name(mut self, name: impl Into<String>) -> Self {
         self.application_name = name.into();
         self
     }
 
     /// Sets `sslmode`.
-    pub fn ssl_mode(mut self, mode: SslMode) -> Self {
+    pub fn with_ssl_mode(mut self, mode: SslMode) -> Self {
         self.ssl_mode = mode;
         self
     }
 
     /// Sets `sslrootcert`, the roots that verify the server's certificate.
-    pub fn root_certificates(mut self, roots: RootCertificates) -> Self {
+    pub fn with_root_certificates(mut self, roots: RootCertificates) -> Self {
         self.root_certificates = Some(roots);
         self
     }
 
     /// Sets `sslnegotiation`.
-    pub fn ssl_negotiation(mut self, negotiation: SslNegotiation) -> Self {
+    pub fn with_ssl_negotiation(mut self, negotiation: SslNegotiation) -> Self {
         self.ssl_negotiation = negotiation;
         self
     }
 
     /// Sets `channel_binding`.
-    pub fn channel_binding(mut self, channel_binding: ChannelBinding) -> Self {
+    pub fn with_channel_binding(mut self, channel_binding: ChannelBinding) -> Self {
         self.channel_binding = channel_binding;
         self
     }
@@ -324,47 +324,47 @@ impl Config {
     }
 
     /// How the server is reached.
-    pub fn get_host(&self) -> &Host {
+    pub fn host(&self) -> &Host {
         &self.host
     }
 
     /// The server port.
-    pub fn get_port(&self) -> u16 {
+    pub fn port(&self) -> u16 {
         self.port
     }
 
     /// The role to connect as.
-    pub fn get_user(&self) -> &str {
+    pub fn user(&self) -> &str {
         &self.user
     }
 
     /// The database.
-    pub fn get_database(&self) -> &str {
+    pub fn database(&self) -> &str {
         &self.database
     }
 
     /// The `sslmode`.
-    pub fn get_ssl_mode(&self) -> SslMode {
+    pub fn ssl_mode(&self) -> SslMode {
         self.ssl_mode
     }
 
     /// The `sslrootcert`, if set.
-    pub fn get_root_certificates(&self) -> Option<&RootCertificates> {
+    pub fn root_certificates(&self) -> Option<&RootCertificates> {
         self.root_certificates.as_ref()
     }
 
     /// The `sslnegotiation`.
-    pub fn get_ssl_negotiation(&self) -> SslNegotiation {
+    pub fn ssl_negotiation(&self) -> SslNegotiation {
         self.ssl_negotiation
     }
 
     /// The `channel_binding`.
-    pub fn get_channel_binding(&self) -> ChannelBinding {
+    pub fn channel_binding(&self) -> ChannelBinding {
         self.channel_binding
     }
 
     /// The `application_name`.
-    pub fn get_application_name(&self) -> &str {
+    pub fn application_name(&self) -> &str {
         &self.application_name
     }
 
@@ -410,6 +410,15 @@ impl fmt::Debug for Config {
             .field("ssl_negotiation", &self.ssl_negotiation)
             .field("channel_binding", &self.channel_binding)
             .finish()
+    }
+}
+
+/// Parses a URL as [`Config::from_url`] does.
+impl FromStr for Config {
+    type Err = ConfigError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::from_url(text)
     }
 }
 
@@ -474,11 +483,11 @@ mod tests {
     #[test]
     fn parses_tcp_url_with_password() {
         let config = Config::from_url("postgres://pg%40user:p%2Fw@db.example:6543/app").unwrap();
-        assert_eq!(config.get_host(), &Host::Tcp("db.example".into()));
-        assert_eq!(config.get_port(), 6543);
-        assert_eq!(config.get_user(), "pg@user");
+        assert_eq!(config.host(), &Host::Tcp("db.example".into()));
+        assert_eq!(config.port(), 6543);
+        assert_eq!(config.user(), "pg@user");
         assert_eq!(config.password_bytes(), Some(&b"p/w"[..]));
-        assert_eq!(config.get_database(), "app");
+        assert_eq!(config.database(), "app");
     }
 
     #[test]
@@ -486,8 +495,8 @@ mod tests {
         let config =
             Config::from_url("postgres://postgres@localhost/postgres?host=/tmp/x/.pg&port=54318")
                 .unwrap();
-        assert_eq!(config.get_host(), &Host::Unix("/tmp/x/.pg".into()));
-        assert_eq!(config.get_port(), 54318);
+        assert_eq!(config.host(), &Host::Unix("/tmp/x/.pg".into()));
+        assert_eq!(config.port(), 54318);
         assert_eq!(config.password_bytes(), None);
     }
 
@@ -495,9 +504,9 @@ mod tests {
     fn parses_a_percent_encoded_unix_socket_in_the_host() {
         // libpq: a host that starts with `/` once decoded is a unix socket directory.
         let config = Config::from_url("postgres://postgres@%2Ftmp%2Fx%2F.pg:54318/app").unwrap();
-        assert_eq!(config.get_host(), &Host::Unix("/tmp/x/.pg".into()));
-        assert_eq!(config.get_port(), 54318);
-        assert_eq!(config.get_database(), "app");
+        assert_eq!(config.host(), &Host::Unix("/tmp/x/.pg".into()));
+        assert_eq!(config.port(), 54318);
+        assert_eq!(config.database(), "app");
     }
 
     #[test]
@@ -505,15 +514,15 @@ mod tests {
         let config =
             Config::from_url("postgres://u@h/d?password=a+b%2Bc&application_name=x%20y").unwrap();
         assert_eq!(config.password_bytes(), Some(&b"a+b+c"[..]));
-        assert_eq!(config.get_application_name(), "x y");
+        assert_eq!(config.application_name(), "x y");
     }
 
     #[test]
     fn defaults_database_to_user() {
         let config = Config::from_url("postgresql://alice@[::1]").unwrap();
-        assert_eq!(config.get_host(), &Host::Tcp("::1".into()));
-        assert_eq!(config.get_port(), 5432);
-        assert_eq!(config.get_database(), "alice");
+        assert_eq!(config.host(), &Host::Tcp("::1".into()));
+        assert_eq!(config.port(), 5432);
+        assert_eq!(config.database(), "alice");
     }
 
     #[test]
@@ -542,12 +551,12 @@ mod tests {
         };
 
         let config = Config::from_url("postgres://a@h/d").unwrap();
-        assert_eq!(config.get_ssl_mode(), mode);
-        assert_eq!(config.get_channel_binding(), binding);
-        assert_eq!(config.get_ssl_negotiation(), SslNegotiation::Postgres);
-        assert_eq!(config.get_root_certificates(), None);
-        assert_eq!(Config::tcp("h", 1, "u").get_ssl_mode(), mode);
-        assert_eq!(Config::unix("/s", 1, "u").get_channel_binding(), binding);
+        assert_eq!(config.ssl_mode(), mode);
+        assert_eq!(config.channel_binding(), binding);
+        assert_eq!(config.ssl_negotiation(), SslNegotiation::Postgres);
+        assert_eq!(config.root_certificates(), None);
+        assert_eq!(Config::tcp("h", 1, "u").ssl_mode(), mode);
+        assert_eq!(Config::unix("/s", 1, "u").channel_binding(), binding);
     }
 
     #[test]
@@ -558,7 +567,7 @@ mod tests {
             ("prefer", SslMode::Prefer),
         ] {
             let config = Config::from_url(&format!("postgres://a@h/d?sslmode={text}")).unwrap();
-            assert_eq!(config.get_ssl_mode(), mode, "{text}");
+            assert_eq!(config.ssl_mode(), mode, "{text}");
         }
         for (text, binding) in [
             ("disable", ChannelBinding::Disable),
@@ -566,10 +575,10 @@ mod tests {
         ] {
             let config =
                 Config::from_url(&format!("postgres://a@h/d?channel_binding={text}")).unwrap();
-            assert_eq!(config.get_channel_binding(), binding, "{text}");
+            assert_eq!(config.channel_binding(), binding, "{text}");
         }
         let config = Config::from_url("postgres://a@h/d?sslnegotiation=postgres").unwrap();
-        assert_eq!(config.get_ssl_negotiation(), SslNegotiation::Postgres);
+        assert_eq!(config.ssl_negotiation(), SslNegotiation::Postgres);
     }
 
     #[test]
@@ -611,7 +620,7 @@ mod tests {
             assert!(error.to_string().contains("`tls` feature"), "{error}");
         }
 
-        let built = Config::tcp("h", 1, "u").ssl_mode(SslMode::Require);
+        let built = Config::tcp("h", 1, "u").with_ssl_mode(SslMode::Require);
         assert_eq!(
             built.check().unwrap_err(),
             ConfigError::TlsFeatureRequired("sslmode=require".into())
@@ -630,7 +639,7 @@ mod tests {
             ("verify-full", SslMode::VerifyFull),
         ] {
             let config = Config::from_url(&format!("postgres://a@h/d?sslmode={text}")).unwrap();
-            assert_eq!(config.get_ssl_mode(), mode, "{text}");
+            assert_eq!(config.ssl_mode(), mode, "{text}");
         }
         for (text, binding) in [
             ("disable", ChannelBinding::Disable),
@@ -639,7 +648,7 @@ mod tests {
         ] {
             let config =
                 Config::from_url(&format!("postgres://a@h/d?channel_binding={text}")).unwrap();
-            assert_eq!(config.get_channel_binding(), binding, "{text}");
+            assert_eq!(config.channel_binding(), binding, "{text}");
         }
 
         let config = Config::from_url(
@@ -647,23 +656,20 @@ mod tests {
              &sslnegotiation=direct",
         )
         .unwrap();
-        assert_eq!(config.get_ssl_mode(), SslMode::VerifyFull);
+        assert_eq!(config.ssl_mode(), SslMode::VerifyFull);
         assert_eq!(
-            config.get_root_certificates(),
+            config.root_certificates(),
             Some(&RootCertificates::File("/etc/ca.pem".into()))
         );
-        assert_eq!(config.get_ssl_negotiation(), SslNegotiation::Direct);
+        assert_eq!(config.ssl_negotiation(), SslNegotiation::Direct);
 
         let system = Config::from_url("postgres://a@h/d?sslrootcert=system").unwrap();
-        assert_eq!(system.get_ssl_mode(), SslMode::VerifyFull);
-        assert_eq!(
-            system.get_root_certificates(),
-            Some(&RootCertificates::System)
-        );
+        assert_eq!(system.ssl_mode(), SslMode::VerifyFull);
+        assert_eq!(system.root_certificates(), Some(&RootCertificates::System));
 
         let require_with_file =
             Config::from_url("postgres://a@h/d?sslmode=require&sslrootcert=ca.pem").unwrap();
-        assert_eq!(require_with_file.get_ssl_mode(), SslMode::Require);
+        assert_eq!(require_with_file.ssl_mode(), SslMode::Require);
     }
 
     #[cfg(feature = "tls")]
@@ -688,8 +694,8 @@ mod tests {
         );
 
         let built = Config::tcp("h", 1, "u")
-            .ssl_mode(SslMode::Disable)
-            .channel_binding(ChannelBinding::Require);
+            .with_ssl_mode(SslMode::Disable)
+            .with_channel_binding(ChannelBinding::Require);
         assert!(matches!(
             built.check(),
             Err(ConfigError::IncompatibleSettings(_))
@@ -698,7 +704,7 @@ mod tests {
 
     #[test]
     fn debug_hides_the_password() {
-        let config = Config::tcp("h", 1, "u").password("secret");
+        let config = Config::tcp("h", 1, "u").with_password("secret");
         assert!(!format!("{config:?}").contains("secret"));
     }
 }

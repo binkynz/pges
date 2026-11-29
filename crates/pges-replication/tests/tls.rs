@@ -40,17 +40,17 @@ async fn against_a_tls_server() -> Result<()> {
     let wrong_ca = pki.write("wrong-ca.pem", &pki.wrong_ca_pem)?;
     let postgres = |host: &str| {
         config::Config::tcp(host, server.port, "postgres")
-            .password("postgres")
-            .database("postgres")
+            .with_password("postgres")
+            .with_database("postgres")
     };
     let role = |name: &str| {
         config::Config::tcp("localhost", server.port, name)
-            .password("pw")
-            .database("postgres")
+            .with_password("pw")
+            .with_database("postgres")
     };
 
     // require: TLS without checking the certificate; channel binding by default.
-    let require = postgres("localhost").ssl_mode(config::SslMode::Require);
+    let require = postgres("localhost").with_ssl_mode(config::SslMode::Require);
     expect(
         &require,
         connection::Encryption::Tls,
@@ -87,14 +87,14 @@ async fn against_a_tls_server() -> Result<()> {
 
     // verify-full checks the host name: the certificate names localhost, not 127.0.0.1.
     let wrong_host = postgres("127.0.0.1")
-        .ssl_mode(config::SslMode::VerifyFull)
-        .root_certificates(config::RootCertificates::File(ca.clone()));
+        .with_ssl_mode(config::SslMode::VerifyFull)
+        .with_root_certificates(config::RootCertificates::File(ca.clone()));
     assert_certificate_error(&wrong_host, error::CertificateError::WrongHostName).await;
 
     // verify-ca does not.
     let verify_ca = postgres("127.0.0.1")
-        .ssl_mode(config::SslMode::VerifyCa)
-        .root_certificates(config::RootCertificates::File(ca.clone()));
+        .with_ssl_mode(config::SslMode::VerifyCa)
+        .with_root_certificates(config::RootCertificates::File(ca.clone()));
     expect(
         &verify_ca,
         connection::Encryption::Tls,
@@ -110,15 +110,15 @@ async fn against_a_tls_server() -> Result<()> {
         config::SslMode::Require,
     ] {
         let config = postgres("localhost")
-            .ssl_mode(mode)
-            .root_certificates(config::RootCertificates::File(wrong_ca.clone()));
+            .with_ssl_mode(mode)
+            .with_root_certificates(config::RootCertificates::File(wrong_ca.clone()));
         assert_certificate_error(&config, error::CertificateError::UnknownIssuer).await;
     }
 
     // A missing root file is a typed error, not a fallback.
     let missing = postgres("localhost")
-        .ssl_mode(config::SslMode::VerifyFull)
-        .root_certificates(config::RootCertificates::File(pki.dir.join("missing.pem")));
+        .with_ssl_mode(config::SslMode::VerifyFull)
+        .with_root_certificates(config::RootCertificates::File(pki.dir.join("missing.pem")));
     match connection::ReplicationConnection::connect(&missing).await {
         Err(error::ConnectError::Tls(error::TlsError::RootCertificates(_))) => {}
         other => panic!("expected a root certificate error, got {other:?}"),
@@ -127,7 +127,7 @@ async fn against_a_tls_server() -> Result<()> {
     // Channel binding off: plain SCRAM over TLS.
     let unbound = require
         .clone()
-        .channel_binding(config::ChannelBinding::Disable);
+        .with_channel_binding(config::ChannelBinding::Disable);
     expect(
         &unbound,
         connection::Encryption::Tls,
@@ -139,7 +139,7 @@ async fn against_a_tls_server() -> Result<()> {
     // Direct TLS (PostgreSQL 17+).
     let direct = require
         .clone()
-        .ssl_negotiation(config::SslNegotiation::Direct);
+        .with_ssl_negotiation(config::SslNegotiation::Direct);
     expect(
         &direct,
         connection::Encryption::Tls,
@@ -150,8 +150,8 @@ async fn against_a_tls_server() -> Result<()> {
 
     // disable: no TLS, plain SCRAM.
     let disable = postgres("localhost")
-        .ssl_mode(config::SslMode::Disable)
-        .channel_binding(config::ChannelBinding::Disable);
+        .with_ssl_mode(config::SslMode::Disable)
+        .with_channel_binding(config::ChannelBinding::Disable);
     expect(
         &disable,
         connection::Encryption::Plain,
@@ -162,7 +162,7 @@ async fn against_a_tls_server() -> Result<()> {
 
     // pg_hba.conf: tls_only is rejected without TLS, plain_only with TLS.
     // prefer falls back to plain when the server rejects the TLS connection.
-    let prefer_plain = role("plain_only").ssl_mode(config::SslMode::Prefer);
+    let prefer_plain = role("plain_only").with_ssl_mode(config::SslMode::Prefer);
     expect(
         &prefer_plain,
         connection::Encryption::Plain,
@@ -171,7 +171,7 @@ async fn against_a_tls_server() -> Result<()> {
     .await
     .context("prefer, falling back to plain")?;
     // allow starts plain and retries with TLS.
-    let allow_tls = role("tls_only").ssl_mode(config::SslMode::Allow);
+    let allow_tls = role("tls_only").with_ssl_mode(config::SslMode::Allow);
     expect(
         &allow_tls,
         connection::Encryption::Tls,
@@ -179,7 +179,7 @@ async fn against_a_tls_server() -> Result<()> {
     )
     .await
     .context("allow, retrying with TLS")?;
-    let allow_plain = role("plain_only").ssl_mode(config::SslMode::Allow);
+    let allow_plain = role("plain_only").with_ssl_mode(config::SslMode::Allow);
     expect(
         &allow_plain,
         connection::Encryption::Plain,
@@ -189,7 +189,7 @@ async fn against_a_tls_server() -> Result<()> {
     .context("allow, plain")?;
     // require does not fall back.
     match connection::ReplicationConnection::connect(
-        &role("plain_only").ssl_mode(config::SslMode::Require),
+        &role("plain_only").with_ssl_mode(config::SslMode::Require),
     )
     .await
     {
@@ -205,8 +205,8 @@ async fn against_a_tls_server() -> Result<()> {
 
     // channel_binding=require fails over a connection that ends up without TLS, before any password.
     let bound_plain = role("plain_only")
-        .ssl_mode(config::SslMode::Prefer)
-        .channel_binding(config::ChannelBinding::Require);
+        .with_ssl_mode(config::SslMode::Prefer)
+        .with_channel_binding(config::ChannelBinding::Require);
     match connection::ReplicationConnection::connect(&bound_plain).await {
         Err(error::ConnectError::ChannelBindingRequired) => {}
         other => panic!("expected ChannelBindingRequired, got {other:?}"),
@@ -221,7 +221,7 @@ async fn against_a_tls_server() -> Result<()> {
 async fn channel_binding_require_fails_without_tls() -> Result<()> {
     let server = pges_testing::server().await?;
     let config = config::Config::from_url(server.admin_url())?
-        .channel_binding(config::ChannelBinding::Require);
+        .with_channel_binding(config::ChannelBinding::Require);
 
     match connection::ReplicationConnection::connect(&config).await {
         Err(error::ConnectError::ChannelBindingRequired) => Ok(()),
@@ -242,7 +242,8 @@ async fn require_fails_when_the_server_declines_tls() -> Result<()> {
         anyhow::Ok((request, socket))
     });
 
-    let config = config::Config::tcp("127.0.0.1", port, "u").ssl_mode(config::SslMode::Require);
+    let config =
+        config::Config::tcp("127.0.0.1", port, "u").with_ssl_mode(config::SslMode::Require);
     let result = connection::ReplicationConnection::connect(&config).await;
     let (request, _socket) = server.await??;
 
@@ -269,7 +270,7 @@ async fn prefer_continues_in_plain_text_when_the_server_declines_tls() -> Result
         anyhow::Ok((startup, socket))
     });
 
-    let config = config::Config::tcp("127.0.0.1", port, "u").ssl_mode(config::SslMode::Prefer);
+    let config = config::Config::tcp("127.0.0.1", port, "u").with_ssl_mode(config::SslMode::Prefer);
     let connection = connection::ReplicationConnection::connect(&config).await?;
     let (startup, _socket) = server.await??;
 
@@ -289,9 +290,9 @@ async fn channel_binding_require_refuses_a_server_that_skips_scram() -> Result<(
     let server = FakeTlsServer::start(Vec::new()).await?;
 
     let config = config::Config::tcp("localhost", server.port, "u")
-        .password("pw")
-        .ssl_mode(config::SslMode::Require)
-        .channel_binding(config::ChannelBinding::Require);
+        .with_password("pw")
+        .with_ssl_mode(config::SslMode::Require)
+        .with_channel_binding(config::ChannelBinding::Require);
     let result = connection::ReplicationConnection::connect(&config).await;
     server.finish().await?;
 
@@ -309,8 +310,8 @@ async fn scram_plus_needs_the_servers_final_message() -> Result<()> {
         FakeTlsServer::start(sasl_request(&["SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"])).await?;
 
     let config = config::Config::tcp("localhost", server.port, "u")
-        .password("pw")
-        .ssl_mode(config::SslMode::Require);
+        .with_password("pw")
+        .with_ssl_mode(config::SslMode::Require);
     let result = connection::ReplicationConnection::connect(&config).await;
     let initial = server.finish().await?.context("no SASL initial response")?;
 
@@ -332,8 +333,8 @@ async fn scram_plus_needs_the_servers_final_message() -> Result<()> {
 async fn scram_without_plus_over_tls() -> Result<()> {
     let config = |port| {
         config::Config::tcp("localhost", port, "u")
-            .password("pw")
-            .ssl_mode(config::SslMode::Require)
+            .with_password("pw")
+            .with_ssl_mode(config::SslMode::Require)
     };
 
     let server = FakeTlsServer::start(sasl_request(&["SCRAM-SHA-256"])).await?;
@@ -348,7 +349,7 @@ async fn scram_without_plus_over_tls() -> Result<()> {
     );
 
     let server = FakeTlsServer::start(sasl_request(&["SCRAM-SHA-256"])).await?;
-    let required = config(server.port).channel_binding(config::ChannelBinding::Require);
+    let required = config(server.port).with_channel_binding(config::ChannelBinding::Require);
     let result = connection::ReplicationConnection::connect(&required).await;
     assert_eq!(server.finish().await?, None, "a SASL response was sent");
     match result {
@@ -362,7 +363,8 @@ async fn scram_without_plus_over_tls() -> Result<()> {
 fn connect_future_is_send() {
     fn assert_send<T: Send>(_: T) {}
 
-    let config = config::Config::tcp("localhost", 5432, "u").ssl_mode(config::SslMode::VerifyFull);
+    let config =
+        config::Config::tcp("localhost", 5432, "u").with_ssl_mode(config::SslMode::VerifyFull);
     assert_send(connection::ReplicationConnection::connect(&config));
 }
 
@@ -384,7 +386,7 @@ async fn expect(
     );
 
     let identity = connection.identify_system().await?;
-    ensure!(identity.database.as_deref() == Some(config.get_database()));
+    ensure!(identity.database.as_deref() == Some(config.database()));
     connection.close().await?;
     Ok(())
 }

@@ -46,10 +46,9 @@ impl Wire {
         config: &config::Config,
         tls: Tls,
     ) -> Result<Self, error::ConnectError> {
-        let io = match config.get_host() {
+        let io = match config.host() {
             config::Host::Tcp(host) => {
-                let stream =
-                    tokio::net::TcpStream::connect((host.as_str(), config.get_port())).await?;
+                let stream = tokio::net::TcpStream::connect((host.as_str(), config.port())).await?;
                 stream.set_nodelay(true)?;
                 match tls {
                     Tls::Off => Transport::Tcp(stream),
@@ -69,7 +68,7 @@ impl Wire {
             }
             #[cfg(unix)]
             config::Host::Unix(directory) => {
-                let path = directory.join(format!(".s.PGSQL.{}", config.get_port()));
+                let path = directory.join(format!(".s.PGSQL.{}", config.port()));
                 Transport::Unix(tokio::net::UnixStream::connect(path).await?)
             }
             #[cfg(not(unix))]
