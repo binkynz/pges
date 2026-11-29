@@ -25,6 +25,11 @@
 //! picks. The default run is two short cases (outbox and logical source). `PGES_INVARIANTS_SEEDS` (a count,
 //! or a comma-separated list of seeds) and `PGES_INVARIANTS_MILLIS` (workload length per case) make a longer
 //! run; a failure prints the seed to replay with `PGES_INVARIANTS_SEEDS=<seed>,`.
+//!
+//! `a_synchronous_standby_keeps_the_invariants` runs one logical case on a production-like pair
+//! (`replica::Pair::start_synchronous`): writers commit with `synchronous_commit = remote_apply`, the
+//! sequencers with `local`, and replay on the standby pauses now and then. A commit is then decoded well
+//! before its writer's rows are visible on the primary. `PGES_INVARIANTS_SYNC_SEED` picks its seed.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -110,6 +115,96 @@ fn concurrent_workloads_keep_the_invariants() {
             panic!("seed {seed} ({kind:?}) broke an invariant: {error:#}");
         }
     }
+}
+
+#[test]
+fn a_synchronous_standby_keeps_the_invariants() {
+    let millis: u64 = std::env::var("PGES_INVARIANTS_MILLIS")
+        .ok()
+        .map(|v| v.parse().expect("PGES_INVARIANTS_MILLIS is a number"))
+        .unwrap_or(2500);
+    let seed: u64 = std::env::var("PGES_INVARIANTS_SYNC_SEED")
+        .ok()
+        .map(|v| v.parse().expect("PGES_INVARIANTS_SYNC_SEED is a number"))
+        .unwrap_or(2);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    eprintln!("invariants: seed {seed} (Logical, synchronous standby, {millis} ms)");
+    let result = runtime.block_on(async {
+        let pair = pges_testing::replica::Pair::start_synchronous().await?;
+        let result = run_synchronous(&pair, seed, Duration::from_millis(millis)).await;
+        pair.stop().await?;
+        result
+    });
+    if let Err(error) = result {
+        panic!("seed {seed} (Logical, synchronous standby) broke an invariant: {error:#}");
+    }
+}
+
+/// Where a case runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Profile {
+    /// The shared test server: no `fsync`, no standby.
+    Fast,
+    /// A primary with a synchronous standby whose replay pauses now and then; the URL is the standby's.
+    Synchronous { replica: String },
+}
+
+impl Profile {
+    /// The writers' `synchronous_commit`: they wait for the standby to apply their commits.
+    fn writer_options(&self, url: &str) -> Result<PgConnectOptions> {
+        let options = PgConnectOptions::from_str(url)?;
+        Ok(match self {
+            Self::Fast => options,
+            Self::Synchronous { .. } => options.options([("synchronous_commit", "remote_apply")]),
+        })
+    }
+
+    /// The sequencers' `synchronous_commit`: weaker than the writers', so a batch commits at once.
+    fn sequencer_options(&self, options: PgConnectOptions) -> PgConnectOptions {
+        match self {
+            Self::Fast => options,
+            Self::Synchronous { .. } => options.options([("synchronous_commit", "local")]),
+        }
+    }
+}
+
+async fn run_synchronous(
+    pair: &pges_testing::replica::Pair,
+    seed: u64,
+    length: Duration,
+) -> Result<()> {
+    let name = format!(
+        "t_invariants_{}",
+        &uuid::Uuid::now_v7().simple().to_string()[20..]
+    );
+    let f = fixture(pair.create_database(&name).await?, store::Outbox::Disabled).await?;
+    let profile = Profile::Synchronous {
+        replica: pair.replica_url("postgres")?,
+    };
+    let result = run_on(&f, seed, Kind::Logical, length, &profile).await;
+    let finished = f.finish_with_slots().await;
+
+    result.and(finished)
+}
+
+/// Pauses replay on the standby for a few milliseconds at random intervals until `stop`, then resumes it.
+async fn stall_replay(replica: String, seed: u64, stop: Arc<AtomicBool>) -> Result<()> {
+    let mut rng = Rng::new(seed, 500);
+    let mut conn = <PgConnection as sqlx::Connection>::connect(&replica).await?;
+    let mut paused = 0_u64;
+    while !stop.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(rng.range(20, 200))).await;
+        conn.execute("SELECT pg_wal_replay_pause()").await?;
+        tokio::time::sleep(Duration::from_millis(rng.range(5, 80))).await;
+        conn.execute("SELECT pg_wal_replay_resume()").await?;
+        paused += 1;
+    }
+    eprintln!("invariants: seed {seed}: replay paused {paused} times");
+    Ok(())
 }
 
 fn rand_base() -> u64 {
@@ -930,6 +1025,7 @@ impl Seq {
         kind: Kind,
         name: String,
         config: sequencer::SequencerConfig,
+        profile: &Profile,
     ) -> Result<Self> {
         SEQUENCER_HISTORY.lock().unwrap().push(format!(
             "{}ms {name} starts: token every {:?}, batches of {}",
@@ -937,7 +1033,8 @@ impl Seq {
             config.token_interval,
             config.batch_size
         ));
-        let options = PgConnectOptions::from_str(f.db.url())?.application_name(&name);
+        let options = profile
+            .sequencer_options(PgConnectOptions::from_str(f.db.url())?.application_name(&name));
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(6)
             .connect_with(options)
@@ -1285,8 +1382,8 @@ async fn run_case(seed: u64, kind: Kind, length: Duration) -> Result<()> {
         Kind::Outbox => store::Outbox::Enabled,
         Kind::Logical => store::Outbox::Disabled,
     };
-    let f = fixture(outbox).await?;
-    let result = run_on(&f, seed, kind, length).await;
+    let f = fixture(pges_testing::TestDb::new().await?, outbox).await?;
+    let result = run_on(&f, seed, kind, length, &Profile::Fast).await;
     match (result, kind) {
         (Ok(()), Kind::Outbox) => f.finish().await,
         (Ok(()), Kind::Logical) => f.finish_with_slots().await,
@@ -1297,10 +1394,9 @@ async fn run_case(seed: u64, kind: Kind, length: Duration) -> Result<()> {
     }
 }
 
-/// The shared fixture's store and categories, with monthly leaves from three months back, so commits can be
-/// written in the past for retention to drop.
-async fn fixture(outbox: store::Outbox) -> Result<Fixture> {
-    let db = pges_testing::TestDb::new().await?;
+/// The shared fixture's store and categories in `db`, with monthly leaves from three months back, so commits
+/// can be written in the past for retention to drop.
+async fn fixture(db: pges_testing::TestDb, outbox: store::Outbox) -> Result<Fixture> {
     let mut conn = db.connect().await?;
     pges_testing::create_store(
         &mut conn,
@@ -1404,7 +1500,13 @@ async fn write_history(
     Ok((planned, streams))
 }
 
-async fn run_on(f: &Fixture, seed: u64, kind: Kind, length: Duration) -> Result<()> {
+async fn run_on(
+    f: &Fixture,
+    seed: u64,
+    kind: Kind,
+    length: Duration,
+    profile: &Profile,
+) -> Result<()> {
     let mut rng = Rng::new(seed, 0);
     *STARTED_AT.lock().unwrap() = Some(std::time::Instant::now());
     SEQUENCER_HISTORY.lock().unwrap().clear();
@@ -1459,7 +1561,14 @@ async fn run_on(f: &Fixture, seed: u64, kind: Kind, length: Duration) -> Result<
         format!("inv_seq_{seq_count}")
     };
     let mut sequencers: Vec<Seq> = Vec::new();
-    let first = Seq::start(f, kind, next_seq_name(), sequencer_config(&mut rng)).await?;
+    let first = Seq::start(
+        f,
+        kind,
+        next_seq_name(),
+        sequencer_config(&mut rng),
+        profile,
+    )
+    .await?;
     // The logical source sees only commits after its slot exists.
     first.wait_leading().await?;
     sequencers.push(first);
@@ -1496,7 +1605,7 @@ async fn run_on(f: &Fixture, seed: u64, kind: Kind, length: Duration) -> Result<
     // The writers' store, on a pool of its own.
     let writer_pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(16)
-        .connect(f.db.url())
+        .connect_with(profile.writer_options(f.db.url())?)
         .await?;
     let store = store::Store::open(
         writer_pool.clone(),
@@ -1553,6 +1662,15 @@ async fn run_on(f: &Fixture, seed: u64, kind: Kind, length: Duration) -> Result<
         tasks.push(tokio::spawn(writer(world.clone(), index)));
     }
     let maintenance_task = tokio::spawn(maintenance(world.clone(), retention_config));
+    let stall_stop = Arc::new(AtomicBool::new(false));
+    let stall_task = match profile {
+        Profile::Fast => None,
+        Profile::Synchronous { replica } => Some(tokio::spawn(stall_replay(
+            replica.clone(),
+            seed,
+            stall_stop.clone(),
+        ))),
+    };
     let backfill_task = {
         let url = f.db.url().to_owned();
         let delay = Duration::from_millis(rng.range(0, length.as_millis() as u64 / 2 + 1));
@@ -1586,7 +1704,14 @@ async fn run_on(f: &Fixture, seed: u64, kind: Kind, length: Duration) -> Result<
                 errors.extend(s.stop().await?);
             }
             3..=4 if sequencers.len() < 2 => {
-                let s = Seq::start(f, kind, next_seq_name(), sequencer_config(&mut rng)).await?;
+                let s = Seq::start(
+                    f,
+                    kind,
+                    next_seq_name(),
+                    sequencer_config(&mut rng),
+                    profile,
+                )
+                .await?;
                 chaos_log.push(format!(
                     "{}ms start {}",
                     begun.elapsed().as_millis(),
@@ -1613,7 +1738,14 @@ async fn run_on(f: &Fixture, seed: u64, kind: Kind, length: Duration) -> Result<
             _ => {}
         }
         if sequencers.is_empty() {
-            let s = Seq::start(f, kind, next_seq_name(), sequencer_config(&mut rng)).await?;
+            let s = Seq::start(
+                f,
+                kind,
+                next_seq_name(),
+                sequencer_config(&mut rng),
+                profile,
+            )
+            .await?;
             chaos_log.push(format!(
                 "{}ms start {}",
                 begun.elapsed().as_millis(),
@@ -1626,6 +1758,10 @@ async fn run_on(f: &Fixture, seed: u64, kind: Kind, length: Duration) -> Result<
     world.stop.store(true, Ordering::SeqCst);
     for task in tasks {
         task.await?;
+    }
+    stall_stop.store(true, Ordering::SeqCst);
+    if let Some(task) = stall_task {
+        task.await??;
     }
     maintenance_task.await?;
     let backfill_until = match backfill_task.await? {
