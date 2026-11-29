@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// The name of a category: a group of streams of one aggregate type inside a store, such as `jobs`.
 ///
 /// Names match `^[a-z][a-z0-9_]{0,39}$` and do not contain `__`, because they become part of partition names,
@@ -56,7 +58,10 @@ impl fmt::Display for CategoryName {
 /// A category's id within its store (`categories.category_id`).
 ///
 /// Ids are assigned by the store when the category is registered and never reused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+///
+/// Serializes as its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct CategoryId(i32);
 
 impl CategoryId {

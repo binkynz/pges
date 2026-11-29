@@ -24,6 +24,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 - `subscription::Builder::missing_commit_timeout` and `backfill::Builder::missing_commit_timeout`: how long
   a log row's commit may stay missing before the read fails with `Corrupt`. The default stays 10 s.
 - `pges-sequencer` options that take a duration also accept hours (`2h`).
+- `StreamId`, `CommitId`, `CorrelationId` and `CausationId` implement `Serialize`/`Deserialize` (as their UUID),
+  `FromStr`, and conversions to and from `Uuid`: `From` both ways, except `TryFrom<Uuid>` for `CommitId`,
+  which accepts only a UUIDv7 (as do its `FromStr` and `Deserialize`; the new `commit::CommitIdError` says
+  why). `StoreId` and `CategoryId` serialize as their number.
 
 ### Changed
 

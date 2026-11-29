@@ -5,3 +5,8 @@ error[E0308]: mismatched types
   |                      -----------------------   ^^^^^^^^^^^^^^^^^^^^ expected `CorrelationId`, found `Uuid`
   |                      |
   |                      expected due to this
+  |
+help: call `Into::into` on this expression to convert `Uuid` into `CorrelationId`
+  |
+5 |     let correlation: metadata::CorrelationId = uuid::Uuid::now_v7().into();
+  |                                                                    +++++++

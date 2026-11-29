@@ -24,7 +24,10 @@ enum StockEvent {
     #[event(name = "stock.received")]
     Received { quantity: u32 },
     #[event(name = "stock.reserved")]
-    Reserved { order_id: uuid::Uuid, quantity: u32 },
+    Reserved {
+        order_id: stream::StreamId,
+        quantity: u32,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -121,7 +124,7 @@ async fn unit_of_work(db: &database::Database) -> Result<()> {
             sku.id,
             stock.expected(),
             &[StockEvent::Reserved {
-                order_id: second_order.as_uuid(),
+                order_id: second_order,
                 quantity: 4,
             }],
         )
@@ -176,10 +179,7 @@ async fn place_order(
     uow.append(
         sku,
         stock_version,
-        &[StockEvent::Reserved {
-            order_id: order_id.as_uuid(),
-            quantity,
-        }],
+        &[StockEvent::Reserved { order_id, quantity }],
     )
     .await?;
     uow.commit().await?;
