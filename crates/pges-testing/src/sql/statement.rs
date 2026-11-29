@@ -211,6 +211,16 @@ pges_postgres::typed_query! {
     }
 }
 
+pges_postgres::typed_query! {
+    /// Whether the primary reports its replica as a synchronous standby.
+    pub SYNCHRONOUS, mod synchronous {
+        name: "replica/synchronous",
+        files: [sql_file!("replica/synchronous.sql")],
+        params {},
+        row { synchronous: Option<bool> as "exists" },
+    }
+}
+
 /// Creates the role a failover replica connects as.
 pub const CREATE_STANDBY_ROLE: template::Statement = template::Statement {
     name: "replica/create_standby_role",
@@ -291,6 +301,7 @@ pub const ALL: &[&template::Statement] = &[
     &REPLAYED,
     &PAUSE_REPLAY,
     &RESUME_REPLAY,
+    &SYNCHRONOUS,
     &CREATE_STANDBY_ROLE,
     &CUT_OFF,
     &END_STREAM,
@@ -314,6 +325,7 @@ pub const TYPED: &[typed::Shape] = &[
     typed::Shape::of::<replayed::Query>(),
     typed::Shape::of::<pause_replay::Query>(),
     typed::Shape::of::<resume_replay::Query>(),
+    typed::Shape::of::<synchronous::Query>(),
     typed::Shape::of::<end_stream::Query>(),
     typed::Shape::of::<promote::Query>(),
     typed::Shape::of::<connections::Query>(),
