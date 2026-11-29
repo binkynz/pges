@@ -402,6 +402,7 @@ async fn read_snapshot<A: aggregate::Snapshotted>(
             let Some(state) = upcast else {
                 return Ok(StoredSnapshot::OtherStateVersion(state_version));
             };
+            deserializer.end().map_err(decode)?;
             state
         }
         _ => serde_json::from_slice(row.state).map_err(decode)?,

@@ -26,10 +26,11 @@ impl DbError {
     /// It was lost, or the server closed it with a FATAL error: a shutdown or termination (57P01, 57P02,
     /// 57P03) or a connection exception (class 08).
     ///
-    /// The crate retries an append outside a unit of work once after such an error, with the same commit id.
-    /// To retry it yourself, give it a commit id with [`crate::append::Append::commit_id`] up front and reuse
-    /// it: an append whose first attempt committed then returns its result as
-    /// [`crate::append::Outcome::Deduplicated`] instead of appending again.
+    /// [`crate::store::Store::append`] and [`crate::store::Store::append_many`] retry once after such an
+    /// error, with the same commit ids. To retry an append yourself, give it a commit id with
+    /// [`crate::append::Append::commit_id`] up front and reuse it: an append whose first attempt committed
+    /// then returns its result as [`crate::append::Outcome::Deduplicated`] instead of appending again. A
+    /// batch takes no commit ids, so read its streams before running it again.
     pub fn outcome_unknown(&self) -> bool {
         is_connection_loss(&self.source)
     }

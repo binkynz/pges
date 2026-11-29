@@ -835,9 +835,10 @@ impl DbError {
 impl std::error::Error for DbError {}    // source() exposes the driver error without naming its type
 ```
 
-An error with `outcome_unknown()` may hide a commit. An append outside a unit of work is retried once
-after it, with the same commit id. To retry an append yourself, give it a commit id with `.commit_id(..)` and
-reuse it, so a first attempt that committed comes back as `Deduplicated`.
+An error with `outcome_unknown()` may hide a commit. `Store::append` and `Store::append_many` retry once
+after it, with the same commit ids. To retry an append yourself, give it a commit id with `.commit_id(..)` and
+reuse it, so a first attempt that committed comes back as `Deduplicated`. A batch takes no commit ids, so read
+its streams before running it again.
 
 An append that fails writes nothing: `Conflict`, `CategoryMismatch`, `StreamDeleted` and the other "no row"
 outcomes are classified after the statement wrote no row.
@@ -847,7 +848,7 @@ outcomes are classified after the statement wrote no row.
 | `store::OpenError` | `StoreNotFound`, `SchemaBehind { scope, database, required }`, `CrateTooOld`, `ChecksumMismatch`, `ClockSkewAboveStore { configured, store }`, `StoreRequiresFeature`, `Migrate`, `Database` |
 | `store::RegisterError` | `UnknownCategory`, `Database` |
 | `read::ReadError` | `UnknownCategory`, `CategoryMismatch`, `StreamDeleted`, `Truncated`, `UnknownEventType`, `UnknownEvent`, `Frame`, `Decode`, `Corrupt`, `Database` |
-| `load::LoadError` | `Read(ReadError)`, `SnapshotDecode`, `SnapshotSave(SnapshotError)` |
+| `load::LoadError` | `Read(ReadError)`, `SnapshotDecode`, `SnapshotSave(SnapshotError)`, `SnapshotStateVersion` |
 | `load::SnapshotError` | `Encode`, `UnknownCategory`, `Database` |
 | `unit_of_work::TransactionError` | `Aborted`, `Database` |
 | `migrate::MigrateError` | `SharedSchemaMissing`, `SharedSchemaNotOwned { owner }`, `ChecksumMismatch`, `CrateTooOld`, `OutboxMismatch { store, outbox }`, `Failed`, `LockTimeout(lock::LockTimeout)`, `Database` |
@@ -2069,7 +2070,7 @@ They are ordinary subscribers, so they get leases, checkpoints and backfills for
 | Payload frame | `commits.format`, `snapshots.format` | readers support every format ever written. Writers switch to a new format only via `StoreConfig::write_format`, after all readers are upgraded |
 | Event schemas | per event, inside the frame | additive, defaulted fields need no bump. Anything else, including a codec change, bumps `version` and adds an upcaster. Type names never change |
 | New event types and versions | writers | a writer may emit a new type or a new version only after every reader understands it, or after readers use `OnUnknown::Skip`; the same rule as the frame format |
-| Snapshots | `snapshots.state_version` | a lower state version goes through `Snapshotted::upcast_snapshot`; one not upcast, or a higher one, is ignored and the state rebuilt by replay. A stream truncated by `SnapshotAndTruncate` cannot be replayed: its load fails with `LoadError::SnapshotStateVersion`. So before raising `SNAPSHOT_VERSION` for such a category, upcast the lower versions, or, once every writer runs the new version, set it in `RetentionConfig::snapshot_versions` and save a snapshot of every truncated stream |
+| Snapshots | `snapshots.state_version` | a lower state version goes through `Snapshotted::upcast_snapshot`; one not upcast, or a higher one, is ignored and the state rebuilt by replay. A stream truncated by `SnapshotAndTruncate` cannot be replayed: its load fails with `LoadError::SnapshotStateVersion`. So before raising `SNAPSHOT_VERSION` for such a category, upcast every lower version a truncated stream may still hold. Set the new version in `RetentionConfig::snapshot_versions` so retention truncates no more streams on older snapshots |
 | Projections | subscription name | the version is part of the name (`jobs-board.v3`); a new version is a blue/green rebuild or a field backfill. Changing the categories or the number of shards under the same name needs `.redefine(..)` |
 | Watch protocol | gRPC package | `pges.watch.v1`; fields and enum values are added under new numbers, never reused; breaking changes get `v2`, served side by side |
 | NOTIFY payload | first field of the `Notice` text | `1` today; a new shape is a new version; decoders reject unknown versions, and the subscriber just reads the log again |
