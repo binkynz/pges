@@ -10,7 +10,8 @@ use std::{collections::HashMap, fmt, future::Future, num::NonZeroUsize, time::Du
 use async_nats::{HeaderMap, jetstream};
 use futures_util::StreamExt as _;
 
-use pges_core::stream;
+use pges_core::{interval, stream};
+use pges_subscribe::handler;
 
 use crate::{message, sink};
 
@@ -113,11 +114,11 @@ pub enum EnsureError {
         /// The stream's duplicate window.
         actual: Duration,
         /// The minimum asked for.
-        required: Duration,
+        required: interval::Interval,
     },
     /// The server could not be asked: no connection, a timeout, JetStream disabled or another error.
     #[error("could not read the JetStream stream")]
-    Nats(#[source] sink::BoxError),
+    Nats(#[source] handler::BoxError),
 }
 
 /// Checks that the JetStream stream `name` exists, that one of its subjects captures `subjects`, and that it
@@ -143,7 +144,7 @@ pub async fn ensure_stream(
     js: &jetstream::Context,
     name: &str,
     subjects: &str,
-    min_duplicate_window: Duration,
+    min_duplicate_window: interval::Interval,
 ) -> Result<(), EnsureError> {
     let stream = match js.get_stream(name).await {
         Ok(stream) => stream,
@@ -163,7 +164,7 @@ pub async fn ensure_stream(
     }
 
     let actual = config.duplicate_window;
-    if actual < min_duplicate_window {
+    if actual < min_duplicate_window.get() {
         return Err(EnsureError::WindowTooShort {
             actual,
             required: min_duplicate_window,
@@ -375,7 +376,7 @@ mod tests {
 
     const JOBS: category::CategoryName = pges_core::category!("jobs");
 
-    type ErrorClass = fn(sink::BoxError) -> sink::SinkError;
+    type ErrorClass = fn(handler::BoxError) -> sink::SinkError;
 
     /// Records each publish; fails the ids in `fail` with the given class.
     #[derive(Default)]

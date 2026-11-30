@@ -31,9 +31,9 @@ use uuid::Uuid;
 use pges_core::{category, commit, event, metadata, position, stream, version};
 use pges_relay::{
     kafka,
-    map::{self, Mapper},
+    map::{self, Mapper as _},
     message,
-    sink::{self, Sink},
+    sink::{self, Sink as _},
 };
 use pges_subscribe::batch;
 

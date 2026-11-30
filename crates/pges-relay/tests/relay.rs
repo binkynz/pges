@@ -13,14 +13,14 @@ use serde::{Deserialize, Serialize};
 use sqlx::Executor;
 use uuid::Uuid;
 
-use common::memory;
+use common::{memory, recovery};
 use pges_core::{category, commit, event, metadata, position, stream, version};
 use pges_postgres::{admin, store};
 use pges_relay::{map, relay, sink, wire};
 use pges_subscribe::{
     batch,
-    handler::{Handler, HandlerError},
-    subscription::StoreExt,
+    handler::{self, Handler as _},
+    subscription::{self, StoreExt as _},
     subscription_name,
 };
 
@@ -52,7 +52,7 @@ fn batch_of(records: Vec<batch::RawRecorded>) -> batch::Batch {
     batch::Batch::for_tests(records, event::OnUnknown::Fail)
 }
 
-fn error() -> sink::BoxError {
+fn error() -> handler::BoxError {
     "broker down".into()
 }
 
@@ -120,7 +120,7 @@ async fn transient_sink_error_is_transient() {
         .await;
 
     assert!(
-        matches!(result, Err(HandlerError::Transient(_))),
+        matches!(result, Err(handler::HandlerError::Transient(_))),
         "{result:?}"
     );
     assert_eq!(
@@ -140,7 +140,10 @@ async fn fatal_sink_error_is_fatal() {
         .handle(&batch)
         .await;
 
-    assert!(matches!(result, Err(HandlerError::Fatal(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(handler::HandlerError::Fatal(_))),
+        "{result:?}"
+    );
     assert!(memory.published().is_empty());
 }
 
@@ -215,12 +218,16 @@ async fn end_to_end_with_subscription() -> Result<()> {
     sequence_all(&pool).await?;
 
     let memory = memory::MemorySink::new();
-    let running = store
+    let subscription = store
         .subscription(subscription_name!("relay"))
         .all_categories()
         .batch_size(std::num::NonZeroU32::new(4).unwrap())
-        .run(relay::Relay::new(memory.clone(), map::Raw::new()))
-        .spawn();
+        .run(relay::Relay::new(memory.clone(), map::Raw::new()));
+    let errors = recovery::track(subscription.status(), |status| match &status.state {
+        subscription::State::Recovering(error) => Some(recovery::report(&**error)),
+        _ => None,
+    });
+    let running = subscription.spawn();
 
     tokio::time::timeout(Duration::from_secs(20), async {
         while memory.published().len() < 15 {
@@ -230,6 +237,11 @@ async fn end_to_end_with_subscription() -> Result<()> {
     .await
     .context("waiting for 15 messages")?;
     running.shutdown().await?;
+    let errors = errors.lock().unwrap().clone();
+    ensure!(
+        errors.is_empty(),
+        "the relay recovered from errors: {errors:?}"
+    );
 
     let mut versions: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for message in memory.published() {

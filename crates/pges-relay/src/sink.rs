@@ -6,9 +6,6 @@ use pges_subscribe::handler;
 
 use crate::message;
 
-/// A boxed error from a sink.
-pub type BoxError = handler::BoxError;
-
 /// Publishes messages to a destination and returns once every one is acknowledged.
 ///
 /// A sink must keep each stream's messages gapless: after a failure, no later message of a stream is
@@ -28,10 +25,10 @@ pub trait Sink: Send {
 pub enum SinkError {
     /// Worth retrying: a timeout, an unavailable broker.
     #[error("transient sink error")]
-    Transient(#[source] BoxError),
+    Transient(#[source] handler::BoxError),
     /// Retrying cannot help.
     #[error("fatal sink error")]
-    Fatal(#[source] BoxError),
+    Fatal(#[source] handler::BoxError),
 }
 
 impl From<SinkError> for handler::HandlerError {

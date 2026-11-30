@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use pges_core::{category, commit, event, metadata, position, stream, version};
 use pges_relay::{
-    consume::{self, Body, ConsumeError},
-    dedupe::Dedupe,
+    consume, dedupe,
     map::{self, Mapper as _},
     message,
 };
@@ -108,7 +107,10 @@ fn decode_round_trips_a_typed_message() {
     assert_eq!(envelope.recorded_at, Some(commit_id.recorded_at()));
     assert_eq!(envelope.correlation_id, meta.correlation_id);
     assert_eq!(envelope.causation_id, meta.causation_id);
-    assert_eq!(envelope.body, Body::Event(PublicOrder::Placed { total: 9 }));
+    assert_eq!(
+        envelope.body,
+        consume::Body::Event(PublicOrder::Placed { total: 9 })
+    );
 }
 
 #[test]
@@ -132,7 +134,7 @@ fn decode_reads_deletion() {
 
     let envelope = consume::decode::<PublicOrder>(&headers_of(&message), &message.payload).unwrap();
 
-    assert_eq!(envelope.body, Body::Deleted);
+    assert_eq!(envelope.body, consume::Body::Deleted);
     assert_eq!(envelope.stream_id, stream_id);
     assert_eq!(envelope.category, ORDERS);
     assert_eq!(envelope.position.get(), 7);
@@ -151,7 +153,7 @@ fn decode_upcasts_old_schema_version() {
 
     assert_eq!(
         envelope.body,
-        Body::Event(PublicOrderV2::Placed {
+        consume::Body::Event(PublicOrderV2::Placed {
             total: 9,
             currency: "EUR".into()
         })
@@ -168,7 +170,7 @@ fn decode_reports_an_unknown_type() {
 
     assert_eq!(
         envelope.body,
-        Body::Unknown {
+        consume::Body::Unknown {
             type_name: "public.order_refunded".into(),
             schema_version: event::SchemaVersion::new(1).unwrap(),
         }
@@ -199,7 +201,7 @@ fn missing_header_is_named() {
         let mut headers = headers_of(&message);
         headers.remove(name);
         match consume::decode::<PublicOrder>(&headers, &message.payload) {
-            Err(ConsumeError::MissingHeader(missing)) => assert_eq!(missing, name),
+            Err(consume::ConsumeError::MissingHeader(missing)) => assert_eq!(missing, name),
             other => panic!("{name}: {other:?}"),
         }
     }
@@ -219,7 +221,7 @@ fn malformed_header_is_named() {
         let mut headers = headers_of(&message);
         headers.insert(name.into(), bad.into());
         match consume::decode::<PublicOrder>(&headers, &message.payload) {
-            Err(ConsumeError::BadHeader(got)) => assert_eq!(got, name),
+            Err(consume::ConsumeError::BadHeader(got)) => assert_eq!(got, name),
             other => panic!("{name}: {other:?}"),
         }
     }
@@ -229,7 +231,10 @@ fn malformed_header_is_named() {
 fn a_corrupt_payload_is_a_codec_error() {
     let (message, _, _) = typed_message(metadata::Metadata::default());
     let result = consume::decode::<PublicOrder>(&headers_of(&message), b"not json");
-    assert!(matches!(result, Err(ConsumeError::Codec(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(consume::ConsumeError::Codec(_))),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -241,7 +246,7 @@ fn slices_are_headers() {
         .map(|(k, v)| (k.as_ref(), v.as_str()))
         .collect();
     let envelope = consume::decode::<PublicOrder>(pairs.as_slice(), &message.payload).unwrap();
-    assert!(matches!(envelope.body, Body::Event(_)));
+    assert!(matches!(envelope.body, consume::Body::Event(_)));
 }
 
 #[cfg(feature = "nats")]
@@ -253,7 +258,7 @@ fn nats_headers_decode() {
         headers.insert(k.as_ref(), v.as_str());
     }
     let envelope = consume::decode::<PublicOrder>(&headers, &message.payload).unwrap();
-    assert!(matches!(envelope.body, Body::Event(_)));
+    assert!(matches!(envelope.body, consume::Body::Event(_)));
 }
 
 #[cfg(feature = "kafka")]
@@ -272,14 +277,14 @@ fn kafka_headers_decode() {
     let _ = owned.count();
     let borrowed = owned.as_borrowed();
     let envelope = consume::decode::<PublicOrder>(borrowed, &message.payload).unwrap();
-    assert!(matches!(envelope.body, Body::Event(_)));
+    assert!(matches!(envelope.body, consume::Body::Event(_)));
 }
 
 #[test]
 fn dedupe_drops_a_repeated_run() {
     let a = stream::StreamId::new_v7();
     let b = stream::StreamId::new_v7();
-    let mut dedupe = Dedupe::new();
+    let mut dedupe = dedupe::Dedupe::new();
     let mut applied = Vec::new();
 
     for v in [5, 6, 5, 6, 7] {
@@ -335,18 +340,18 @@ fn dedupe_ignores_versions_after_deletion() {
     )]);
     let delivered = first.iter().chain(&deletion).chain(&late).chain(&deletion);
 
-    let mut dedupe = Dedupe::new();
+    let mut dedupe = dedupe::Dedupe::new();
     let mut applied = Vec::new();
     let mut deletions = 0;
     for message in delivered {
         let envelope =
             consume::decode::<OrderEvent>(&headers_of(message), &message.payload).unwrap();
         match envelope.body {
-            Body::Deleted if !dedupe.is_deleted(&envelope.stream_id) => {
+            consume::Body::Deleted if !dedupe.is_deleted(&envelope.stream_id) => {
                 deletions += 1;
                 dedupe.deleted(envelope.stream_id);
             }
-            Body::Deleted => {}
+            consume::Body::Deleted => {}
             _ => {
                 let version = envelope.version.unwrap();
                 if dedupe.should_apply(&envelope.stream_id, version) {
