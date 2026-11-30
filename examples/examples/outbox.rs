@@ -139,16 +139,28 @@ struct Consumer {
 impl Consumer {
     fn receive(&mut self, message: &StreamMessage) -> Result<()> {
         let envelope = consume::decode::<PublicOrder>(&message.headers, &message.payload)?;
+        let order = match envelope.body {
+            consume::Body::Event(PublicOrder::OrderPlaced { sku, quantity }) => (sku, quantity),
+            // A deletion is terminal: purge the order, and ignore any later message of its stream, which a
+            // relay that lost its lease can still publish.
+            consume::Body::Deleted => {
+                if self.dedupe.is_deleted(&envelope.stream_id) {
+                    self.repeats += 1;
+                } else {
+                    self.applied.remove(&envelope.stream_id);
+                    self.dedupe.deleted(envelope.stream_id);
+                }
+                return Ok(());
+            }
+            other => anyhow::bail!("not an order.placed event: {other:?}"),
+        };
         let version = envelope.version.context("an event without a version")?;
         if !self.dedupe.should_apply(&envelope.stream_id, version) {
             self.repeats += 1;
             return Ok(());
         }
-        let consume::Body::Event(PublicOrder::OrderPlaced { sku, quantity }) = envelope.body else {
-            anyhow::bail!("not an order.placed event: {:?}", envelope.body);
-        };
         // A real consumer writes its state here, and records the version once that write is durable.
-        self.applied.insert(envelope.stream_id, (sku, quantity));
+        self.applied.insert(envelope.stream_id, order);
         self.dedupe.applied(envelope.stream_id, version);
         Ok(())
     }

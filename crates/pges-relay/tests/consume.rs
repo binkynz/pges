@@ -297,3 +297,69 @@ fn dedupe_drops_a_repeated_run() {
     dedupe.applied(a, version::Version::new(2).unwrap());
     assert!(!dedupe.should_apply(&a, version::Version::new(7).unwrap()));
 }
+
+/// An order event of `stream_id` as the raw mapper publishes it.
+fn order(position: u64, stream_id: stream::StreamId, version: u64) -> batch::RawRecorded {
+    batch::RawRecorded::Event(batch::RawEvent::for_tests(
+        position::Position::new(position).unwrap(),
+        stream_id,
+        ORDERS,
+        category::CategoryId::new(1),
+        version::Version::new(version).unwrap(),
+        commit::CommitId::generate(),
+        metadata::Metadata::default(),
+        "order.placed",
+        event::SchemaVersion::new(1).unwrap(),
+        Bytes::from(format!(r#"{{"total":{version}}}"#)),
+    ))
+}
+
+fn raw_messages(records: Vec<batch::RawRecorded>) -> Vec<message::OutboundMessage> {
+    map::Raw::new()
+        .messages(&batch::Batch::for_tests(records, event::OnUnknown::Fail))
+        .unwrap()
+}
+
+#[test]
+fn dedupe_ignores_versions_after_deletion() {
+    let a = stream::StreamId::new_v7();
+    let first = raw_messages(vec![order(1, a, 1), order(2, a, 2)]);
+    // Published by a fenced instance, or appended late by Kafka: v3 reaches the consumer after the deletion.
+    let late = raw_messages(vec![order(3, a, 3)]);
+    let deletion = raw_messages(vec![batch::RawRecorded::System(
+        batch::SystemEvent::StreamDeleted {
+            position: position::Position::new(4).unwrap(),
+            stream_id: a,
+            category: ORDERS,
+        },
+    )]);
+    let delivered = first.iter().chain(&deletion).chain(&late).chain(&deletion);
+
+    let mut dedupe = Dedupe::new();
+    let mut applied = Vec::new();
+    let mut deletions = 0;
+    for message in delivered {
+        let envelope =
+            consume::decode::<OrderEvent>(&headers_of(message), &message.payload).unwrap();
+        match envelope.body {
+            Body::Deleted if !dedupe.is_deleted(&envelope.stream_id) => {
+                deletions += 1;
+                dedupe.deleted(envelope.stream_id);
+            }
+            Body::Deleted => {}
+            _ => {
+                let version = envelope.version.unwrap();
+                if dedupe.should_apply(&envelope.stream_id, version) {
+                    applied.push(version.get());
+                    dedupe.applied(envelope.stream_id, version);
+                }
+            }
+        }
+    }
+
+    assert_eq!(applied, [1, 2], "nothing applied after the deletion");
+    assert_eq!(deletions, 1, "a repeated deletion is skipped");
+    assert!(!dedupe.should_apply(&a, version::Version::new(1).unwrap()));
+    dedupe.applied(a, version::Version::new(9).unwrap());
+    assert!(dedupe.is_deleted(&a), "applied does not undo a deletion");
+}

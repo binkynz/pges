@@ -111,6 +111,13 @@ version per stream in memory. A consumer that must dedupe across restarts keeps 
 state, in the same transaction. The broker's own dedupe, JetStream's `Nats-Msg-Id` window, lowers the number
 of repeats; it does not remove them.
 
+**A deletion is terminal.** Treat a `Deleted` message as the end of its stream, and ignore every later message
+of that stream. An event the consumer never saw can arrive after the deletion: from a relay instance that lost
+its lease and finishes its batch, or from a [late Kafka append](#kafka). Its version is above the last applied
+one, so the version alone would apply it and bring the stream back. `Dedupe::deleted` records the deletion,
+and `should_apply` then refuses every version of the stream. A consumer that keeps its versions in its own
+tables keeps a deleted mark for the stream rather than deleting its row.
+
 | Guarantee | Test |
 |---|---|
 | A batch is published in full and acknowledged before the handler returns. | `crates/pges-relay/tests/relay.rs`, `relay_publishes_mapped_batch`, `end_to_end_with_subscription` |
@@ -120,6 +127,7 @@ of repeats; it does not remove them.
 | After a failed Kafka batch, the topic holds a prefix of each stream's run, and the retry appends the whole run. | `crates/pges-relay/tests/kafka.rs`, `kafka_fatal_producer_is_recreated`, `kafka_broker_error_mid_batch_leaves_a_prefix`, `kafka_timed_out_batch_lands_nothing_after_the_retry` |
 | With sink failures part-way through batches and the relay killed twice, a consumer with `Dedupe` applies every stream's events once and in order. | `crates/pges-relay/tests/crash.rs`, `relay_survives_kill_and_retry` |
 | Repeated messages are dropped by version, a deletion and an unknown type are read as such, and an older schema version is upcast. | `crates/pges-relay/tests/consume.rs`, `dedupe_drops_a_repeated_run`, `decode_reads_deletion`, `decode_reports_an_unknown_type`, `decode_upcasts_old_schema_version` |
+| After a deletion, `Dedupe` applies no version of the stream, also one it has not seen. | `crates/pges-relay/tests/consume.rs`, `dedupe_ignores_versions_after_deletion` |
 | A republished NATS batch is stored once within the duplicate window. | `crates/pges-relay/tests/nats.rs`, `nats_server_dedupes_republished_batch` |
 
 Exactly-once delivery into Kafka is future work (phase 2): Kafka transactions, with the subscription's
@@ -172,9 +180,13 @@ most five requests in flight per connection, the most an idempotent producer can
   subscription's retry delays and any alert on a slow batch for that.
 - **The late-append window.** A request the broker appends after the client gave up on it can land after the
   retry's messages, so an older version can follow a newer one. That happens when the wait for requests in
-  flight ran out, when the connection broke with the request on the wire, and when a fatal producer's requests
-  were purged and the broker may have stored the one that failed. Consumers that dedupe on the version drop
-  such a message.
+  flight ran out, when the connection broke with the request on the wire, when a fatal producer's requests
+  were purged and the broker may have stored the one that failed, and when the sink was dropped mid-batch.
+  Consumers that dedupe on the version drop such a message, unless it follows the stream's deletion: then only
+  treating the deletion as terminal drops it ([Guarantees](#guarantees)).
+- **Dropping the sink.** Dropping a `KafkaSink`, as when the relay's task is aborted or the process shuts down
+  mid-batch, purges its requests in flight and waits up to 500 ms for them. That blocks the async worker
+  thread for that long.
 - **Tombstones.** `tombstones()` sends a stream deletion as a null value, so a compacted topic drops the
   stream's messages. A late message, as above, can follow the tombstone and bring the deleted stream back in a
   compacted topic. Do not rely on tombstones for that case until exactly-once publishing exists.
