@@ -17,8 +17,14 @@ all-features = true
 [lints]
 workspace = true
 
+[features]
+# Publishes to NATS JetStream: nats::NatsSink.
+nats = ["dep:async-nats", "dep:futures-util"]
+
 [dependencies]
+async-nats = { version = "0.53", default-features = false, features = ["jetstream", "ring"], optional = true }
 bytes = "1.11"
+futures-util = { version = "0.3.31", default-features = false, features = ["std"], optional = true }
 pges-core = { path = "../pges-core", version = "=0.2.0" }
 pges-subscribe = { path = "../pges-subscribe", version = "=0.2.0", default-features = false }
 thiserror = "2"
@@ -32,4 +38,5 @@ tokio = { version = "1.44", features = ["macros", "rt-multi-thread", "sync", "ti
 pges-derive = { path = "../pges-derive" }
 pges-subscribe = { path = "../pges-subscribe", default-features = false, features = ["testing"] }
 serde = { version = "1", features = ["derive"] }
+testcontainers = "0.27"
 uuid = { version = "1.26.1", features = ["v7"] }
