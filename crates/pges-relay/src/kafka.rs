@@ -14,12 +14,12 @@
 //!
 //! When a batch fails or times out, the sink retires the producer before [`publish`](sink::Sink::publish)
 //! returns. It drops the messages not yet sent, waits up to the producer's `request.timeout.ms` for the
-//! requests in flight to be acknowledged or fail, and destroys it. A producer stopped by a fatal error is
-//! not waited for: it may never resolve its requests in flight, so they are purged. The next batch gets a
-//! new producer. If `publish` is dropped while it waits, the retirement
-//! goes on, and the next `publish` waits for it, up to the delivery timeout, before creating a producer.
-//! Each producer writes a stream's messages in order without a gap, and a retry starts again from the
-//! checkpoint, so a consumer may see a run of versions repeated but never a version skipped.
+//! requests in flight to be acknowledged or fail, and destroys it. A producer stopped by a fatal error is not
+//! waited for: it may never resolve its requests in flight, so they are purged. The next batch gets a new
+//! producer. If `publish` is dropped while it waits, the retirement goes on, and the next `publish` waits for
+//! it, up to the delivery timeout, before creating a producer. Each producer writes a stream's messages in
+//! order without a gap, and a retry starts again from the checkpoint, so a consumer may see a run of versions
+//! repeated but never a version skipped.
 //!
 //! One window remains: a request the broker appends after the client gave up on it. That happens three
 //! ways:
@@ -30,9 +30,10 @@
 //!   not stored, as their sequence numbers follow it. When it may have been stored (its answer was lost, or
 //!   the broker no longer knew the producer id), the broker can append them.
 //!
-//! Such a request's messages can land after the retry's, so an older version can follow a newer one. Consumers dedupe on the version, which drops it. With
-//! [`tombstones`](KafkaSink::tombstones) on a compacted topic, such a late message can follow the tombstone
-//! and bring a deleted stream back; that use needs Kafka transactions, which are planned.
+//! Such a request's messages can land after the retry's, so an older version can follow a newer one.
+//! Consumers dedupe on the version, which drops it. With [`tombstones`](KafkaSink::tombstones) on a compacted
+//! topic, such a late message can follow the tombstone and bring a deleted stream back; that use needs Kafka
+//! transactions, which are planned.
 
 use std::time::Duration;
 
@@ -86,8 +87,8 @@ const TRANSACTIONAL_ID: &str = "transactional.id";
 /// marks experimental: it stops the producer when a message fails, so no later message is written. Delivery
 /// is at least once. Exactly-once delivery into Kafka is planned, through Kafka transactions.
 ///
-/// [`publish`](sink::Sink::publish) needs a Tokio runtime with the time driver enabled, and panics outside
-/// one.
+/// [`publish`](sink::Sink::publish) needs a Tokio runtime with the time driver enabled; it panics
+/// outside one.
 ///
 /// # Errors
 ///
