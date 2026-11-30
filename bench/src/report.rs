@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 
 use pges::postgres::sql::typed::Query as _;
 
-use crate::{database, measure, sql};
+use crate::{cpu, database, measure, sql};
 
 /// What a benchmark measured: one JSON object per result, and a table of the same results.
 #[derive(Debug, Clone)]
@@ -96,7 +96,7 @@ pub async fn environment(server: &database::Server) -> Result<Value> {
         "cpus".into(),
         json!(std::thread::available_parallelism().map_or(0, usize::from)),
     );
-    record.insert("cpu_model".into(), json!(cpu_model()));
+    record.insert("cpu_class".into(), json!(cpu::class()));
     record.insert("memory_gib".into(), json!(memory_gib()));
     record.insert("server".into(), Value::Object(settings));
     Ok(Value::Object(record))
@@ -108,7 +108,7 @@ pub fn print_environment(environment: &Value) {
     eprintln!(
         "machine: {} CPUs ({}), {} GiB RAM",
         environment["cpus"],
-        environment["cpu_model"].as_str().unwrap_or("?"),
+        environment["cpu_class"].as_str().unwrap_or("?"),
         environment["memory_gib"],
     );
     if let Some(settings) = environment["server"].as_object() {
@@ -166,15 +166,6 @@ async fn read_settings(scratch: &database::Scratch) -> Result<Map<String, Value>
     pool.close().await;
 
     Ok(settings)
-}
-
-fn cpu_model() -> Option<String> {
-    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok()?;
-    let line = cpuinfo
-        .lines()
-        .find(|line| line.starts_with("model name"))?;
-
-    Some(line.split_once(':')?.1.trim().to_owned())
 }
 
 fn memory_gib() -> Option<u64> {

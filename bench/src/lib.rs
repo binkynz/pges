@@ -21,6 +21,7 @@ use clap::Parser;
 
 pub mod append;
 pub mod command;
+pub mod cpu;
 pub mod database;
 pub mod event;
 pub mod failover;
@@ -98,6 +99,8 @@ pub enum Command {
     GapFree(gap_free::Args),
     /// Not a measurement: writes the results of `bench/run.sh` as a Markdown page.
     Report(publish::Args),
+    /// Not a measurement: prints the CPU's vendor and microarchitecture, as the results describe it.
+    CpuClass,
 }
 
 /// Runs `cli`'s benchmark: prints the environment, then each result as a JSON line as it completes, then
@@ -111,6 +114,10 @@ pub async fn run(cli: Cli) -> anyhow::Result<report::Report> {
         Command::Report(args) => {
             publish::run(&args)?;
             return Ok(report::Report::new("report", &[]));
+        }
+        Command::CpuClass => {
+            println!("{}", cpu::class().unwrap_or_else(|| "unknown".to_owned()));
+            return Ok(report::Report::new("cpu-class", &[]));
         }
         Command::Append(args) => Benchmark::Append(args),
         Command::Sequencer(args) => Benchmark::Sequencer(args),

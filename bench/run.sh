@@ -231,8 +231,9 @@ standby_down() {
 		die "the slot pges_standby is still in use"
 }
 
-# The kernel release without its flavour suffix (-generic, or a provider's name).
-kernel_release() { uname -r | sed -E 's/-[a-z][a-z0-9]*$//'; }
+# The kernel version alone: the ABI number and flavour after it (-generic, or a provider's name) belong to a
+# distribution's kernel series, which can name the provider.
+kernel_release() { uname -r | cut -d- -f1; }
 
 # The size and kind of the disk holding $1, without its device name or model, which can name a provider.
 data_disk() {
@@ -260,7 +261,9 @@ describe_machine() {
 		echo "## OS"
 		(. /etc/os-release && echo "$PRETTY_NAME")
 		echo "## CPU"
-		lscpu | grep -E '^(Architecture|Model name|CPU\(s\)|Thread\(s\) per core|Core\(s\) per socket|Socket\(s\)):'
+		# The vendor and microarchitecture, never the model name: a provider's custom parts name it.
+		"$bin" cpu-class
+		lscpu | grep -E '^(Architecture|CPU\(s\)|Thread\(s\) per core|Core\(s\) per socket|Socket\(s\)):'
 		echo "## memory"
 		free -g | awk '/^Mem:/ { print $2 " GiB" }'
 		echo "## data disk"
@@ -279,7 +282,7 @@ describe_machine() {
 	jq -n \
 		--arg commit "$commit" --argjson dirty "$dirty" --arg date "$(date -u +%FT%TZ)" \
 		--argjson quick "$([[ $quick == 1 ]] && echo true || echo false)" \
-		--arg cpus "$(nproc)" --arg cpu_model "$(lscpu | sed -n 's/^Model name: *//p' | head -1)" \
+		--arg cpus "$(nproc)" --arg cpu_class "$("$bin" cpu-class)" \
 		--arg memory_gib "$(($(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) / 1048576))" \
 		--arg disk "${disk:-?}" --arg kernel "$(kernel_release)" \
 		--arg os "$(. /etc/os-release && echo "$PRETTY_NAME")" \
@@ -287,7 +290,7 @@ describe_machine() {
 		--arg client "$( ((managed)) && echo "pges-bench on the same machine, over the Unix socket" || echo "an external server")" \
 		--arg standby "$( ((managed)) && echo "a second cluster on the same machine, only during sync-replica" || echo "${PGES_BENCH_STANDBY:-none}")" \
 		'{commit: $commit, dirty: $dirty, date: $date, quick: $quick,
-		  machine: {cpus: ($cpus | tonumber), cpu_model: $cpu_model, memory_gib: ($memory_gib | tonumber),
+		  machine: {cpus: ($cpus | tonumber), cpu_class: $cpu_class, memory_gib: ($memory_gib | tonumber),
 		            disk: $disk, os: $os, kernel: $kernel},
 		  postgres: {version: $version, settings: $settings},
 		  client: $client, standby: $standby}' >"$out/machine.json"
@@ -304,8 +307,8 @@ declare -A full=(
 	[partitions]="partitions --duration 30s"
 	[wake]="wake --subscriptions 1,100 --duration 30s"
 	[gap-free]="gap-free --writers 1,4,16,64 --events-per-commit 1,10 --duration 10s --warmup 2s --repeats 3"
-	[gap-free-paced]="gap-free --writers 16 --events-per-commit 1 --rate 1000,5000,20000 --duration 10s --warmup 2s --repeats 3"
-	[gap-free-long]="gap-free --writers 16 --events-per-commit 1 --rate 5000 --duration 15s --warmup 2s --long-transaction 5s --repeats 3"
+	[gap-free-paced]="gap-free --writers 16 --events-per-commit 1 --rate 250,1000,2500,20000:overload --duration 10s --warmup 2s --repeats 3"
+	[gap-free-long]="gap-free --writers 16 --events-per-commit 1 --rate 1000 --duration 15s --warmup 2s --long-transaction 5s --repeats 3"
 	[command]="command --concurrency 1,4,16,64 --streams 1000 --length 200 --duration 10s --warmup 2s"
 	[run-pg]="run-pg --events 1000000 --batch-sizes 16,256,1024 --shards 4 --lag-batch-size 256 --rate 2000 --concurrency 16 --duration 30s --warmup 5s --streams 10000"
 	[retention-load]="retention-load --days 30 --events 1000000 --runs 5 --rate 1000 --load-rate 500 --concurrency 8 --streams 10000 --load-streams 100 --length 20 --duration 30s --warmup 5s"
@@ -327,7 +330,7 @@ declare -A tiny=(
 	[partitions]="partitions --leaves 3,10 --events 2000 --streams 50 --readers 2 --duration 500ms"
 	[wake]="wake --subscriptions 2 --rate 200 --concurrency 4 --duration 1s --warmup 200ms"
 	[gap-free]="gap-free --writers 2 --events-per-commit 1 --duration 500ms --warmup 100ms --streams 100 --repeats 2 --settle 0s"
-	[gap-free-paced]="gap-free --writers 2 --events-per-commit 1 --rate 500,1000 --duration 500ms --warmup 100ms --streams 100 --settle 0s"
+	[gap-free-paced]="gap-free --writers 2 --events-per-commit 1 --rate 250,1000,20000:overload --duration 500ms --warmup 100ms --streams 100 --settle 0s"
 	[gap-free-long]="gap-free --writers 2 --events-per-commit 1 --rate 1000 --duration 1500ms --warmup 100ms --streams 100 --long-transaction 1s --settle 0s"
 	[command]="command --concurrency 1,4 --streams 20 --length 150 --duration 500ms --warmup 100ms"
 	[run-pg]="run-pg --events 2000 --batch-sizes 16,256 --shards 2 --lag-batch-size 64 --rate 200 --concurrency 4 --duration 1s --warmup 200ms --streams 200"
@@ -396,6 +399,24 @@ run_step() {
 			log "$step: needs a standby; set PGES_BENCH_STANDBY=external if the server has one; skipped"
 			skipped+=("$step")
 			return 0
+		fi
+		;;
+	gap-free-paced)
+		# One more rate, comparable by construction: 70% of the slowest reader arm's closed-loop maximum,
+		# from this run's gap-free step at the same writers and one event per commit.
+		local writers capacity
+		writers=$(grep -oP -- '--writers \K[0-9]+' <<<"$args" || echo 16)
+		if [[ -s $out/gap-free.jsonl ]]; then
+			capacity=$(jq -s --argjson writers "$writers" '
+				[.[] | select(.bench == "gap-free" and .throughput == "delivered" and .target_rate == 0
+				              and .writers == $writers and .events_per_commit == 1 and .commits_per_s != null)
+				     | .commits_per_s]
+				| if length == 0 then empty else (min * 0.7 | floor) end' "$out/gap-free.jsonl")
+		fi
+		if [[ -n ${capacity:-} && $capacity -gt 0 ]]; then
+			args="$args --rate $capacity:capacity"
+		else
+			log "$step: no closed-loop gap-free result at $writers writers, so no capacity rate"
 		fi
 		;;
 	scale-fill)
