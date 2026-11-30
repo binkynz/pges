@@ -28,7 +28,7 @@
 //! loop or at `--rate` commits per second. An open loop measures each append's latency from when it was due.
 //! A rate may carry a label, `capacity` (a share of the slowest arm's maximum) or `overload` (beyond what some
 //! arms sustain), which the record gives as `load`. A case is `sustained` when every run appended at least
-//! 97% of its target rate and its reader caught up within a second of the writers stopping. The latencies of
+//! 99% of its target rate and its reader caught up within a second of the writers stopping. The latencies of
 //! a case that is not sustained describe a growing queue, not a steady state.
 //! Then the run waits until the reader has seen every commit (`catch_up_seconds`), or `--catch-up-limit`
 //! passes, and stops the reader before checking what it read.
@@ -226,7 +226,7 @@ pub fn parse_rate(text: &str) -> Result<Rate, String> {
 }
 
 /// The least share of its target rate a run must append to count as sustained.
-const SUSTAINED_RATE_SHARE: f64 = 0.97;
+const SUSTAINED_RATE_SHARE: f64 = 0.99;
 
 /// The longest catch-up after the writers stop for a run to count as sustained: a reader that needs longer
 /// was falling behind.

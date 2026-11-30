@@ -402,13 +402,13 @@ run_step() {
 		fi
 		;;
 	gap-free-paced)
-		# One more rate, comparable by construction: 70% of the slowest reader arm's closed-loop maximum,
+		# One more rate, comparable by construction: 70% of the slowest correct reader arm's closed-loop maximum,
 		# from this run's gap-free step at the same writers and one event per commit.
 		local writers capacity
 		writers=$(grep -oP -- '--writers \K[0-9]+' <<<"$args" || echo 16)
 		if [[ -s $out/gap-free.jsonl ]]; then
 			capacity=$(jq -s --argjson writers "$writers" '
-				[.[] | select(.bench == "gap-free" and .throughput == "delivered" and .target_rate == 0
+				[.[] | select(.bench == "gap-free" and .throughput == "delivered" and .correct == true and .target_rate == 0
 				              and .writers == $writers and .events_per_commit == 1 and .commits_per_s != null)
 				     | .commits_per_s]
 				| if length == 0 then empty else (min * 0.7 | floor) end' "$out/gap-free.jsonl")

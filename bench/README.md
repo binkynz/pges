@@ -62,9 +62,9 @@ Notes on method:
 - `gap-free` without `--rate` is a closed loop: each arm runs at its own maximum, which gives throughput.
   Compare latencies from `--rate` runs (`bench/run.sh`'s `gap-free-paced` and `gap-free-long` steps), where
   every arm carries the same load and a stall delays the appends due behind it. `gap-free-paced` adds a
-  `capacity` rate, 70% of the slowest reader arm's closed-loop maximum in the run's `gap-free` step, and an
-  `overload` rate. A row is `sustained` only if it appended at least 97% of its target and its reader caught
-  up within a second; the page marks the latencies of any other row as not steady-state.
+  `capacity` rate, 70% of the slowest correct reader arm's closed-loop maximum in the run's `gap-free`
+  step, and an `overload` rate. A row is `sustained` only if it appended at least 99% of its target and its
+  reader caught up within a second; the page marks the latencies of any other row as not steady-state.
 - `gap-free` runs each case `--repeats` times, rotating the arm order, after a CHECKPOINT and `--settle`;
   each record is the median. `server_cpu_cores` is the PostgreSQL process tree's, read from `/proc`; it is
   null when the server is elsewhere or in a container.
