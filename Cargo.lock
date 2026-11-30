@@ -2153,6 +2153,7 @@ dependencies = [
  "pges-sequencer",
  "pges-subscribe",
  "pges-testing",
+ "proptest",
  "rdkafka",
  "serde",
  "serde_json",
