@@ -243,7 +243,10 @@ impl RawEvent {
     /// An event with the given fields, for tests; `recorded_at` comes from the commit id.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test seam: one argument per RawEvent field"
+    )]
     pub fn for_tests(
         position: position::Position,
         stream_id: stream::StreamId,
