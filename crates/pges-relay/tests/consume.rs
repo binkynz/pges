@@ -72,7 +72,7 @@ fn headers_of(message: &message::OutboundMessage) -> HashMap<String, String> {
     message
         .headers
         .iter()
-        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+        .map(|(k, v)| (k.to_string(), v.clone()))
         .collect()
 }
 
@@ -238,7 +238,7 @@ fn slices_are_headers() {
     let pairs: Vec<(&str, &str)> = message
         .headers
         .iter()
-        .map(|(k, v)| (*k, v.as_str()))
+        .map(|(k, v)| (k.as_ref(), v.as_str()))
         .collect();
     let envelope = consume::decode::<PublicOrder>(pairs.as_slice(), &message.payload).unwrap();
     assert!(matches!(envelope.body, Body::Event(_)));
@@ -250,7 +250,7 @@ fn nats_headers_decode() {
     let (message, _, _) = typed_message(metadata::Metadata::default());
     let mut headers = async_nats::HeaderMap::new();
     for (k, v) in &message.headers {
-        headers.insert(*k, v.as_str());
+        headers.insert(k.as_ref(), v.as_str());
     }
     let envelope = consume::decode::<PublicOrder>(&headers, &message.payload).unwrap();
     assert!(matches!(envelope.body, Body::Event(_)));

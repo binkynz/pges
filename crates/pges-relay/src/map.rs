@@ -1,7 +1,7 @@
 //! Turning a batch into messages: [`Raw`] forwards events as stored, [`Typed`] maps each category's events to
 //! a public event type.
 
-use std::{collections::BTreeMap, fmt};
+use std::{borrow::Cow, collections::BTreeMap, fmt};
 
 use bytes::Bytes;
 
@@ -359,25 +359,31 @@ fn event_message(
 ) -> message::OutboundMessage {
     let id = wire::event_id(&raw.stream_id, raw.version);
     let mut headers = vec![
-        (wire::ID, id.clone()),
-        (wire::STREAM, raw.stream_id.to_string()),
-        (wire::CATEGORY, raw.category.to_string()),
-        (wire::VERSION, raw.version.to_string()),
-        (wire::POSITION, raw.position.to_string()),
-        (wire::COMMIT, raw.commit_id.to_string()),
-        (wire::RECORDED_AT, wire::format_recorded_at(raw.recorded_at)),
-        (wire::TYPE, type_name.to_owned()),
-        (wire::SCHEMA_VERSION, schema_version.to_string()),
-        (wire::CONTENT_TYPE, content_type.to_owned()),
+        (Cow::Borrowed(wire::ID), id.clone()),
+        (Cow::Borrowed(wire::STREAM), raw.stream_id.to_string()),
+        (Cow::Borrowed(wire::CATEGORY), raw.category.to_string()),
+        (Cow::Borrowed(wire::VERSION), raw.version.to_string()),
+        (Cow::Borrowed(wire::POSITION), raw.position.to_string()),
+        (Cow::Borrowed(wire::COMMIT), raw.commit_id.to_string()),
+        (
+            Cow::Borrowed(wire::RECORDED_AT),
+            wire::format_recorded_at(raw.recorded_at),
+        ),
+        (Cow::Borrowed(wire::TYPE), type_name.to_owned()),
+        (
+            Cow::Borrowed(wire::SCHEMA_VERSION),
+            schema_version.to_string(),
+        ),
+        (Cow::Borrowed(wire::CONTENT_TYPE), content_type.to_owned()),
     ];
     if let Some(correlation) = raw.metadata.correlation_id {
-        headers.push((wire::CORRELATION, correlation.to_string()));
+        headers.push((Cow::Borrowed(wire::CORRELATION), correlation.to_string()));
     }
     if let Some(causation) = raw.metadata.causation_id {
-        headers.push((wire::CAUSATION, causation.to_string()));
+        headers.push((Cow::Borrowed(wire::CAUSATION), causation.to_string()));
     }
     if let Some(trace) = &raw.metadata.trace {
-        headers.push((wire::TRACEPARENT, trace.traceparent.clone()));
+        headers.push((Cow::Borrowed(wire::TRACEPARENT), trace.traceparent.clone()));
     }
 
     message::OutboundMessage {
@@ -406,11 +412,14 @@ fn deletion_message(
         category: destination,
         position,
         headers: vec![
-            (wire::ID, id),
-            (wire::STREAM, stream_id.to_string()),
-            (wire::CATEGORY, source.to_string()),
-            (wire::POSITION, position.to_string()),
-            (wire::TYPE, wire::STREAM_DELETED_TYPE.to_owned()),
+            (Cow::Borrowed(wire::ID), id),
+            (Cow::Borrowed(wire::STREAM), stream_id.to_string()),
+            (Cow::Borrowed(wire::CATEGORY), source.to_string()),
+            (Cow::Borrowed(wire::POSITION), position.to_string()),
+            (
+                Cow::Borrowed(wire::TYPE),
+                wire::STREAM_DELETED_TYPE.to_owned(),
+            ),
         ],
         payload: Bytes::new(),
     }

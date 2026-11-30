@@ -1,5 +1,7 @@
 //! What a mapper produces and a sink publishes.
 
+use std::borrow::Cow;
+
 use bytes::Bytes;
 
 use pges_core::{category, position, stream};
@@ -30,8 +32,9 @@ pub struct OutboundMessage {
     pub category: category::CategoryName,
     /// The event's position in the store's log.
     pub position: position::Position,
-    /// Header names and values, in a fixed order.
-    pub headers: Vec<(&'static str, String)>,
+    /// Header names and values, in a fixed order. The [`wire`](crate::wire) names are borrowed; a custom
+    /// mapper may add names chosen at run time.
+    pub headers: Vec<(Cow<'static, str>, String)>,
     /// The encoded event; empty for [`Kind::Deleted`].
     pub payload: Bytes,
 }
@@ -45,7 +48,7 @@ impl OutboundMessage {
         id: String,
         category: category::CategoryName,
         position: position::Position,
-        headers: Vec<(&'static str, String)>,
+        headers: Vec<(Cow<'static, str>, String)>,
         payload: Bytes,
     ) -> Self {
         Self {
