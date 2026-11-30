@@ -1,6 +1,8 @@
 # TLA+ specification
 
-`Pges.tla` models pges's core protocol and TLC checks it on small bounds.
+`Pges.tla` models pges's core protocol and TLC checks it on small bounds. `Relay.tla` models the relay
+(`pges-relay`) on top of a log it takes as given, and a consumer that applies the broker's messages through
+`Dedupe`.
 
 ## What is modelled
 
@@ -54,7 +56,9 @@ TLC_CPUSET=0-3 TLC_WORKERS=4 spec/tlc.sh
 
 The script downloads `tla2tools.jar` 1.7.4, checks its sha256 and runs TLC in a pinned Temurin 21 JRE
 image. It fails unless each configuration ends as expected: `NoVisibilityWait.cfg` must violate `NoGap`,
-and every other configuration must pass. `TLC_TIMEOUT` bounds each run (default 3600 s).
+`RelayVersionOnly.cfg` must violate `NothingAfterDelete`, and every other configuration must pass. A
+`Relay*.cfg` configuration checks `Relay.tla`, the others `Pges.tla`. `TLC_TIMEOUT` bounds each run (default
+3600 s).
 
 ## Configurations and results
 
@@ -110,3 +114,93 @@ mark stored as the head while rows still wait to be replayed, with `NoDuplicateP
   `missing_commit_timeout`, which turns a commit missing too long into `Corrupt`, are not modelled.
   `ReaderSkipsMissing` stands for the reader before the fix, which skipped a row whose commit it could not
   find.
+
+## The relay: `Relay.tla`
+
+`Relay.tla` models `pges-relay` (`relay.rs`, `sink.rs`, `nats.rs`, `kafka.rs`, `dedupe.rs`,
+`consume.rs`) and a consumer. It takes the log as given: entries are committed one at a time, gap-free and
+in position order. That the sequencer and the subscription's reader give a log like that is what
+`Pges.tla` checks.
+
+### What is modelled
+
+- **The log.** A fixed sequence of events of a few streams, versions 1, 2, ... per stream, and a stream
+  deletion as an entry of its own (the tombstone). Once the deletion is committed, `delete_stream` has
+  removed the stream's events, so a later read does not find them. Nothing of a stream follows its deletion.
+- **The relay subscription** (`run`, at least once). Instances compete for the shard's lease and fence. An
+  instance reads a batch after its cursor (any page size), maps each entry to a message (`map::Raw`), and
+  publishes them. Once every message is acknowledged it checkpoints in autocommit, fenced, with the cursor
+  compare-and-set. A failed batch is read again from the cursor, so after a deletion the retry no longer
+  finds the stream's events. Instances crash, and a holder can stall past its lease while another takes the
+  shard: it goes on publishing its old batch, and only its checkpoint is refused.
+- **NATS JetStream** (`NatsSink`). A stream's messages go one at a time, each after the previous one's ack;
+  different streams go concurrently. A failed publish may or may not have been stored, and ends that
+  stream's run; the batch fails once every run has ended.
+- **Kafka** (`KafkaSink`, idempotent and gapless). The broker appends a stream's messages in order. A failure
+  stops the producer: none of the batch's later messages is appended by it. With `LateAppend`, the
+  late-append window: the messages a failed batch or a dead instance had not had acknowledged may still be
+  appended later, in the old producer's order, after the retry's messages, or never.
+- **The consumer.** It reads each stream's messages in broker order and applies one when `Dedupe` says it is
+  not a repeat. `DedupeMode = "version"` keeps the last applied version only: an event applies when its
+  version is above it, and a deletion, which has no version, always applies. `"terminal"` is the fix: once a
+  deletion is applied, nothing of the stream applies again.
+
+### Properties
+
+| Name | Kind | Meaning |
+|---|---|---|
+| `ConsumerNoGap` | invariant | per stream, the consumer applies versions 1, 2, ..., k, each once, in order |
+| `NothingAfterDelete` | invariant | no version of a stream is applied after its deletion was applied |
+| `CheckpointAcked` | invariant | the checkpoint never passes an entry whose message the broker has not stored (an event of a deleted stream excepted) |
+| `BrokerNoGapPerStream` | invariant | the broker never stores a stream's version v + 1 unless it stored v before |
+| `CheckpointMonotonic` | action | the checkpoint never goes back |
+| `EventuallyApplied` | liveness | every log entry is eventually applied, or its stream's deletion is |
+
+`BrokerNoGapPerStream` holds on Kafka with the late-append window too: a late message follows the old
+producer's earlier messages, and the retry starts from a checkpoint whose messages are all stored. What the
+window breaks is the order of a run against the retry's (an older version after a newer one, or after the
+deletion), which `Dedupe` must absorb.
+
+### Configurations and results
+
+| Configuration | Model | Checks | Result (TLC 1.7.4, 4 workers) |
+|---|---|---|---|
+| `Relay.cfg` | NATS, `"terminal"`; a stall, a crash, a failed publish | safety, symmetry | holds; 127.3 M distinct states, 9 min |
+| `RelayKafka.cfg` | Kafka with late append, `"terminal"`; a stall, a failed batch | safety, symmetry | holds; 19.0 M distinct states, 1.5 min |
+| `RelayLiveness.cfg` | as `RelayKafka.cfg` on a shorter log (no second event of `b`) | safety and liveness, weak fairness | holds; 4.9 M distinct states, 8 min |
+| `RelayVersionOnly.cfg` | as `Relay.cfg` with `"version"` | `NothingAfterDelete` | violated, as it must be |
+
+The `RelayVersionOnly.cfg` counterexample is the bug the terminal mark fixes. Instance 1 reads a batch with
+`a` version 1. The deletion of `a` commits. Instance 1 stalls past its lease, and instance 2 takes the shard,
+reads from the checkpoint, no longer finds `a`'s events and publishes only the deletion. Instance 1 resumes
+and publishes `a` version 1. The consumer applies the deletion, then version 1, which is above the last
+version it applied (none): the stream is back. Kafka's late-append window gives the same outcome without a
+stall: a failed batch's message for `a` lands after the retry's deletion.
+
+To check that the model has teeth, mutations were run against `Relay.cfg`. A relay that returns `Ok` from a
+batch whose NATS run failed is rejected with `CheckpointAcked`, and a NATS run that goes on after a failed
+publish with `BrokerNoGapPerStream`. With `"version"` on Kafka with late append and no stall or crash, TLC
+also reports `NothingAfterDelete`, through the late-append path above.
+
+`RelayKafka.cfg` has no crash budget: with a crash on top of a stall, a failed batch and late appends, the
+state space grows past 100 M states before TLC is halfway. Two runs cover the gap: Kafka without late append
+with all three failures (115 M distinct states, 8 min), and Kafka with late append and one crash alone
+(0.2 M distinct states); both hold.
+
+### Simplifications
+
+- One relay subscription with one shard. `map::Raw` maps every entry to one message; a typed mapper that
+  skips an event (`None`) or drops deletions sends a subset, which the model does not cover. The broker's
+  own dedupe (JetStream's `Nats-Msg-Id` window) is not modelled: it only drops repeats, which the consumer
+  must handle anyway.
+- Leases are abstract, as in `Pges.tla`. The checkpoint is one atomic fenced compare-and-set; a refused one
+  stops holding. A lost COMMIT reply and the reread of the stored cursor are left to `Pges.tla`.
+- Batches retry without limit while the failure budget lasts. A fatal error, which stops the subscription,
+  is not modelled apart from a transient one.
+- A NATS publish is one atomic step: stored and acknowledged, stored with the ack lost, or not stored. Its
+  messages for one stream travel on one connection in order, so a timed-out publish does not land after a
+  later one of the same instance.
+- Kafka's partitions are per stream; their sharing between streams and the in-flight request limit are
+  not modelled, as they do not change a stream's order. Every message of a failed batch not yet appended
+  counts as in flight. One retired producer's requests are pending at a time (`late`).
+- The consumer applies one message at a time and keeps its `Dedupe` state across the whole run (no restart).

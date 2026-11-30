@@ -194,7 +194,13 @@ seed. The test prints the seed it used.
 `spec/Pges.tla` models the sequencer, the logical source and subscriptions, with crashes, stalls and
 takeovers. TLC checks that positions are gap-free and follow commit order, and that the log is the WAL's
 commits in order. It also checks that `run_pg` applies each position exactly once, and that a reader never
-passes a commit it did not see. `spec/README.md` lists every property.
+passes a commit it did not see. `spec/Relay.tla` models the relay on top of a given log: instances that
+compete for the shard, publish a batch to NATS or Kafka and checkpoint after every acknowledgement, with
+crashes, failed publishes, a holder that stalls past its lease and Kafka's late appends, and a consumer that
+applies the broker's messages through `Dedupe`. TLC checks that the checkpoint never passes a message the
+broker lacks, that the broker never stores a stream's version without the one before it, and that the
+consumer applies each stream's versions once, in order, and nothing after the stream's deletion.
+`spec/README.md` lists every property.
 
 ```sh
 spec/tlc.sh                 # every configuration
@@ -202,5 +208,6 @@ spec/tlc.sh Pges.cfg        # one
 ```
 
 The script runs TLC in Docker and fails unless each configuration ends as expected.
-`NoVisibilityWait.cfg` must violate `NoGap`, which shows why the sequencer waits for visibility. The spec is
-checked by hand, not in CI.
+`NoVisibilityWait.cfg` must violate `NoGap`, which shows why the sequencer waits for visibility.
+`RelayVersionOnly.cfg` must violate `NothingAfterDelete`, which shows why `Dedupe` treats a deletion as
+final. The spec is checked by hand, not in CI.

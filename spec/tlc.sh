@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Model checks Pges.tla with TLC in Docker, one run per configuration, and checks each run's outcome:
-# every configuration holds except NoVisibilityWait.cfg, which must violate NoGap.
+# Model checks Pges.tla and Relay.tla with TLC in Docker, one run per configuration, and checks each run's
+# outcome: every configuration holds except NoVisibilityWait.cfg, which must violate NoGap, and
+# RelayVersionOnly.cfg, which must violate NothingAfterDelete. A Relay*.cfg configuration checks Relay.tla.
 #
 # Usage: spec/tlc.sh [config.cfg ...]   (default: every configuration)
 # Environment: TLC_WORKERS (default 4), TLC_CPUSET (passed to docker --cpuset-cpus, unset by default),
@@ -29,23 +30,29 @@ fi
 expect() {
     case "$1" in
         NoVisibilityWait.cfg) echo "Invariant NoGap is violated" ;;
+        RelayVersionOnly.cfg) echo "Invariant NothingAfterDelete is violated" ;;
         *) echo "No error has been found" ;;
     esac
 }
 
 if [ $# -eq 0 ]; then
-    set -- Pges.cfg Run.cfg ReaderWaits.cfg Liveness.cfg NoVisibilityWait.cfg
+    set -- Pges.cfg Run.cfg ReaderWaits.cfg Liveness.cfg NoVisibilityWait.cfg \
+        Relay.cfg RelayKafka.cfg RelayLiveness.cfg RelayVersionOnly.cfg
 fi
 
 status=0
 for cfg in "$@"; do
     echo "== $cfg"
+    case "$cfg" in
+        Relay*) module=Relay.tla ;;
+        *) module=Pges.tla ;;
+    esac
     out=$(mktemp)
     # The timeout runs inside the container: killing the docker client would leave the container running.
     docker run --rm ${TLC_CPUSET:+--cpuset-cpus="$TLC_CPUSET"} \
         -v "$spec_dir:/spec:ro" -v "$jar:/tla2tools.jar:ro" -w /tmp "$JRE_IMAGE" \
         timeout "$limit" java -XX:+UseParallelGC -cp /tla2tools.jar tlc2.TLC -workers "$workers" -cleanup \
-        -metadir /tmp/states -config "/spec/$cfg" /spec/Pges.tla >"$out" 2>&1 || true
+        -metadir /tmp/states -config "/spec/$cfg" "/spec/$module" >"$out" 2>&1 || true
     grep -E 'violated|No error|states generated|Finished in|^Error' "$out" || true
     if grep -qF "$(expect "$cfg")" "$out"; then
         echo "ok: $(expect "$cfg")"
