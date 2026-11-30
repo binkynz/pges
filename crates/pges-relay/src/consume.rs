@@ -88,7 +88,9 @@ pub struct Envelope<T> {
 pub enum Body<T> {
     /// An event of the consumer's type.
     Event(T),
-    /// The stream was deleted.
+    /// The stream was deleted. A deletion is terminal for its stream id: ignore every later message of the
+    /// stream, as [`Dedupe::deleted`](crate::dedupe::Dedupe::deleted) does. An event the consumer has not
+    /// seen can still arrive after it, from a relay instance that lost its lease or a late Kafka append.
     Deleted,
     /// An event type or schema version the consumer's type does not know, from a newer publisher.
     Unknown {

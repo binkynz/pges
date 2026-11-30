@@ -21,19 +21,22 @@
 //! order without a gap, and a retry starts again from the checkpoint, so a consumer may see a run of versions
 //! repeated but never a version skipped.
 //!
-//! One window remains: a request the broker appends after the client gave up on it. That happens three
+//! One window remains: a request the broker appends after the client gave up on it. That happens four
 //! ways:
 //!
 //! - the wait for requests in flight ran out;
 //! - the connection broke with the request on the wire;
 //! - a fatal producer's requests in flight were purged. The broker rejects them when the failed message was
 //!   not stored, as their sequence numbers follow it. When it may have been stored (its answer was lost, or
-//!   the broker no longer knew the producer id), the broker can append them.
+//!   the broker no longer knew the producer id), the broker can append them;
+//! - the sink was dropped mid-batch (an aborted task, a shutdown): librdkafka purges the requests in flight
+//!   and waits up to 500 ms for them, blocking the thread that drops the sink.
 //!
 //! Such a request's messages can land after the retry's, so an older version can follow a newer one.
-//! Consumers dedupe on the version, which drops it. With [`tombstones`](KafkaSink::tombstones) on a compacted
-//! topic, such a late message can follow the tombstone and bring a deleted stream back; that use needs Kafka
-//! transactions, which are planned.
+//! Consumers dedupe on the version, which drops it. A late message can also follow the stream's deletion;
+//! only a consumer that treats the deletion as terminal ([`Dedupe::deleted`](crate::dedupe::Dedupe::deleted))
+//! drops it. With [`tombstones`](KafkaSink::tombstones) on a compacted topic, such a late message brings a
+//! deleted stream back into the topic; that use needs Kafka transactions, which are planned.
 
 use std::time::Duration;
 
