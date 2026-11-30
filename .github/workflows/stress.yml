@@ -59,7 +59,10 @@ jobs:
         with:
           toolchain: 1.97.1
       - uses: Swatinem/rust-cache@v2
-      - run: docker pull postgres:18
+      - run: |
+          docker pull postgres:18
+          # The relay crash test in .github/stress/tests.txt starts NATS.
+          docker pull nats:2.12.1-alpine
       - name: Run the stress tests
         env:
           STRESS_PROFILE: ${{ matrix.profile }}
@@ -103,7 +106,10 @@ jobs:
         with:
           toolchain: 1.97.1
       - uses: Swatinem/rust-cache@v2
-      - run: docker pull postgres:18
+      - run: |
+          docker pull postgres:18
+          # The relay crash test in .github/stress/tests.txt starts NATS.
+          docker pull nats:2.12.1-alpine
       - name: Pick the seeds
         id: seeds
         env:

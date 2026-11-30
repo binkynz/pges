@@ -58,7 +58,10 @@ jobs:
         with:
           toolchain: 1.97.1
       - uses: Swatinem/rust-cache@v2
-      # Tests start postgres:18 with wal_level=logical themselves (testcontainers on the runner's Docker).
+      # Tests start postgres:18 with wal_level=logical themselves (testcontainers on the runner's Docker). The
+      # pges-relay and examples tests also start nats:2.12.1-alpine, and pges-relay's Kafka tests start Redpanda
+      # on host port 39092. The runner has what the kafka feature needs to build librdkafka from source: a C
+      # toolchain, make and zlib.
       - run: cargo test --workspace --all-features
       # The examples crate enables optional features (otel among them), and feature unification would
       # turn them on for every crate in a workspace run. Test the library crates on their own defaults too.
@@ -83,6 +86,9 @@ jobs:
   # change needs a minor version bump (0.1 to 0.2). It skips #[doc(hidden)] items (pges_postgres::sql,
   # pges_core::__private, pges_subscribe::__private). Only crates of one release use them: the crates depend
   # on each other with exact versions.
+  #
+  # pges-relay is excluded until its first release: it has no baseline on crates.io. Remove the exclude after
+  # that release.
   semver:
     runs-on: ubuntu-latest
     steps:
@@ -90,6 +96,7 @@ jobs:
       - uses: obi1kenobi/cargo-semver-checks-action@v2
         with:
           feature-group: all-features
+          exclude: pges-relay
 
   # Builds a database with the previous release from crates.io (ci/upgrade), then runs this code on it:
   # migrate, read, append, sequence and subscribe (crates/pges/tests/upgrade.rs). ci/upgrade.sh skips it while
