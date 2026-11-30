@@ -22,6 +22,7 @@ alternatives it was chosen over. The other docs say what pges does; these say wh
 | [0015](0015-retention-horizon-and-writer-limits.md) | Retention drops whole leaves past the writer limits, records a horizon, and limits only rise. |
 | [0016](0016-no-dcb-in-0-2.md) | No DCB in 0.2; it may return as an option script with its own scope. |
 | [0017](0017-trust-boundary-and-bounded-lock-waits.md) | Connected roles are trusted for availability only; lock waits are bounded; functions pin `search_path`. |
+| [0018](0018-relay-at-least-once-handler.md) | The relay is an at-least-once `run` handler with gapless sinks; consumers dedupe by version and treat deletions as terminal. |
 
 ## When to write one
 
