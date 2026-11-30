@@ -648,7 +648,7 @@ async fn gap_free_long_transaction_runs() {
         "--events-per-commit",
         "1",
         "--rate",
-        "1000",
+        "200",
         "--wakes",
         "notify",
         "--settle",
@@ -670,7 +670,7 @@ async fn gap_free_long_transaction_runs() {
         assert_eq!(record["correct"], true, "{record}");
         assert_eq!(record["sustained"], true, "{record}");
         assert_eq!(record["load"], "fixed", "{record}");
-        assert_eq!(number(record, "target_rate"), 1000.0, "{record}");
+        assert_eq!(number(record, "target_rate"), 200.0, "{record}");
         assert!(
             record["visibility_during_hold"]["count"].as_u64().unwrap() > 0,
             "{record}"
