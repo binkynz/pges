@@ -219,6 +219,6 @@ subscription's behavior, tested in `pges-subscribe`.
 
 ## Testing
 
-`pges_relay::memory::MemorySink` keeps messages in memory, so a handler and a mapper can be tested without a
-broker. The broker tests of the crate start a NATS container and a Redpanda container;
+A handler and a mapper can be tested without a broker through a `Sink` that records its messages; the crate's
+own tests use `crates/pges-relay/tests/common/memory.rs`. The broker tests of the crate start a NATS container and a Redpanda container;
 [testing.md](testing.md#faults) has the detail.

@@ -364,7 +364,7 @@ crates/
                      in-process, poll and LISTEN/NOTIFY wakers
   pges-relay/        relay: Relay (a subscription Handler), Raw and Typed mappers, the wire contract, KafkaSink
                      (feature kafka; builds librdkafka) and NatsSink (feature nats), consume::decode and
-                     Dedupe for consumers, MemorySink for tests
+                     Dedupe for consumers
   pges-watch-proto/  gRPC watch service pges.watch.v1: proto file, checked-in prost/tonic code (client, server
                      features); not re-exported by the facade
   pges-testing/      PostgreSQL 18 for tests, template databases, fixtures, fault-injection proxy, a

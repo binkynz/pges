@@ -3,6 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod common;
+
 use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -11,9 +13,10 @@ use serde::{Deserialize, Serialize};
 use sqlx::Executor;
 use uuid::Uuid;
 
+use common::memory;
 use pges_core::{category, commit, event, metadata, position, stream, version};
 use pges_postgres::{admin, store};
-use pges_relay::{map, memory, relay, sink, wire};
+use pges_relay::{map, relay, sink, wire};
 use pges_subscribe::{
     batch,
     handler::{Handler, HandlerError},
