@@ -10,6 +10,8 @@ use pges_core::{category, commit, event, metadata, position, stream, version};
 use pges_relay::{map, message};
 use pges_subscribe::{batch, handler};
 
+use map::Mapper as _;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, pges_derive::Event)]
 #[event(category = "orders")]
 enum OrderEvent {
@@ -46,7 +48,11 @@ const PAYMENTS: category::CategoryName = pges_core::category!("payments");
 
 /// 2023-11-14T22:13:20.123Z.
 fn commit_at_known_time() -> commit::CommitId {
-    let ts = Timestamp::from_unix(NoContext, 1_700_000_000, 123_000_000);
+    commit_at(1_700_000_000, 123)
+}
+
+fn commit_at(seconds: u64, millis: u32) -> commit::CommitId {
+    let ts = Timestamp::from_unix(NoContext, seconds, millis * 1_000_000);
     commit::CommitId::from_uuid(Uuid::new_v7(ts)).unwrap()
 }
 
@@ -128,14 +134,6 @@ fn deleted(
     })
 }
 
-/// Calls [`map::Mapper::map`], which [`map::Typed`]'s builder method of the same name shadows.
-fn run(
-    mapper: &mut impl map::Mapper,
-    batch: &batch::Batch,
-) -> Result<Vec<message::OutboundMessage>, map::MapError> {
-    mapper.map(batch)
-}
-
 fn header<'m>(message: &'m message::OutboundMessage, name: &str) -> Option<&'m str> {
     message
         .headers
@@ -179,7 +177,7 @@ fn raw_forwards_bytes_and_headers() {
     .event_with(commit_id, meta);
     let batch = batch::Batch::for_tests(vec![record], event::OnUnknown::Fail);
 
-    let messages = run(&mut map::Raw::new(), &batch).unwrap();
+    let messages = map::Raw::new().messages(&batch).unwrap();
 
     assert_eq!(messages.len(), 1);
     let message = &messages[0];
@@ -205,11 +203,10 @@ fn raw_forwards_bytes_and_headers() {
     ];
     assert_eq!(message.headers, expected);
 
-    let custom = run(
-        &mut map::Raw::new().content_type("application/x-protobuf"),
-        &batch,
-    )
-    .unwrap();
+    let custom = map::Raw::new()
+        .content_type("application/x-protobuf")
+        .messages(&batch)
+        .unwrap();
     assert_eq!(
         header(&custom[0], "content-type"),
         Some("application/x-protobuf")
@@ -223,7 +220,7 @@ fn raw_omits_absent_metadata_headers() {
         event::OnUnknown::Fail,
     );
 
-    let messages = run(&mut map::Raw::new(), &batch).unwrap();
+    let messages = map::Raw::new().messages(&batch).unwrap();
 
     assert_eq!(header(&messages[0], "pges-correlation"), None);
     assert_eq!(header(&messages[0], "pges-causation"), None);
@@ -251,7 +248,7 @@ fn typed_maps_and_skips_none() {
         .map::<OrderEvent, PublicOrder>(order_mapping)
         .content_type("application/vnd.orders+json");
 
-    let messages = run(&mut mapper, &batch).unwrap();
+    let messages = mapper.messages(&batch).unwrap();
 
     assert_eq!(messages.len(), 1);
     let message = &messages[0];
@@ -288,7 +285,7 @@ fn typed_covers_two_categories_in_position_order() {
         .map::<InvoiceEvent, PublicInvoice>(invoice_mapping)
         .map::<OrderEvent, PublicOrder>(order_mapping);
 
-    let messages = run(&mut mapper, &batch).unwrap();
+    let messages = mapper.messages(&batch).unwrap();
 
     let seen: Vec<(u64, &str, String)> = messages
         .iter()
@@ -326,7 +323,7 @@ fn unmapped_category_is_fatal() {
     );
     let mut mapper = map::Typed::new().map::<OrderEvent, PublicOrder>(order_mapping);
 
-    let error = run(&mut mapper, &batch).unwrap_err();
+    let error = mapper.messages(&batch).unwrap_err();
 
     assert!(matches!(error, map::MapError::Unmapped(category) if category == PAYMENTS));
     assert!(error.to_string().contains("payments"), "{error}");
@@ -360,7 +357,7 @@ fn raw_for_unmapped_forwards_the_rest() {
         .map::<OrderEvent, PublicOrder>(order_mapping)
         .raw_for_unmapped();
 
-    let messages = run(&mut mapper, &batch).unwrap();
+    let messages = mapper.messages(&batch).unwrap();
 
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].category.as_str(), "public_orders");
@@ -383,12 +380,11 @@ fn deletion_becomes_tombstone_message() {
         event::OnUnknown::Fail,
     );
 
-    let raw = run(&mut map::Raw::new(), &batch).unwrap();
-    let typed = run(
-        &mut map::Typed::new().map::<OrderEvent, PublicOrder>(order_mapping),
-        &batch,
-    )
-    .unwrap();
+    let raw = map::Raw::new().messages(&batch).unwrap();
+    let typed = map::Typed::new()
+        .map::<OrderEvent, PublicOrder>(order_mapping)
+        .messages(&batch)
+        .unwrap();
 
     for (messages, category) in [(&raw, "orders"), (&typed, "public_orders")] {
         assert_eq!(messages.len(), 2);
@@ -410,7 +406,7 @@ fn deletion_becomes_tombstone_message() {
 }
 
 #[test]
-fn forward_deletions_false_drops_them() {
+fn drop_deletions_drops_them() {
     let stream_id = stream::StreamId::new_v7();
     let batch = batch::Batch::for_tests(
         vec![
@@ -421,9 +417,9 @@ fn forward_deletions_false_drops_them() {
     );
     let mut mapper = map::Typed::new()
         .map::<OrderEvent, PublicOrder>(order_mapping)
-        .forward_deletions(false);
+        .drop_deletions();
 
-    let messages = run(&mut mapper, &batch).unwrap();
+    let messages = mapper.messages(&batch).unwrap();
 
     assert_eq!(messages.len(), 1);
     assert!(matches!(messages[0].kind, message::Kind::Event));
@@ -444,12 +440,11 @@ fn unrecognised_system_events_are_skipped() {
         event::OnUnknown::Fail,
     );
 
-    assert_eq!(run(&mut map::Raw::new(), &batch).unwrap().len(), 1);
-    let typed = run(
-        &mut map::Typed::new().map::<OrderEvent, PublicOrder>(order_mapping),
-        &batch,
-    )
-    .unwrap();
+    assert_eq!(map::Raw::new().messages(&batch).unwrap().len(), 1);
+    let typed = map::Typed::new()
+        .map::<OrderEvent, PublicOrder>(order_mapping)
+        .messages(&batch)
+        .unwrap();
     assert_eq!(typed.len(), 1);
 }
 
@@ -473,19 +468,15 @@ fn unknown_type_follows_on_unknown() {
     };
     let mut mapper = map::Typed::new().map::<OrderEvent, PublicOrder>(order_mapping);
 
-    let skipped = run(
-        &mut mapper,
-        &batch::Batch::for_tests(records(), event::OnUnknown::Skip),
-    )
-    .unwrap();
+    let skipped = mapper
+        .messages(&batch::Batch::for_tests(records(), event::OnUnknown::Skip))
+        .unwrap();
     assert_eq!(skipped.len(), 1);
     assert_eq!(skipped[0].position.get(), 2);
 
-    let error = run(
-        &mut mapper,
-        &batch::Batch::for_tests(records(), event::OnUnknown::Fail),
-    )
-    .unwrap_err();
+    let error = mapper
+        .messages(&batch::Batch::for_tests(records(), event::OnUnknown::Fail))
+        .unwrap_err();
     assert!(
         matches!(
             &error,
@@ -504,7 +495,7 @@ fn undecodable_data_is_a_decode_error() {
     );
     let mut mapper = map::Typed::new().map::<OrderEvent, PublicOrder>(order_mapping);
 
-    let error = run(&mut mapper, &batch).unwrap_err();
+    let error = mapper.messages(&batch).unwrap_err();
 
     assert!(
         matches!(
@@ -513,4 +504,35 @@ fn undecodable_data_is_a_decode_error() {
         ),
         "{error:?}"
     );
+}
+
+#[test]
+fn recorded_at_is_fixed_width_utc_with_milliseconds() {
+    let cases = [
+        (1_700_000_000, 0, "2023-11-14T22:13:20.000Z"),
+        (1_700_000_000, 500, "2023-11-14T22:13:20.500Z"),
+        (1_709_164_800, 7, "2024-02-29T00:00:00.007Z"),
+        (0, 1, "1970-01-01T00:00:00.001Z"),
+    ];
+    for (seconds, millis, expected) in cases {
+        let record = Raw {
+            position: 1,
+            stream: stream::StreamId::new_v7(),
+            category: ORDERS,
+            version: 1,
+            type_name: "order.placed",
+            schema_version: 1,
+            data: b"{}",
+        }
+        .event_with(commit_at(seconds, millis), metadata::Metadata::default());
+        let batch = batch::Batch::for_tests(vec![record], event::OnUnknown::Fail);
+
+        let messages = map::Raw::new().messages(&batch).unwrap();
+
+        assert_eq!(
+            header(&messages[0], "pges-recorded-at"),
+            Some(expected),
+            "{seconds}.{millis}"
+        );
+    }
 }
