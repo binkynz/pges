@@ -211,6 +211,7 @@ in the same process.
 | [`pges-postgres`](crates/pges-postgres) | `Store`: appends, reads, aggregate loads, snapshots, commands, units of work; migrations; `Admin`. |
 | [`pges-sequencer`](crates/pges-sequencer) | The sequencer, with the logical and outbox sources, as a library and a binary. |
 | [`pges-subscribe`](crates/pges-subscribe) | Subscriptions: `run_pg` (exactly once) and `run` (at least once); wakers; replica reads; backfills. |
+| [`pges-relay`](crates/pges-relay) | Publishes log events to Kafka or NATS JetStream as an at-least-once subscription handler; typed mapping; consumer decode and dedupe. |
 | [`pges-watch-proto`](crates/pges-watch-proto) | The sequencer's gRPC watch service, `pges.watch.v1`: the proto file and generated code. |
 | [`pges-replication`](crates/pges-replication) | A minimal logical replication client, used by the logical source. |
 | [`pges-testing`](crates/pges-testing) | PostgreSQL 18 for tests, template databases, fixtures, a fault-injection proxy. |
@@ -234,6 +235,9 @@ in the same process.
 | `watch-grpc-tls` | | the gRPC watch server over TLS, through rustls (turns on `watch-grpc`) |
 | `replication` | | `pges::replication`, the replication client |
 | `tls` | | TLS for replication connections, through rustls (turns on `replication`) |
+| `relay` | | `pges::relay`: the relay, mappers, consumer decode and dedupe, without a sink (turns on `subscribe`) |
+| `relay-kafka` | | `pges::relay::kafka::KafkaSink` (turns on `relay`; builds librdkafka from source) |
+| `relay-nats` | | `pges::relay::nats::NatsSink`, for JetStream (turns on `relay`) |
 | `otel` | | appends without a trace record the current `tracing` span's W3C trace context; delivered events give it back as an OpenTelemetry parent context |
 
 `pges::core` and `pges::postgres` are always there.

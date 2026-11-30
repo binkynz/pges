@@ -41,7 +41,8 @@ README, which is outside every published package.
 `cargo test` also runs every example in `examples/examples/`: `examples/tests/run.rs` includes each one as a
 module and calls its `run()`. Each example makes its own database, on `PGES_TEST_DATABASE_URL`, else on
 `DATABASE_URL`, else on the server `pges-testing` picks. `run()` drops the database and its slots, even when
-the example fails.
+the example fails. The `outbox` example also needs a NATS server with JetStream: `NATS_URL` names one, or else
+it starts the `pges-test-nats` container (see Faults, Brokers).
 
 ## Isolation
 
@@ -144,13 +145,16 @@ as above.
 - `msrv`: `cargo check` of the workspace on Rust 1.94.
 - `deny`: `cargo deny check`.
 - `semver`: `cargo-semver-checks` against each crate's newest release. A breaking change fails it unless
-  the workspace version has the next minor version.
+  the workspace version has the next minor version. It skips `pges-relay` until the crate's first release,
+  as crates.io has no baseline for it.
 - `upgrade`: builds a database with the previous release from crates.io, then runs
   `crates/pges/tests/upgrade.rs` on it. The test migrates, reads, appends, and resumes the sequencer and a
   subscription. `ci/upgrade.sh` refuses a pin older than 0.2.0, since 0.1.x has no upgrade path.
 
 `lint` and `test` use Rust 1.97.1, the toolchain of the compile-fail snapshots. The tests start their own
-PostgreSQL container, because GitHub service containers cannot set `wal_level = logical`.
+PostgreSQL container, because GitHub service containers cannot set `wal_level = logical`. The relay's tests
+also start NATS and Redpanda containers on the runner's Docker, and its `kafka` feature builds librdkafka
+from source with the runner's C toolchain.
 `.github/workflows/release.yml` runs CI on the tagged commit and publishes only when it passes.
 
 ## Stress and nightly runs
