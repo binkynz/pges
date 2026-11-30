@@ -252,7 +252,13 @@ Run them (`docs/testing.md` has the detail):
 cargo test                       # uses ./.pg if pg-up is running, otherwise Docker (Testcontainers)
 PGES_TEST_BACKEND=docker cargo test
 nix develop -c pg-up             # optional local PostgreSQL 18
+cargo test -p pges-relay --all-features   # also starts the broker containers below
 ```
+
+The relay's broker tests (`pges-relay`, features `nats` and `kafka`) start two reused Docker containers, named
+`pges-test-nats` (`nats:2.12.1-alpine` with JetStream) and `pges-test-redpanda` (Redpanda, fixed host port
+39092). `PGES_TEST_CPUSET` pins them to CPUs. Remove them with `docker rm -f pges-test-nats pges-test-redpanda`.
+The `outbox` example and the `pges-relay` crash test use the NATS one.
 
 Before opening a pull request, run what CI runs: `cargo fmt --all --check`, `bash ci/literals.sh`,
 `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features`,
@@ -338,7 +344,7 @@ Use plain words and the active voice. Don't name companies or private projects a
 ```text
 crates/
   pges/              facade; re-exports the crates below as modules (pges::core, ::derive, ::postgres,
-                     ::subscribe, ::sequencer, ::replication), and the derive as pges::Event
+                     ::subscribe, ::sequencer, ::replication, ::relay), and the derive as pges::Event
   pges-core/         ids, versions, positions, checked values (StoreName, Interval, NonEmpty, EventCount)
                      and their literal macros, Event, Aggregate, codecs, frame format, commit metadata
                      (follow-ups, W3C trace context; otel feature); no IO
@@ -356,6 +362,9 @@ crates/
   pges-subscribe/    subscriptions (listed categories or the whole store, sharded or not), run_pg
                      checkpoints, merge cut, replica reads, backfills, Waker trait, gRPC (optional TLS),
                      in-process, poll and LISTEN/NOTIFY wakers
+  pges-relay/        relay: Relay (a subscription Handler), Raw and Typed mappers, the wire contract, KafkaSink
+                     (feature kafka; builds librdkafka) and NatsSink (feature nats), consume::decode and
+                     Dedupe for consumers, MemorySink for tests
   pges-watch-proto/  gRPC watch service pges.watch.v1: proto file, checked-in prost/tonic code (client, server
                      features); not re-exported by the facade
   pges-testing/      PostgreSQL 18 for tests, template databases, fixtures, fault-injection proxy, a
@@ -370,9 +379,8 @@ bench/               pges-bench (publish = false): benchmarks (see bench/README.
                      sync-replica|failover|scale|server|report>); bench/run.sh runs them all for
                      docs/benchmarks.md;
                      tests/smoke.rs runs each for about a second under cargo test
-docs/                concepts, operations, schema, testing, benchmarks, decisions/ (ADRs)
+docs/                concepts, operations, relay, schema, testing, benchmarks, decisions/ (ADRs)
 README.md            workspace README; each crate also has one
 ```
 
-Forwarding to brokers (a relay crate) is not built; it is tracked in
-[issue #91](https://github.com/binkynz/pges/issues/91).
+The relay is `pges-relay`; `docs/relay.md` is its contract, and every guarantee there names its test.

@@ -140,6 +140,15 @@ from a streaming replica, waiting until the replica has caught up with the batch
 `Start` sets where a new subscription begins: the beginning, now, a position, or `Start::Retained`. The
 `pges_subscribe` docs on [docs.rs](https://docs.rs/pges-subscribe) have the rest.
 
+## Relay
+
+A **relay** publishes a store's events to a message broker, Kafka or NATS JetStream, so services outside the
+database can follow them. It is a `run` subscription whose handler maps each batch to messages, publishes
+them and returns after the broker acknowledged every one. Delivery is at least once, per stream in order, and
+a consumer that dedupes on the stream's version applies each event once. Write your tables and your events in
+one unit of work, and the relay carries the events out: the transactional outbox. [relay.md](relay.md) has the
+wire contract, the guarantees and the broker setup.
+
 ## Projections
 
 A **projection** is a subscription that writes a **read model**, such as a table to query. Change a read
