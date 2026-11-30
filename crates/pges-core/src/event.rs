@@ -1,6 +1,6 @@
 //! The `Event` trait and decoding outcomes.
 
-use std::{fmt, num::NonZeroU16};
+use std::{borrow::Cow, fmt, num::NonZeroU16};
 
 use crate::category;
 
@@ -47,6 +47,10 @@ pub trait Event: Sized + Send + Sync + 'static {
 
     /// Every type name this enum can encode or decode.
     const TYPES: &'static [&'static str];
+
+    /// The media type of [`Event::encode`]'s output. JSON unless the codec says otherwise;
+    /// `#[derive(Event)]` sets it from the enum's codec.
+    const CONTENT_TYPE: ContentType = ContentType::JSON;
 
     /// Checks [`Event::TYPES`] where a crate forces it. Not part of the API; never override it.
     #[doc(hidden)]
@@ -108,6 +112,246 @@ impl fmt::Display for SchemaVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
+}
+
+/// A media type ([RFC 2046](https://www.rfc-editor.org/rfc/rfc2046)): the format of an event's encoded data,
+/// such as `application/json`.
+///
+/// The value is `type/subtype`, each a restricted name of [RFC 6838, section
+/// 4.2](https://www.rfc-editor.org/rfc/rfc6838#section-4.2) (a letter or digit, then up to 126 of letters,
+/// digits and ``!#$&-^_.+``), followed by any number of `; name=value` parameters, where the value is a token
+/// or a quoted string. Only visible ASCII and spaces are allowed, so it is a valid header value on every
+/// broker. Write a literal with [`content_type!`](crate::content_type!), which checks it at compile time; parse
+/// one read at run time with [`ContentType::parse`].
+///
+/// ```
+/// use pges_core::event;
+///
+/// const PROTOBUF: event::ContentType = pges_core::content_type!("application/x-protobuf");
+/// let configured = event::ContentType::parse("application/json; charset=utf-8")?;
+///
+/// assert_eq!(PROTOBUF.as_str(), "application/x-protobuf");
+/// assert_eq!(configured.as_str(), "application/json; charset=utf-8");
+/// assert!(event::ContentType::parse("json").is_err());
+/// # Ok::<(), event::ContentTypeError>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ContentType(Cow<'static, str>);
+
+impl ContentType {
+    /// `application/json`, what the `json` codec writes.
+    pub const JSON: Self = Self(Cow::Borrowed("application/json"));
+
+    /// The longest media type accepted, in bytes.
+    pub const MAX_LEN: usize = 255;
+
+    /// Validates a static media type. It is a `const fn`; for a literal,
+    /// [`content_type!`](crate::content_type!) turns an invalid one into a compile error instead.
+    pub const fn new(media_type: &'static str) -> Result<Self, ContentTypeError> {
+        match validate_content_type(media_type.as_bytes()) {
+            Ok(()) => Ok(Self(Cow::Borrowed(media_type))),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) const fn borrowed(media_type: &'static str) -> Self {
+        Self(Cow::Borrowed(media_type))
+    }
+
+    /// Validates a media type read at run time, such as from configuration.
+    pub fn parse(media_type: impl Into<String>) -> Result<Self, ContentTypeError> {
+        let media_type = media_type.into();
+        validate_content_type(media_type.as_bytes())?;
+
+        Ok(Self(Cow::Owned(media_type)))
+    }
+
+    /// The media type as written.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ContentType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for ContentType {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for ContentType {
+    type Err = ContentTypeError;
+
+    fn from_str(media_type: &str) -> Result<Self, Self::Err> {
+        Self::parse(media_type)
+    }
+}
+
+/// Why a string is not a [`ContentType`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ContentTypeError {
+    /// The string is empty.
+    #[error("a content type cannot be empty")]
+    Empty,
+    /// The string is longer than [`ContentType::MAX_LEN`] bytes.
+    #[error("a content type is at most 255 bytes")]
+    TooLong,
+    /// The string is not `type/subtype` with optional `; name=value` parameters.
+    #[error(
+        "a content type is type/subtype with optional ; name=value parameters, in visible ASCII"
+    )]
+    Malformed,
+}
+
+/// A [`ContentType`] from a literal, checked at compile time.
+///
+/// ```
+/// const AVRO: pges_core::event::ContentType = pges_core::content_type!("application/avro");
+/// ```
+///
+/// ```compile_fail
+/// let invalid = pges_core::content_type!("avro");
+/// ```
+#[macro_export]
+macro_rules! content_type {
+    ($media_type:expr $(,)?) => {{
+        const MEDIA_TYPE: $crate::event::ContentType = $crate::__private::content_type($media_type);
+
+        MEDIA_TYPE
+    }};
+}
+
+/// The longest type or subtype of a media type (RFC 6838, section 4.2).
+const MAX_RESTRICTED_NAME: usize = 127;
+
+pub(crate) const fn validate_content_type(bytes: &[u8]) -> Result<(), ContentTypeError> {
+    if bytes.is_empty() {
+        return Err(ContentTypeError::Empty);
+    }
+    if bytes.len() > ContentType::MAX_LEN {
+        return Err(ContentTypeError::TooLong);
+    }
+
+    let Some(at) = restricted_name(bytes, 0) else {
+        return Err(ContentTypeError::Malformed);
+    };
+    if at >= bytes.len() || bytes[at] != b'/' {
+        return Err(ContentTypeError::Malformed);
+    }
+    let Some(mut at) = restricted_name(bytes, at + 1) else {
+        return Err(ContentTypeError::Malformed);
+    };
+    loop {
+        at = spaces(bytes, at);
+        if at == bytes.len() {
+            return Ok(());
+        }
+        if bytes[at] != b';' {
+            return Err(ContentTypeError::Malformed);
+        }
+        at = spaces(bytes, at + 1);
+        let Some(name_end) = token(bytes, at) else {
+            return Err(ContentTypeError::Malformed);
+        };
+        if name_end >= bytes.len() || bytes[name_end] != b'=' {
+            return Err(ContentTypeError::Malformed);
+        }
+        let value = name_end + 1;
+        let end = if value < bytes.len() && bytes[value] == b'"' {
+            quoted_string(bytes, value + 1)
+        } else {
+            token(bytes, value)
+        };
+        let Some(end) = end else {
+            return Err(ContentTypeError::Malformed);
+        };
+        at = end;
+    }
+}
+
+/// The end of the restricted name starting at `at`, if one does.
+const fn restricted_name(bytes: &[u8], at: usize) -> Option<usize> {
+    if at >= bytes.len() || !bytes[at].is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut end = at + 1;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_alphanumeric()
+            || matches!(
+                bytes[end],
+                b'!' | b'#' | b'$' | b'&' | b'-' | b'^' | b'_' | b'.' | b'+'
+            ))
+    {
+        end += 1;
+    }
+
+    if end - at > MAX_RESTRICTED_NAME {
+        None
+    } else {
+        Some(end)
+    }
+}
+
+/// The end of the RFC 9110 token starting at `at`, if one does.
+const fn token(bytes: &[u8], at: usize) -> Option<usize> {
+    let mut end = at;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_alphanumeric()
+            || matches!(
+                bytes[end],
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            ))
+    {
+        end += 1;
+    }
+
+    if end == at { None } else { Some(end) }
+}
+
+/// The end of the quoted string whose content starts at `at`, after its closing quote. Only visible ASCII
+/// and spaces, with `\` escaping one of them.
+const fn quoted_string(bytes: &[u8], mut at: usize) -> Option<usize> {
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => return Some(at + 1),
+            b'\\' if at + 1 < bytes.len() && is_visible_or_space(bytes[at + 1]) => at += 2,
+            byte if is_visible_or_space(byte) && byte != b'\\' => at += 1,
+            _ => return None,
+        }
+    }
+
+    None
+}
+
+const fn is_visible_or_space(byte: u8) -> bool {
+    byte == b' ' || byte.is_ascii_graphic()
+}
+
+const fn spaces(bytes: &[u8], mut at: usize) -> usize {
+    while at < bytes.len() && bytes[at] == b' ' {
+        at += 1;
+    }
+
+    at
 }
 
 /// The result of decoding stored event data.
@@ -173,4 +417,71 @@ pub enum CodecError {
         /// The codec's or upcaster's error.
         source: BoxError,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_types() {
+        let valid = [
+            "application/json",
+            "application/vnd.orders+json",
+            "text/plain; charset=utf-8",
+            "text/plain;charset=UTF-8",
+            "application/x-protobuf; proto=shop.Order; encoding=\"a \\\"b\\\" c\"",
+            "a/b",
+        ];
+        for media_type in valid {
+            assert_eq!(
+                ContentType::parse(media_type).map(|parsed| parsed.to_string()),
+                Ok(media_type.to_owned()),
+                "{media_type}"
+            );
+        }
+
+        let malformed = [
+            "json",
+            "/json",
+            "application/",
+            "application/json;",
+            "application/json; charset",
+            "application/json; charset=",
+            "application/json; charset=\"utf-8",
+            "application/json charset=utf-8",
+            "application /json",
+            "application/json\t; a=b",
+            "application/js\u{f6}n",
+            "application/json\r\n",
+            ".application/json",
+        ];
+        for media_type in malformed {
+            assert_eq!(
+                ContentType::parse(media_type),
+                Err(ContentTypeError::Malformed),
+                "{media_type:?}"
+            );
+        }
+        assert_eq!(ContentType::parse(""), Err(ContentTypeError::Empty));
+        let long = format!("a/{}", "b".repeat(ContentType::MAX_LEN));
+        assert_eq!(ContentType::parse(long), Err(ContentTypeError::TooLong));
+        let long_subtype = format!("a/{}", "b".repeat(MAX_RESTRICTED_NAME + 1));
+        assert_eq!(
+            ContentType::parse(long_subtype),
+            Err(ContentTypeError::Malformed)
+        );
+    }
+
+    #[test]
+    fn content_type_constants() {
+        const JSON: ContentType = crate::content_type!("application/json");
+
+        assert_eq!(JSON, ContentType::JSON);
+        assert_eq!(
+            ContentType::new("text/plain").unwrap().as_str(),
+            "text/plain"
+        );
+        assert_eq!("a/b".parse::<ContentType>().unwrap().as_ref(), "a/b");
+    }
 }
