@@ -13,9 +13,9 @@ use pges_core::{stream, version};
 /// [`applied`](Self::applied) once the handling is durable.
 ///
 /// A deletion ([`Body::Deleted`](crate::consume::Body::Deleted)) is terminal for its stream. A stream id is
-/// never reused, but an event the consumer has not seen can still arrive after the deletion: a fenced relay
-/// instance finishing its batch, or a Kafka request the broker appended late. Its version is above the last
-/// applied one, so the version alone would apply it and bring the deleted stream back. Call
+/// never reused. Still, an event the consumer has not seen can arrive after the deletion. It comes from a
+/// fenced relay instance finishing its batch, or from a Kafka request the broker appended late. Its version
+/// is above the last applied one, so the version alone would apply it and bring the deleted stream back. Call
 /// [`deleted`](Self::deleted) once the deletion is handled; [`should_apply`](Self::should_apply) is `false`
 /// for every version of the stream from then on.
 ///

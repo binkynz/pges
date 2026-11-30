@@ -71,6 +71,9 @@ Header values are strings. `crates/pges-relay/src/wire.rs` defines them.
 | `pges-correlation`, `pges-causation` | the commit's correlation and causation ids, when it has them (events only) |
 | `traceparent` | the W3C trace context the commit was appended in, when it carried one (events only) |
 
+A custom mapper may add headers of its own. Their names are visible ASCII without `:`, as NATS requires;
+a sink refuses a batch with any other name as fatal and sends none of it (`wire::is_valid_header_name`).
+
 A deletion message has an empty payload. A Kafka sink can send a tombstone, a null value, instead
 ([Kafka](#kafka)).
 
@@ -162,6 +165,7 @@ the stream refuses as too large, are fatal.
 | `ensure_stream` rejects a missing stream, a short duplicate window and subjects the stream does not capture. | `crates/pges-relay/tests/nats.rs`, `ensure_stream_rejects_short_window`, `ensure_stream_rejects_uncaptured_subjects` |
 | A missing stream is transient; an invalid subject and an oversized message are fatal. | `crates/pges-relay/tests/nats.rs`, `nats_missing_stream_is_transient`, `nats_invalid_subject_is_fatal`, `nats_oversized_messages_are_fatal` |
 | A missing Kafka topic and an oversized message are fatal. | `crates/pges-relay/tests/kafka.rs`, `kafka_unknown_topic_is_fatal`, `kafka_oversized_message_is_fatal` |
+| A header name NATS cannot send fails the batch as fatal on both sinks, and nothing of it is sent. | `crates/pges-relay/tests/nats.rs`, `nats_invalid_header_names_are_fatal_and_send_nothing`; `crates/pges-relay/tests/kafka.rs`, `kafka_invalid_header_names_are_fatal_and_send_nothing`; `crates/pges-relay/src/wire.rs`, `tests::header_names` |
 | A custom topic or subject replaces the prefix rule. | `crates/pges-relay/tests/kafka.rs`, `kafka_topic_closure_overrides_prefix`; `crates/pges-relay/tests/nats.rs`, `nats_subject_closure_overrides_prefix` |
 
 ## Kafka
@@ -185,11 +189,14 @@ most five requests in flight per connection, the most an idempotent producer can
   takes up to twice `delivery_timeout` plus `request.timeout.ms`, 150 s with the defaults. Size the
   subscription's retry delays and any alert on a slow batch for that.
 - **The late-append window.** A request the broker appends after the client gave up on it can land after the
-  retry's messages, so an older version can follow a newer one. That happens when the wait for requests in
-  flight ran out, when the connection broke with the request on the wire, when a fatal producer's requests
-  were purged and the broker may have stored the one that failed, and when the sink was dropped mid-batch.
-  Consumers that dedupe on the version drop such a message, unless it follows the stream's deletion: then only
-  treating the deletion as terminal drops it ([Guarantees](#guarantees)).
+  retry's messages, so an older version can follow a newer one. That happens in four cases:
+  - the wait for requests in flight ran out;
+  - the connection broke with the request on the wire;
+  - a fatal producer's requests were purged, and the broker may have stored the one that failed;
+  - the sink was dropped mid-batch.
+
+  Consumers that dedupe on the version drop such a message. A message that follows the stream's deletion is
+  dropped only by treating the deletion as terminal ([Guarantees](#guarantees)).
 - **Dropping the sink.** Dropping a `KafkaSink`, as when the relay's task is aborted or the process shuts down
   mid-batch, purges its requests in flight and waits up to 500 ms for them. That blocks the async worker
   thread for that long.
@@ -225,6 +232,6 @@ subscription's behavior, tested in `pges-subscribe`.
 
 ## Testing
 
-A handler and a mapper can be tested without a broker through a `Sink` that records its messages; the crate's
-own tests use `crates/pges-relay/tests/common/memory.rs`. The broker tests of the crate start a NATS container and a Redpanda container;
-[testing.md](testing.md#faults) has the detail.
+A handler and a mapper can be tested without a broker through a `Sink` that records its messages. The
+crate's own tests use `crates/pges-relay/tests/common/memory.rs`. The broker tests of the crate start a NATS
+container and a Redpanda container; [testing.md](testing.md#faults) has the detail.
