@@ -116,7 +116,7 @@ impl Batch {
     ///
     /// # Panics
     ///
-    /// When `records` is empty, or not in increasing position order.
+    /// When `records` is empty; in a debug build, also when they are not in increasing position order.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     #[allow(clippy::expect_used, reason = "test seam; documented panic")]
