@@ -295,8 +295,9 @@ declare -A full=(
 	[read]="read --events 1000000 --duration 30s"
 	[partitions]="partitions --duration 30s"
 	[wake]="wake --subscriptions 1,100 --duration 30s"
-	[gap-free]="gap-free --writers 1,4,16,64 --events-per-commit 1,10 --duration 15s --warmup 3s"
-	[gap-free-long]="gap-free --writers 16 --events-per-commit 1 --duration 15s --warmup 3s --long-transaction 5s"
+	[gap-free]="gap-free --writers 1,4,16,64 --events-per-commit 1,10 --duration 10s --warmup 2s --repeats 3"
+	[gap-free-paced]="gap-free --writers 16 --events-per-commit 1 --rate 1000,5000,20000 --duration 10s --warmup 2s --repeats 3"
+	[gap-free-long]="gap-free --writers 16 --events-per-commit 1 --rate 5000 --duration 15s --warmup 2s --long-transaction 5s --repeats 3"
 	[command]="command --concurrency 1,4,16,64 --streams 1000 --length 200 --duration 10s --warmup 2s"
 	[run-pg]="run-pg --events 1000000 --batch-sizes 16,256,1024 --shards 4 --lag-batch-size 256 --rate 2000 --concurrency 16 --duration 30s --warmup 5s --streams 10000"
 	[retention-load]="retention-load --days 30 --events 1000000 --runs 5 --rate 1000 --load-rate 500 --concurrency 8 --streams 10000 --load-streams 100 --length 20 --duration 30s --warmup 5s"
@@ -317,8 +318,9 @@ declare -A tiny=(
 	[read]="read --events 2000 --lengths 10,100 --load-streams 3 --duration 500ms --warmup 200ms"
 	[partitions]="partitions --leaves 3,10 --events 2000 --streams 50 --readers 2 --duration 500ms"
 	[wake]="wake --subscriptions 2 --rate 200 --concurrency 4 --duration 1s --warmup 200ms"
-	[gap-free]="gap-free --writers 2 --events-per-commit 1,5 --duration 500ms --warmup 100ms --streams 100"
-	[gap-free-long]="gap-free --writers 2 --events-per-commit 1 --duration 1500ms --warmup 100ms --streams 100 --long-transaction 1s"
+	[gap-free]="gap-free --writers 2 --events-per-commit 1 --duration 500ms --warmup 100ms --streams 100 --repeats 2 --settle 0s"
+	[gap-free-paced]="gap-free --writers 2 --events-per-commit 1 --rate 500,1000 --duration 500ms --warmup 100ms --streams 100 --settle 0s"
+	[gap-free-long]="gap-free --writers 2 --events-per-commit 1 --rate 1000 --duration 1500ms --warmup 100ms --streams 100 --long-transaction 1s --settle 0s"
 	[command]="command --concurrency 1,4 --streams 20 --length 150 --duration 500ms --warmup 100ms"
 	[run-pg]="run-pg --events 2000 --batch-sizes 16,256 --shards 2 --lag-batch-size 64 --rate 200 --concurrency 4 --duration 1s --warmup 200ms --streams 200"
 	[retention-load]="retention-load --days 6 --events 2000 --runs 2 --rate 100 --load-rate 50 --concurrency 2 --streams 100 --load-streams 5 --length 5 --duration 1s --warmup 200ms"
@@ -333,7 +335,7 @@ declare -A tiny=(
 	[scale-retention]="scale retention --category jobs --keep-days 1"
 )
 scale_steps="scale-fill scale-append scale-append-new scale-load scale-catch-up scale-drain scale-retention"
-default_steps="append sequencer outbox-notify read partitions wake gap-free gap-free-long command run-pg retention-load sync-replica failover $scale_steps"
+default_steps="append sequencer outbox-notify read partitions wake gap-free gap-free-paced gap-free-long command run-pg retention-load sync-replica failover $scale_steps"
 
 steps=()
 for step in ${PGES_BENCH_COMMANDS:-$default_steps}; do

@@ -591,7 +591,11 @@ async fn gap_free_runs() {
         "--writers",
         "2",
         "--events-per-commit",
-        "1,5",
+        "3",
+        "--repeats",
+        "2",
+        "--settle",
+        "0s",
         "--duration",
         "500ms",
         "--warmup",
@@ -601,23 +605,29 @@ async fn gap_free_runs() {
     ])
     .await;
 
-    // Per events-per-commit: sequencer, pges-append-only, and each table arm polled and notified.
-    assert_eq!(report.records.len(), 12);
+    // sequencer, pges-append-only, and each table arm polled and notified.
+    assert_eq!(report.records.len(), 6);
     for record in &report.records {
-        assert!(number(record, "commits") > 0.0, "{record}");
+        assert_eq!(number(record, "repeats"), 2.0, "{record}");
+        assert_eq!(number(record, "failed_runs"), 0.0, "{record}");
         assert_eq!(number(record, "errors"), 0.0, "{record}");
+        assert!(number(record, "events_per_s") > 0.0, "{record}");
+        assert_eq!(record["events_per_s_runs"].as_array().unwrap().len(), 2);
         assert_eq!(
             number(record, "events"),
-            number(record, "commits") * number(record, "events_per_commit"),
+            number(record, "commits") * 3.0,
             "{record}"
         );
-        assert!(number(record, "server_cpu_cores") >= 0.0, "{record}");
         if record["arm"] == "pges-append-only" {
+            assert_eq!(record["throughput"], "appended", "{record}");
             assert!(record["visibility"].is_null(), "{record}");
             assert!(record["correct"].is_null(), "{record}");
             continue;
         }
+        assert_eq!(record["throughput"], "delivered", "{record}");
         assert_eq!(record["correct"], true, "{record}");
+        assert!(number(record, "visible_during_writes") > 0.0, "{record}");
+        assert!(number(record, "catch_up_seconds") >= 0.0, "{record}");
         assert_eq!(
             record["visibility"]["count"].as_u64(),
             record["commits"].as_u64(),
@@ -625,11 +635,6 @@ async fn gap_free_runs() {
         );
         if record["arm"] == "sequencer" {
             assert_eq!(number(record, "recovering"), 0.0, "{record}");
-        } else {
-            assert!(
-                record["wake"] == "poll" || record["wake"] == "notify",
-                "{record}"
-            );
         }
     }
 }
@@ -642,8 +647,12 @@ async fn gap_free_long_transaction_runs() {
         "2",
         "--events-per-commit",
         "1",
+        "--rate",
+        "1000",
         "--wakes",
         "notify",
+        "--settle",
+        "0s",
         "--duration",
         "1500ms",
         "--warmup",
@@ -659,6 +668,7 @@ async fn gap_free_long_transaction_runs() {
     assert_eq!(report.records.len(), 3);
     for record in &report.records {
         assert_eq!(record["correct"], true, "{record}");
+        assert_eq!(number(record, "target_rate"), 1000.0, "{record}");
         assert!(
             record["visibility_during_hold"]["count"].as_u64().unwrap() > 0,
             "{record}"
@@ -669,4 +679,37 @@ async fn gap_free_long_transaction_runs() {
             assert!(held_max > 500_000.0, "{record}");
         }
     }
+}
+
+/// The hidden arm reads by id with no horizon, so it skips commits that drew a lower id but committed later.
+/// The check must fail it: `correct=true` from the other arms means something only if a broken log fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn gap_free_fails_a_log_that_skips() {
+    let report = run(&[
+        "gap-free",
+        "--arms",
+        "unsafe-id-cursor",
+        "--wakes",
+        "poll",
+        "--poll-interval",
+        "1ms",
+        "--writers",
+        "16",
+        "--events-per-commit",
+        "1",
+        "--settle",
+        "0s",
+        "--duration",
+        "2s",
+        "--warmup",
+        "100ms",
+        "--catch-up-limit",
+        "2s",
+    ])
+    .await;
+
+    assert_eq!(report.records.len(), 1);
+    let record = &report.records[0];
+    assert_eq!(record["correct"], false, "{record}");
+    assert!(number(record, "missing") > 0.0, "{record}");
 }

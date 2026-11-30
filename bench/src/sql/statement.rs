@@ -756,8 +756,7 @@ pges::postgres::typed_query! {
     }
 }
 
-/// Creates the gap-free benchmark's frontier-lock log: the events table, the one-row frontier and the trigger
-/// that assigns positions under the frontier's row lock.
+/// Creates the gap-free benchmark's frontier-lock log: the events table and the one-row frontier.
 pub const FRONTIER_SCHEMA: template::Statement = template::Statement {
     name: "gap_free/frontier_schema",
     files: &[sql_file!("gap_free/frontier_schema.sql")],
@@ -782,7 +781,7 @@ pges::postgres::typed_query! {
         name: "gap_free/frontier_read",
         files: [sql_file!("gap_free/frontier_read.sql")],
         params { after: i64, limit: i64 },
-        row { position: Option<i64>, commit_id: Uuid, payload: Vec<u8> },
+        row { position: i64, commit_id: Uuid, payload: Vec<u8> },
     }
 }
 
@@ -839,6 +838,26 @@ pges::postgres::typed_query! {
         files: [sql_file!("gap_free/hold_xid.sql")],
         params {},
         row { tx: i64 },
+    }
+}
+
+pges::postgres::typed_query! {
+    /// Reads the watermark log by id alone, with no horizon: broken on purpose, for the check's test.
+    pub UNSAFE_ID_READ, mod unsafe_id_read {
+        name: "gap_free/unsafe_id_read",
+        files: [sql_file!("gap_free/unsafe_id_read.sql")],
+        params { after: i64, limit: i64 },
+        row { id: i64, commit_id: Uuid, payload: Vec<u8> },
+    }
+}
+
+pges::postgres::typed_query! {
+    /// The session's backend process id and database.
+    pub BACKEND, mod backend {
+        name: "gap_free/backend",
+        files: [sql_file!("gap_free/backend.sql")],
+        params {},
+        row { pid: i32, database: String },
     }
 }
 
@@ -923,6 +942,8 @@ pub const ALL: &[&template::Statement] = &[
     &FRONTIER_NOTIFY,
     &WATERMARK_NOTIFY,
     &HOLD_XID,
+    &UNSAFE_ID_READ,
+    &BACKEND,
 ];
 
 /// Every query of this crate with its Rust types, for the registry test.
@@ -975,4 +996,6 @@ pub const TYPED: &[typed::Shape] = &[
     typed::Shape::of::<watermark_append::Query>(),
     typed::Shape::of::<watermark_read::Query>(),
     typed::Shape::of::<hold_xid::Query>(),
+    typed::Shape::of::<unsafe_id_read::Query>(),
+    typed::Shape::of::<backend::Query>(),
 ];

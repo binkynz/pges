@@ -36,7 +36,7 @@ matter. WAL counters are server-wide, so run on a server nothing else writes to.
 | `read` | The catch-up rate of a subscription over `--events` events, and `load` latency for streams of each of `--lengths` events. |
 | `partitions` | Category and store-wide reads as a category's daily leaves grow (`--leaves`): catch-up rate, planning and execution time, plan-cache memory, relation locks, and lock-manager waits under `--readers`. |
 | `wake` | Commit-to-handler lag for many live subscriptions, woken by the in-process watch or the gRPC watch, while writers append at `--rate`. Also the connections in use and any `Recovering` states. |
-| `gap-free` | Whether the sequencer earns its complexity. pges against two simpler gap-free logs on plain tables: positions from a one-row frontier locked until commit, and a transaction-id watermark that reads below the snapshot's xmin. Append commits/s, events/s and latency, commit-to-reader visibility, and server and client CPU, at each `--writers` and `--events-per-commit`. `pges-append-only` is pges's append with no sequencer or reader, to separate append cost from ordering cost. The table arms' readers poll, or also wake on NOTIFY (`--wakes`). `--long-transaction` holds an unrelated transaction open meanwhile and reports the visibility of the commits it overlapped. A tailing reader checks every arm for missing, duplicate and reordered events. |
+| `gap-free` | Whether the sequencer earns its complexity. pges against two simpler gap-free logs on plain tables: positions from a one-row frontier locked until commit, and a transaction-id watermark that reads below the snapshot's xmin. Events/s delivered to a tailing reader, catch-up time, append latency, commit-to-reader visibility, and server and client CPU, at each `--writers`, `--events-per-commit` and `--rate`. `pges-append-only` is pges's append with no sequencer or reader, to separate append cost from ordering cost. The table arms' readers poll, or also wake on NOTIFY (`--wakes`). `--long-transaction` holds an unrelated transaction open meanwhile and reports the visibility of the commits it overlapped. The reader's view is checked for missing, duplicate and reordered events. |
 | `sync-replica` | Append latency and sequencer lag with a synchronous standby (`synchronous_standby_names`, `synchronized_standby_slots`, a failover slot) against the same run with it asynchronous. Needs a primary whose standby streams as `pges_standby` through the slot `pges_standby`; it toggles the mode with `ALTER SYSTEM`, over `--rounds` that alternate the order. `--standby-host` records where the standby runs. |
 | `failover` | The delivery gap while a lease changes hands, with writers appending at `--rate`: two sequencers, or two instances of one subscription (sharded or not, `run_pg` or `run`), the holder stopped cleanly or crashed. Takeover time, the new leader's first logged position, commit-to-delivery lag, and missing and duplicate deliveries. |
 | `scale` | Appends, loads, catch-up, the sequencer and retention in a large, lasting database ([Scale](#scale)). |
@@ -57,10 +57,17 @@ Notes on method:
   the calls it delayed. Each append's position is read back from the log by commit id, so the lag is exact
   per event.
 - `gap-free`'s table arms append with one statement per transaction, the cheapest form of each design.
-  Their readers read again `--poll-interval` after a read that was not full, or sooner on a NOTIFY. The
-  watermark arm's horizon is server-wide: any open transaction holds it back, which the `gap-free-long` step
-  of `bench/run.sh` measures. `server_cpu_cores` is the machine's busy CPU less the benchmark process's, so it
-  is the server's only on a machine that runs nothing else.
+  Their readers read again `--poll-interval` after a read that was not full, or sooner on a NOTIFY.
+- `gap-free` without `--rate` is a closed loop: each arm runs at its own maximum, which gives throughput.
+  Compare latencies from `--rate` runs (`bench/run.sh`'s `gap-free-paced` and `gap-free-long` steps), where
+  every arm carries the same load and a stall delays the appends due behind it.
+- `gap-free` runs each case `--repeats` times, rotating the arm order, after a CHECKPOINT and `--settle`;
+  each record is the median. `server_cpu_cores` is the PostgreSQL process tree's, read from `/proc`; it is
+  null when the server is elsewhere or in a container.
+- `gap-free`'s sequencer arm wakes its reader through the in-process watch, in the sequencer's own process.
+  A subscriber in another process pays for a NOTIFY or gRPC wake-up, as `wake` shows.
+- The watermark arm's horizon is server-wide: any open transaction holds it back, which `gap-free-long`
+  measures. That step runs the sequencer with the logical source only.
 - `partitions` also runs a one-statement category read (`bench/sql/partitions/category_read_lateral.sql`), to
   compare with the two-step read the crates use.
 

@@ -262,6 +262,7 @@ const CASE_NUMBERS: &[&str] = &[
     "payload_bytes",
     "poll_interval_ms",
     "readers",
+    "repeats",
     "shards",
     "subscriptions",
     "target_rate",
@@ -285,6 +286,11 @@ const THROUGHPUTS: &[&str] = &[
 /// Results that are neither a latency nor the throughput, shown in the last column of a record's first row.
 const OTHER_RESULTS: &[&str] = &[
     "commits_per_s",
+    "events_per_s_min",
+    "events_per_s_max",
+    "append_rate_events_per_s",
+    "catch_up_seconds",
+    "visible_during_writes",
     "sequenced_events_per_s",
     "drain_events_per_s",
     "stop_seconds",
@@ -295,10 +301,13 @@ const OTHER_RESULTS: &[&str] = &[
     "duplicates",
     "unknown",
     "out_of_order",
+    "gaps",
     "real_time_violations",
     "correct",
     "server_cpu_cores",
     "client_cpu_cores",
+    "total_cpu_cores",
+    "failed_runs",
     "recovering",
     "errors",
 ];

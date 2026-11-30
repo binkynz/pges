@@ -1,45 +1,59 @@
 //! Does the sequencer earn its complexity? pges against the simpler ways to give readers a gap-free, tail-safe
-//! log, under the same concurrent writers: append throughput and latency, the time from a commit to a tailing
-//! reader seeing it, and the CPU each costs.
+//! log, under the same concurrent writers: throughput to a tailing reader, append latency, the time from a
+//! commit to the reader seeing it, and the CPU each costs.
 //!
 //! The arms:
 //!
 //! - `sequencer`: pges as shipped. Writers append to a store, a sequencer (logical or outbox source) assigns
 //!   log positions, and the tailing reader is a subscription of the bench category woken by the sequencer's
-//!   in-process watch.
-//! - `pges-append-only`: pges's append with no sequencer and no reader. It has no visibility to measure; it
-//!   separates what pges's append costs over a bare INSERT from what ordering costs.
-//! - `frontier-lock`: a plain events table. A statement-level trigger takes the next block of positions from
-//!   a one-row frontier under `SELECT ... FOR UPDATE`, held until commit, so commits are serialised in
-//!   position order (`sql/gap_free/frontier_schema.sql`). The reader reads `position > cursor`.
+//!   in-process watch, in the same process as the sequencer.
+//! - `pges-append-only`: pges's append with no sequencer and no reader. It separates what pges's append costs
+//!   over a bare INSERT from what ordering costs.
+//! - `frontier-lock`: a plain events table. Each append takes the next block of positions from a one-row
+//!   frontier in its own statement, under the frontier's row lock held until commit, so commits are
+//!   serialised in position order (`sql/gap_free/frontier_append.sql`). The reader reads `position > cursor`.
 //! - `watermark`: a plain events table with a sequence id and no sequencer. Each row records its transaction
 //!   id, and the reader reads only below the xmin of its snapshot, in (transaction id, id) order
 //!   (`sql/gap_free/watermark_read.sql` says why that never skips).
 //!
-//! The table arms run once per `--wakes`: their reader polls every `--poll-interval`, or also wakes on a
-//! NOTIFY that a statement trigger sends on every append. The two table arms write one statement per commit,
-//! in a transaction of its own: the least work, and the shortest lock, either design allows.
+//! A hidden arm, `unsafe-id-cursor`, reads the watermark table by id alone with no horizon. It skips commits
+//! and exists so a test can show the check catches a broken log.
 //!
-//! Each case runs in a scratch database of its own. The reader starts from the beginning before the writers.
-//! Writers append for `--warmup`, then for `--duration` measured; then the run waits until the reader has
-//! seen every commit, or `--catch-up-limit` passes. The visibility latency of a commit is the time from its
-//! append returning to the reader holding all of its events. A commit the reader saw before its append
-//! returned counts as zero, and the report says how many did.
+//! The table arms run once per `--wakes`: their reader polls every `--poll-interval`, or also wakes on a
+//! NOTIFY that a statement trigger sends on every append. The table arms write one statement per commit, in
+//! a transaction of its own: the least work, and the shortest lock, either design allows.
+//!
+//! Each case runs in a scratch database of its own, after a CHECKPOINT and `--settle`. The reader starts from
+//! the beginning before the writers. Writers append for `--warmup`, then for `--duration` measured, closed
+//! loop or at `--rate` commits per second. An open loop measures each append's latency from when it was due.
+//! Then the run waits until the reader has seen every commit (`catch_up_seconds`), or `--catch-up-limit`
+//! passes, and stops the reader before checking what it read.
+//!
+//! - `events_per_s` and `commits_per_s` are what reached the reader, over the measured appends and the
+//!   catch-up (`throughput` is `delivered`). For `pges-append-only`, which has no reader, they are the append
+//!   rate (`throughput` is `appended`). `append_rate_events_per_s` is the append rate of every arm.
+//! - The visibility latency of a commit is the time from its append returning to the reader holding all of its
+//!   events. A commit the reader saw before its append returned counts as zero.
+//! - CPU covers the measured appends and the catch-up. `client_cpu_cores` is this process's (with the
+//!   sequencer and the reader). `server_cpu_cores` is the PostgreSQL server's process tree, read from `/proc`
+//!   when the server runs on this machine and is visible there; otherwise it is null. Steal time is not CPU
+//!   any process used, so it is not counted.
 //!
 //! With `--long-transaction`, an unrelated session takes a transaction id when the measured appends start and
 //! holds it open that long. The commits that returned meanwhile get a latency of their own,
 //! `visibility_during_hold`. Transaction ids are server-wide, so this is what any long transaction on the
 //! server does to the watermark's horizon.
 //!
-//! The CPU of the measured appends is recorded from `/proc` (Linux only): this process's (`client_cpu_cores`,
-//! including the sequencer and the reader) and the rest of the machine's busy time (`server_cpu_cores`, the
-//! server's on a machine that runs nothing else).
+//! `--repeats` runs every case that many times, rotating the order of the arms in each round. Each record
+//! gives the median over the runs (latency percentiles as medians of the runs' percentiles), with
+//! `events_per_s_min` and `events_per_s_max`, and the runs' own figures in `*_runs` arrays.
 //!
 //! Every case with a reader checks what it saw against what the writers committed: every committed event
 //! exactly once (`missing`, `duplicates`, `unknown`), the reader's order keys strictly increasing with each
-//! commit's events together (`out_of_order`), and a commit that returned before another started read before
-//! it (`real_time_violations`). A case that fails a check is reported with `correct` false, so its numbers do
-//! not pass for those of a working log.
+//! commit's events together (`out_of_order`), no hole in a log whose positions are contiguous (`gaps`), and a
+//! commit that returned before another started read before it (`real_time_violations`). A case is `correct`
+//! only if every run passed, committed something, and its reader saw commits while writers were still
+//! appending (`visible_during_writes`), so a reader that only read a quiet table proves nothing.
 
 use std::{
     collections::HashMap,
@@ -52,7 +66,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::{Executor as _, PgPool, postgres::PgListener};
 use tokio::{sync::oneshot, time::Instant};
 use uuid::Uuid;
@@ -70,7 +84,7 @@ use pges::subscribe::{
     waker,
 };
 
-use crate::{append, database, event, measure, report, sequencer, sql, wake};
+use crate::{append, database, event, measure, report, sequencer, sql, wake, wal};
 
 /// Options of `pges-bench gap-free`.
 #[derive(Debug, Clone, clap::Args)]
@@ -92,15 +106,26 @@ pub struct Args {
     /// Events per commit, comma-separated: one measurement per count.
     #[arg(long, value_delimiter = ',', default_value = "1,10")]
     pub events_per_commit: Vec<usize>,
-    /// Commits per second all writers aim for together; 0 appends as fast as they can.
-    #[arg(long, default_value_t = 0)]
-    pub rate: u64,
+    /// Commits per second all writers aim for together, comma-separated: one measurement per rate. 0 appends
+    /// as fast as they can (closed loop); a rate is an open loop whose latency counts from when each append
+    /// was due.
+    #[arg(long = "rate", value_delimiter = ',', default_value = "0")]
+    pub rates: Vec<u64>,
     /// How long each case appends, measured.
     #[arg(long, default_value = "5s", value_parser = crate::parse_duration)]
     pub duration: Duration,
     /// How long each case appends unmeasured first, once the reader runs.
     #[arg(long, default_value = "1s", value_parser = crate::parse_duration)]
     pub warmup: Duration,
+    /// How many times each case runs; each record gives the median.
+    #[arg(long, default_value_t = 1)]
+    pub repeats: usize,
+    /// Whether to run CHECKPOINT before each case.
+    #[arg(long, value_enum, default_value = "before")]
+    pub checkpoint: wal::Checkpoint,
+    /// How long to wait after the checkpoint, before a case starts.
+    #[arg(long, default_value = "1s", value_parser = crate::parse_duration)]
+    pub settle: Duration,
     /// Bytes of payload per event.
     #[arg(long, default_value_t = 100)]
     pub payload: usize,
@@ -136,10 +161,13 @@ pub enum Arm {
     Sequencer,
     /// pges's append alone: no sequencer, no reader.
     PgesAppendOnly,
-    /// A trigger assigns positions under a one-row frontier lock held to commit.
+    /// Positions from a one-row frontier, locked until commit.
     FrontierLock,
     /// A sequence id and the transaction id per row; readers stay below the snapshot's xmin.
     Watermark,
+    /// Broken on purpose: the watermark table read by id alone. For the test that the check fails it.
+    #[value(hide = true)]
+    UnsafeIdCursor,
 }
 
 /// How a table arm's reader learns of new rows.
@@ -154,13 +182,13 @@ pub enum Wake {
 /// The NOTIFY channel of the table arms; `sql/gap_free/*_notify.sql` send on it.
 pub const NOTIFY_CHANNEL: &str = "bench_gap_free";
 
-/// Runs every (events per commit, writers, arm, wake) case.
+/// Runs every case `--repeats` times, then reports each case's median.
 pub async fn run(server: &database::Server, args: &Args) -> Result<report::Report> {
     if args.writers.contains(&0) || args.events_per_commit.contains(&0) || args.read_batch == 0 {
         bail!("--writers, --events-per-commit and --read-batch must be at least 1");
     }
-    if args.wakes.is_empty() {
-        bail!("--wakes needs at least one wake");
+    if args.wakes.is_empty() || args.repeats == 0 {
+        bail!("--wakes needs a wake, and --repeats must be at least 1");
     }
 
     let mut report = report::Report::new(
@@ -170,8 +198,10 @@ pub async fn run(server: &database::Server, args: &Args) -> Result<report::Repor
             "wake",
             "writers",
             "ev/commit",
-            "commits/s",
+            "rate",
             "events/s",
+            "appended ev/s",
+            "catch-up s",
             "append p50 ms",
             "append p99 ms",
             "visible p50 ms",
@@ -186,71 +216,127 @@ pub async fn run(server: &database::Server, args: &Args) -> Result<report::Repor
             "correct",
         ],
     );
-    for case in cases(args) {
-        let scratch = server.scratch().await?;
-        let result = measure_case(&scratch, case, args).await;
-        scratch.cleanup().await?;
-        push(&mut report, case, args, &result?);
+    let cells = cells(args);
+    let variants = variants(args);
+    let mut runs: Vec<Vec<Result<Measured, String>>> = (0..cells.len() * variants.len())
+        .map(|_| Vec::new())
+        .collect();
+    for round in 0..args.repeats {
+        for (c, cell) in cells.iter().enumerate() {
+            // Rotated each round, so no arm always follows the same one.
+            for k in 0..variants.len() {
+                let v = (k + round) % variants.len();
+                let case = Case {
+                    variant: variants[v],
+                    cell: *cell,
+                };
+                let scratch = server.scratch().await?;
+                let result = measure_case(&scratch, case, args).await;
+                scratch.cleanup().await?;
+                if let Err(error) = &result {
+                    eprintln!("gap-free: {case:?} failed: {error:#}");
+                }
+                runs[c * variants.len() + v].push(result.map_err(|error| format!("{error:#}")));
+            }
+        }
+    }
+
+    for (c, cell) in cells.iter().enumerate() {
+        for (v, variant) in variants.iter().enumerate() {
+            let case = Case {
+                variant: *variant,
+                cell: *cell,
+            };
+            push(&mut report, case, args, &runs[c * variants.len() + v]);
+        }
     }
 
     Ok(report)
 }
 
+/// The load of a measurement, shared by every arm.
+#[derive(Debug, Clone, Copy)]
+struct Cell {
+    writers: usize,
+    events_per_commit: usize,
+    rate: u64,
+}
+
+/// An arm, and for a table arm its wake.
+#[derive(Debug, Clone, Copy)]
+struct Variant {
+    arm: Arm,
+    wake: Option<Wake>,
+}
+
 /// One measurement.
 #[derive(Debug, Clone, Copy)]
 struct Case {
-    arm: Arm,
-    /// The table arms' wake; `None` for the pges arms.
-    wake: Option<Wake>,
-    writers: usize,
-    events_per_commit: usize,
+    variant: Variant,
+    cell: Cell,
 }
 
-fn cases(args: &Args) -> Vec<Case> {
-    let mut cases = Vec::new();
-    for &events_per_commit in &args.events_per_commit {
-        for &writers in &args.writers {
-            for &arm in &args.arms {
-                let wakes = match arm {
-                    Arm::Sequencer => vec![None],
-                    Arm::PgesAppendOnly if !args.long_transaction.is_zero() => vec![],
-                    Arm::PgesAppendOnly => vec![None],
-                    Arm::FrontierLock | Arm::Watermark => {
-                        args.wakes.iter().copied().map(Some).collect()
-                    }
-                };
-                cases.extend(wakes.into_iter().map(|wake| Case {
-                    arm,
-                    wake,
+fn cells(args: &Args) -> Vec<Cell> {
+    let mut cells = Vec::new();
+    for &rate in &args.rates {
+        for &events_per_commit in &args.events_per_commit {
+            for &writers in &args.writers {
+                cells.push(Cell {
                     writers,
                     events_per_commit,
+                    rate,
+                });
+            }
+        }
+    }
+
+    cells
+}
+
+fn variants(args: &Args) -> Vec<Variant> {
+    let mut variants = Vec::new();
+    for &arm in &args.arms {
+        match arm {
+            Arm::Sequencer => variants.push(Variant { arm, wake: None }),
+            Arm::PgesAppendOnly if !args.long_transaction.is_zero() => {}
+            Arm::PgesAppendOnly => variants.push(Variant { arm, wake: None }),
+            Arm::FrontierLock | Arm::Watermark | Arm::UnsafeIdCursor => {
+                variants.extend(args.wakes.iter().map(|&wake| Variant {
+                    arm,
+                    wake: Some(wake),
                 }));
             }
         }
     }
 
-    cases
+    variants
 }
 
-/// What one case measured.
+/// What one run of a case measured.
 struct Measured {
     load: measure::Load,
-    /// The measured appends' CPU; `None` off Linux.
-    cpu: Option<Cpu>,
+    cpu: Cpu,
     /// What the reader saw; `None` without one.
-    tailed: Option<Tailed>,
+    delivery: Option<Delivery>,
     /// How often the sequencer or the subscription reported `Recovering`; `None` for the other arms.
     recovering: Option<u64>,
 }
 
 /// What the reader saw, checked, and how long commits took to reach it.
-struct Tailed {
+struct Delivery {
     check: Check,
     visibility: measure::Latency,
     /// The commits that returned while the long transaction was open; `None` without one.
     during_hold: Option<measure::Latency>,
     /// Measured commits the reader held before their append returned.
     early: u64,
+    /// Measured commits the reader held before the writers stopped, as a share of them.
+    visible_during_writes: f64,
+    /// From the writers stopping to the reader holding every commit.
+    catch_up: Duration,
+    /// Events and commits of the measured appends the reader holds.
+    events: u64,
+    commits: u64,
 }
 
 /// What the reader saw against what the writers committed.
@@ -266,138 +352,279 @@ pub struct Check {
     pub unknown: u64,
     /// Reads whose order key did not grow.
     pub out_of_order: u64,
+    /// Holes in a log whose positions are contiguous.
+    pub gaps: u64,
     /// Commits read after one that started only once they had returned.
     pub real_time_violations: u64,
 }
 
 impl Check {
-    /// Whether the reader saw every committed event exactly once, in a consistent order.
+    /// Whether the writers committed something and the reader saw every committed event exactly once, in a
+    /// consistent order.
     pub fn passed(&self) -> bool {
-        self.missing == 0
+        self.committed > 0
+            && self.missing == 0
             && self.duplicates == 0
             && self.unknown == 0
             && self.out_of_order == 0
+            && self.gaps == 0
             && self.real_time_violations == 0
+    }
+
+    fn add(&mut self, other: &Check) {
+        self.committed += other.committed;
+        self.missing += other.missing;
+        self.duplicates += other.duplicates;
+        self.unknown += other.unknown;
+        self.out_of_order += other.out_of_order;
+        self.gaps += other.gaps;
+        self.real_time_violations += other.real_time_violations;
     }
 }
 
-/// CPU used per second of the measured appends, in cores.
+/// CPU used per second of the measured appends and the catch-up, in cores.
 #[derive(Debug, Clone, Copy)]
 struct Cpu {
-    client: f64,
-    server: f64,
+    client: Option<f64>,
+    /// The server's process tree; `None` where it is not visible from here.
+    server: Option<f64>,
 }
 
-fn push(report: &mut report::Report, case: Case, args: &Args, measured: &Measured) {
-    let name = label(case.arm);
-    let wake_name = case.wake.map(wake_label);
-    let append_latency = measured.load.latency.summary();
-    let tailed = measured.tailed.as_ref();
-    let check = tailed.map(|tailed| tailed.check);
-    let visibility = tailed.map(|tailed| tailed.visibility.summary());
-    let during_hold = tailed
-        .and_then(|tailed| tailed.during_hold.as_ref())
-        .map(measure::Latency::summary);
-    let source = match case.arm {
-        Arm::Sequencer => Some(sequencer::label(args.source)),
-        Arm::PgesAppendOnly | Arm::FrontierLock | Arm::Watermark => None,
+/// Reports a case: the median of its runs, and every run's figures.
+fn push(report: &mut report::Report, case: Case, args: &Args, runs: &[Result<Measured, String>]) {
+    let name = label(case.variant.arm);
+    let wake_name = case.variant.wake.map(wake_label);
+    let ok: Vec<&Measured> = runs.iter().filter_map(|run| run.as_ref().ok()).collect();
+    let failed = runs.len() - ok.len();
+    let first_error = runs
+        .iter()
+        .find_map(|run| run.as_ref().err().cloned())
+        .or_else(|| ok.iter().find_map(|run| run.load.first_error.clone()));
+
+    let throughput = |run: &Measured| match &run.delivery {
+        Some(delivery) => {
+            let seconds = run.load.elapsed + delivery.catch_up;
+            (
+                measure::per_second(delivery.events, seconds),
+                measure::per_second(delivery.commits, seconds),
+            )
+        }
+        None => (run.load.events_per_second(), run.load.calls_per_second()),
     };
-    let poll_interval_ms = case.wake.map(|_| args.poll_interval.as_secs_f64() * 1000.0);
-    let record = json!({
+    let events_runs: Vec<f64> = ok.iter().map(|run| throughput(run).0).collect();
+    let commits_runs: Vec<f64> = ok.iter().map(|run| throughput(run).1).collect();
+    let appended_runs: Vec<f64> = ok.iter().map(|run| run.load.events_per_second()).collect();
+    let deliveries: Vec<&Delivery> = ok.iter().filter_map(|run| run.delivery.as_ref()).collect();
+    let has_reader = !matches!(case.variant.arm, Arm::PgesAppendOnly);
+    let catch_up_runs: Vec<f64> = deliveries
+        .iter()
+        .map(|delivery| delivery.catch_up.as_secs_f64())
+        .collect();
+    let during_writes_runs: Vec<f64> = deliveries
+        .iter()
+        .map(|delivery| delivery.visible_during_writes)
+        .collect();
+    let mut check = Check::default();
+    for delivery in &deliveries {
+        check.add(&delivery.check);
+    }
+    let correct = has_reader.then(|| {
+        failed == 0
+            && !deliveries.is_empty()
+            && deliveries
+                .iter()
+                .all(|delivery| delivery.check.passed() && delivery.visible_during_writes > 0.0)
+    });
+    let server_runs: Option<Vec<f64>> = ok.iter().map(|run| run.cpu.server).collect();
+    let client_runs: Option<Vec<f64>> = ok.iter().map(|run| run.cpu.client).collect();
+    let server_cpu = server_runs.as_deref().and_then(median);
+    let client_cpu = client_runs.as_deref().and_then(median);
+
+    let append_latency = median_summary(ok.iter().map(|run| run.load.latency.summary()));
+    let visibility = median_summary(
+        deliveries
+            .iter()
+            .map(|delivery| delivery.visibility.summary()),
+    );
+    let during_hold = median_summary(
+        deliveries
+            .iter()
+            .filter_map(|delivery| delivery.during_hold.as_ref())
+            .map(measure::Latency::summary),
+    );
+    let source = match case.variant.arm {
+        Arm::Sequencer => Some(sequencer::label(args.source)),
+        _ => None,
+    };
+    let mut record = json!({
         "bench": "gap-free",
         "arm": name,
         "wake": wake_name,
         "source": source,
-        "writers": case.writers,
-        "events_per_commit": case.events_per_commit,
+        "throughput": if has_reader { "delivered" } else { "appended" },
+        "writers": case.cell.writers,
+        "events_per_commit": case.cell.events_per_commit,
+        "target_rate": case.cell.rate,
         "payload_bytes": args.payload,
-        "target_rate": args.rate,
-        "poll_interval_ms": poll_interval_ms,
-        "long_transaction_s": args.long_transaction.as_secs_f64(),
+        "poll_interval_ms": case.variant.wake.map(|_| args.poll_interval.as_secs_f64() * 1000.0),
+        "long_transaction_s": (!args.long_transaction.is_zero()).then_some(args.long_transaction.as_secs_f64()),
         "synchronous_commit": format!("{:?}", args.synchronous_commit).to_lowercase(),
-        "seconds": measured.load.elapsed.as_secs_f64(),
-        "commits": measured.load.calls,
-        "events": measured.load.events,
-        "commits_per_s": measured.load.calls_per_second(),
-        "events_per_s": measured.load.events_per_second(),
-        "append_latency": append_latency.json(),
-        "visibility": visibility.map(|summary| summary.json()),
-        "visibility_during_hold": during_hold.map(|summary| summary.json()),
-        "visible_before_return": tailed.map(|tailed| tailed.early),
-        "server_cpu_cores": measured.cpu.map(|cpu| cpu.server),
-        "client_cpu_cores": measured.cpu.map(|cpu| cpu.client),
-        "committed": check.map(|check| check.committed),
-        "missing": check.map(|check| check.missing),
-        "duplicates": check.map(|check| check.duplicates),
-        "unknown": check.map(|check| check.unknown),
-        "out_of_order": check.map(|check| check.out_of_order),
-        "real_time_violations": check.map(|check| check.real_time_violations),
-        "correct": check.map(|check| check.passed()),
-        "recovering": measured.recovering,
-        "errors": measured.load.errors,
-        "first_error": measured.load.first_error,
+        "repeats": runs.len(),
+        "failed_runs": failed,
+        "seconds": median(&ok.iter().map(|run| run.load.elapsed.as_secs_f64()).collect::<Vec<_>>()),
+        "commits": ok.iter().map(|run| run.load.calls).sum::<u64>(),
+        "events": ok.iter().map(|run| run.load.events).sum::<u64>(),
+        "events_per_s": median(&events_runs),
+        "events_per_s_min": events_runs.iter().copied().reduce(f64::min),
+        "events_per_s_max": events_runs.iter().copied().reduce(f64::max),
+        "events_per_s_runs": events_runs,
+        "commits_per_s": median(&commits_runs),
+        "append_rate_events_per_s": median(&appended_runs),
+        "append_rate_events_per_s_runs": appended_runs,
+        "catch_up_seconds": median(&catch_up_runs),
+        "catch_up_seconds_runs": catch_up_runs,
+        "visible_during_writes": median(&during_writes_runs),
     });
-    if let Some(check) = check.filter(|check| !check.passed()) {
-        eprintln!("gap-free: {name} failed its check: {check:?}");
+    let results = json!({
+        "append_latency": append_latency.as_ref().map(MedianSummary::json),
+        "visibility": visibility.as_ref().map(MedianSummary::json),
+        "visibility_during_hold": during_hold.as_ref().map(MedianSummary::json),
+        "visible_before_return": has_reader.then(|| deliveries.iter().map(|delivery| delivery.early).sum::<u64>()),
+        "server_cpu_cores": server_cpu,
+        "client_cpu_cores": client_cpu,
+        "total_cpu_cores": server_cpu.zip(client_cpu).map(|(server, client)| server + client),
+        "server_cpu_cores_runs": server_runs,
+        "committed": has_reader.then_some(check.committed),
+        "missing": has_reader.then_some(check.missing),
+        "duplicates": has_reader.then_some(check.duplicates),
+        "unknown": has_reader.then_some(check.unknown),
+        "out_of_order": has_reader.then_some(check.out_of_order),
+        "gaps": has_reader.then_some(check.gaps),
+        "real_time_violations": has_reader.then_some(check.real_time_violations),
+        "correct": correct,
+        "recovering": ok.iter().map(|run| run.recovering).sum::<Option<u64>>(),
+        "errors": ok.iter().map(|run| run.load.errors).sum::<u64>(),
+        "first_error": first_error,
+    });
+    // Two objects: one json! of every field exceeds the macro recursion limit.
+    if let (Some(fields), Value::Object(results)) = (record.as_object_mut(), results) {
+        fields.extend(results);
+    }
+    if correct == Some(false) {
+        eprintln!("gap-free: {name} {wake_name:?} failed its check: {check:?}");
     }
 
     let dash = || "-".to_owned();
-    let ms = |summary: Option<measure::Summary>, pick: fn(&measure::Summary) -> u64| {
-        summary.map_or_else(dash, |summary| report::ms(pick(&summary)))
+    let ms = |summary: &Option<MedianSummary>, pick: fn(&MedianSummary) -> u64| {
+        summary
+            .as_ref()
+            .map_or_else(dash, |summary| report::ms(pick(summary)))
     };
-    let count = |pick: fn(&Check) -> u64| check.map_or_else(dash, |check| pick(&check).to_string());
+    let count = |value: u64| {
+        if has_reader {
+            value.to_string()
+        } else {
+            dash()
+        }
+    };
     report.push(
         record,
         vec![
             name,
             wake_name.unwrap_or_else(dash),
-            case.writers.to_string(),
-            case.events_per_commit.to_string(),
-            report::rate(measured.load.calls_per_second()),
-            report::rate(measured.load.events_per_second()),
-            report::ms(append_latency.p50),
-            report::ms(append_latency.p99),
-            ms(visibility, |summary| summary.p50),
-            ms(visibility, |summary| summary.p99),
-            ms(visibility, |summary| summary.max),
-            ms(during_hold, |summary| summary.p99),
-            measured
-                .cpu
-                .map_or_else(dash, |cpu| format!("{:.2}", cpu.server)),
-            measured
-                .cpu
-                .map_or_else(dash, |cpu| format!("{:.2}", cpu.client)),
-            count(|check| check.missing),
-            count(|check| check.duplicates),
-            count(|check| check.out_of_order + check.real_time_violations),
-            check.map_or_else(dash, |check| check.passed().to_string()),
+            case.cell.writers.to_string(),
+            case.cell.events_per_commit.to_string(),
+            match case.cell.rate {
+                0 => "max".into(),
+                rate => rate.to_string(),
+            },
+            median(&events_runs).map_or_else(dash, report::rate),
+            median(&appended_runs).map_or_else(dash, report::rate),
+            median(&catch_up_runs).map_or_else(dash, |seconds| format!("{seconds:.2}")),
+            ms(&append_latency, |summary| summary.p50),
+            ms(&append_latency, |summary| summary.p99),
+            ms(&visibility, |summary| summary.p50),
+            ms(&visibility, |summary| summary.p99),
+            ms(&visibility, |summary| summary.max),
+            ms(&during_hold, |summary| summary.p99),
+            server_cpu.map_or_else(dash, |cores| format!("{cores:.2}")),
+            client_cpu.map_or_else(dash, |cores| format!("{cores:.2}")),
+            count(check.missing),
+            count(check.duplicates),
+            count(check.out_of_order + check.gaps + check.real_time_violations),
+            correct.map_or_else(dash, |correct| correct.to_string()),
         ],
     );
 }
 
+/// The median of each percentile over several runs, and how many values they recorded together.
+#[derive(Debug, Clone, Copy)]
+struct MedianSummary {
+    count: u64,
+    p50: u64,
+    p99: u64,
+    p999: u64,
+    max: u64,
+}
+
+impl MedianSummary {
+    fn json(&self) -> Value {
+        json!({
+            "count": self.count,
+            "p50_us": self.p50,
+            "p99_us": self.p99,
+            "p999_us": self.p999,
+            "max_us": self.max,
+        })
+    }
+}
+
+fn median_summary(summaries: impl Iterator<Item = measure::Summary>) -> Option<MedianSummary> {
+    let summaries: Vec<measure::Summary> = summaries.collect();
+    let pick = |field: fn(&measure::Summary) -> u64| {
+        let mut values: Vec<u64> = summaries.iter().map(field).collect();
+        values.sort_unstable();
+        values.get(values.len() / 2).copied()
+    };
+
+    Some(MedianSummary {
+        count: summaries.iter().map(|summary| summary.count).sum(),
+        p50: pick(|summary| summary.p50)?,
+        p99: pick(|summary| summary.p99)?,
+        p999: pick(|summary| summary.p999)?,
+        max: pick(|summary| summary.max)?,
+    })
+}
+
+/// The median of `values`; the upper one of an even count. `None` when empty.
+fn median(values: &[f64]) -> Option<f64> {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    sorted.get(sorted.len() / 2).copied()
+}
+
 async fn measure_case(scratch: &database::Scratch, case: Case, args: &Args) -> Result<Measured> {
-    match (case.arm, case.wake) {
-        (Arm::Sequencer, _) => measure_sequencer(scratch, case, args).await,
-        (Arm::PgesAppendOnly, _) => measure_append_only(scratch, case, args).await,
-        (Arm::FrontierLock, wake) => {
-            measure_table(
-                scratch,
-                Table::FrontierLock,
-                wake.unwrap_or(Wake::Poll),
-                case,
-                args,
-            )
+    let admin = scratch.pool(1).await?;
+    if args.checkpoint == wal::Checkpoint::Before {
+        admin
+            .execute(sql::statement::CHECKPOINT.sql())
             .await
+            .context("CHECKPOINT; the role needs pg_checkpoint")?;
+    }
+    let server = server_process(&admin).await;
+    admin.close().await;
+    tokio::time::sleep(args.settle).await;
+
+    let wake = case.variant.wake.unwrap_or(Wake::Poll);
+    match case.variant.arm {
+        Arm::Sequencer => measure_sequencer(scratch, case, args, server).await,
+        Arm::PgesAppendOnly => measure_append_only(scratch, case, args, server).await,
+        Arm::FrontierLock => {
+            measure_table(scratch, Table::FrontierLock, wake, case, args, server).await
         }
-        (Arm::Watermark, wake) => {
-            measure_table(
-                scratch,
-                Table::Watermark,
-                wake.unwrap_or(Wake::Poll),
-                case,
-                args,
-            )
-            .await
+        Arm::Watermark => measure_table(scratch, Table::Watermark, wake, case, args, server).await,
+        Arm::UnsafeIdCursor => {
+            measure_table(scratch, Table::UnsafeIdCursor, wake, case, args, server).await
         }
     }
 }
@@ -406,9 +633,13 @@ async fn measure_append_only(
     scratch: &database::Scratch,
     case: Case,
     args: &Args,
+    server: Option<ServerProcess>,
 ) -> Result<Measured> {
     let pool = scratch
-        .pool_with(append::connections(case.writers), args.synchronous_commit)
+        .pool_with(
+            append::connections(case.cell.writers),
+            args.synchronous_commit,
+        )
         .await?;
     let store = database::open_store(
         pool.clone(),
@@ -416,14 +647,23 @@ async fn measure_append_only(
         store::Outbox::Disabled,
     )
     .await?;
-    let writes = write(store_target(&store, case, args), case, args, None).await;
+    let writes = write(store_target(&store, case, args), case, args, None, server).await;
+    // Read before the pool closes: a backend that has exited but is not yet reaped drops out of the tree.
+    let cpu = writes
+        .as_ref()
+        .ok()
+        .map(|writes| writes.cpu_since_start(writes.load.elapsed));
     pool.close().await;
     let writes = writes?;
+    let cpu = cpu.unwrap_or(Cpu {
+        client: None,
+        server: None,
+    });
 
     Ok(Measured {
         load: writes.load,
-        cpu: writes.cpu,
-        tailed: None,
+        cpu,
+        delivery: None,
         recovering: None,
     })
 }
@@ -432,13 +672,17 @@ async fn measure_sequencer(
     scratch: &database::Scratch,
     case: Case,
     args: &Args,
+    server: Option<ServerProcess>,
 ) -> Result<Measured> {
     let outbox_option = match args.source {
         sequencer::Source::Logical => store::Outbox::Disabled,
         sequencer::Source::Outbox => store::Outbox::Enabled,
     };
     let pool = scratch
-        .pool_with(append::connections(case.writers), args.synchronous_commit)
+        .pool_with(
+            append::connections(case.cell.writers),
+            args.synchronous_commit,
+        )
         .await?;
     let store = database::open_store(
         pool.clone(),
@@ -479,7 +723,16 @@ async fn measure_sequencer(
     };
     let sequencer_recovering = sequencer::count_recovering(&watch);
 
-    let measured = tail_sequencer(&store, &subscriber_pool, &holder_pool, &watch, case, args).await;
+    let measured = tail_sequencer(
+        &store,
+        &subscriber_pool,
+        &holder_pool,
+        &watch,
+        case,
+        args,
+        server,
+    )
+    .await;
 
     let _ = stop_sequencer.send(());
     let ended = sequencing.await;
@@ -502,10 +755,14 @@ async fn tail_sequencer(
     watch: &pges::sequencer::watch::Watch,
     case: Case,
     args: &Args,
+    server: Option<ServerProcess>,
 ) -> Result<Measured> {
     sequencer::leading(watch, args.catch_up_limit).await?;
 
-    let tail = Arc::new(Mutex::new(Tail::new(case.events_per_commit)));
+    let tail = Arc::new(Mutex::new(Tail::new(
+        case.cell.events_per_commit,
+        Positions::Contiguous,
+    )));
     let subscriber_store = store::Store::open(
         subscriber_pool.clone(),
         store::StoreConfig::new(pges::core::store_name!("bench")),
@@ -527,9 +784,11 @@ async fn tail_sequencer(
     wake::count_recovering(handle.status_changes(), recovering.clone());
 
     let target = store_target(store, case, args);
-    let measured = write_and_tail(target, &tail, holder_pool, case, args).await;
+    let written = write_and_wait(target, &tail, holder_pool, case, args, server).await;
+    // Stopped before the check, so it sees everything the reader delivered.
     handle.shutdown().await?;
-    let mut measured = measured?;
+    let (writes, caught_up) = written?;
+    let mut measured = finish(writes, caught_up, &tail)?;
     measured.recovering = Some(recovering.load(Ordering::Relaxed));
 
     Ok(measured)
@@ -542,7 +801,8 @@ fn store_target(store: &store::Store, case: Case, args: &Args) -> Target {
         streams: (0..args.streams.max(1))
             .map(|_| stream::StreamId::new_v7())
             .collect(),
-        events: event::BenchEvent::batch(case.events_per_commit, args.payload, &mut rng).into(),
+        events: event::BenchEvent::batch(case.cell.events_per_commit, args.payload, &mut rng)
+            .into(),
     }
 }
 
@@ -553,6 +813,8 @@ pub enum Table {
     FrontierLock,
     /// `bench_watermark_event`, read below the snapshot's xmin.
     Watermark,
+    /// `bench_watermark_event` read by id alone, with no horizon: broken on purpose.
+    UnsafeIdCursor,
 }
 
 async fn measure_table(
@@ -561,14 +823,28 @@ async fn measure_table(
     wake: Wake,
     case: Case,
     args: &Args,
+    server: Option<ServerProcess>,
 ) -> Result<Measured> {
     let pool = scratch
-        .pool_with(append::connections(case.writers), args.synchronous_commit)
+        .pool_with(
+            append::connections(case.cell.writers),
+            args.synchronous_commit,
+        )
         .await?;
     // One connection reads; with NOTIFY, a second one listens.
     let reader_pool = scratch.pool(2).await?;
     let holder_pool = scratch.pool(1).await?;
-    let measured = tail_table(&pool, &reader_pool, &holder_pool, table, wake, case, args).await;
+    let measured = tail_table(
+        &pool,
+        &reader_pool,
+        &holder_pool,
+        table,
+        wake,
+        case,
+        args,
+        server,
+    )
+    .await;
     holder_pool.close().await;
     reader_pool.close().await;
     pool.close().await;
@@ -576,6 +852,10 @@ async fn measure_table(
     measured
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pools, the case and its probes"
+)]
 async fn tail_table(
     pool: &PgPool,
     reader_pool: &PgPool,
@@ -584,22 +864,27 @@ async fn tail_table(
     wake: Wake,
     case: Case,
     args: &Args,
+    server: Option<ServerProcess>,
 ) -> Result<Measured> {
-    let statement = match table {
+    let (statement, notify, positions) = match table {
         Table::FrontierLock => {
             pool.execute(sql::statement::FRONTIER_SCHEMA.sql()).await?;
-            sql::statement::frontier_append::Query::fixed()
-        }
-        Table::Watermark => {
-            pool.execute(sql::statement::WATERMARK_SCHEMA.sql()).await?;
-            typed::Rendered::variant::<sql::statement::watermark_append::Query>(
-                &pges::postgres::sql::template::Values::new(),
+            (
+                sql::statement::frontier_append::Query::fixed(),
+                &sql::statement::FRONTIER_NOTIFY,
+                Positions::Contiguous,
             )
         }
-    };
-    let notify = match table {
-        Table::FrontierLock => &sql::statement::FRONTIER_NOTIFY,
-        Table::Watermark => &sql::statement::WATERMARK_NOTIFY,
+        Table::Watermark | Table::UnsafeIdCursor => {
+            pool.execute(sql::statement::WATERMARK_SCHEMA.sql()).await?;
+            (
+                typed::Rendered::variant::<sql::statement::watermark_append::Query>(
+                    &pges::postgres::sql::template::Values::new(),
+                ),
+                &sql::statement::WATERMARK_NOTIFY,
+                Positions::Increasing,
+            )
+        }
     };
     let listener = match wake {
         Wake::Poll => None,
@@ -616,7 +901,10 @@ async fn tail_table(
         }
     };
 
-    let tail = Arc::new(Mutex::new(Tail::new(case.events_per_commit)));
+    let tail = Arc::new(Mutex::new(Tail::new(
+        case.cell.events_per_commit,
+        positions,
+    )));
     let (stop_reader, reader_stopped) = oneshot::channel::<()>();
     let reader = tokio::spawn(read_table(
         reader_pool.clone(),
@@ -631,7 +919,7 @@ async fn tail_table(
     ));
 
     let mut rng = event::Rng::new(12);
-    let payloads = (0..case.events_per_commit)
+    let payloads = (0..case.cell.events_per_commit)
         .map(|_| match event::BenchEvent::sized(args.payload, &mut rng) {
             event::BenchEvent::Recorded { data } => data.into_bytes(),
         })
@@ -641,13 +929,14 @@ async fn tail_table(
         statement,
         payloads: Arc::new(payloads),
     };
-    let measured = write_and_tail(target, &tail, holder_pool, case, args).await;
+    let written = write_and_wait(target, &tail, holder_pool, case, args, server).await;
+    // Stopped before the check, so it sees everything the reader read.
     let _ = stop_reader.send(());
     let read = reader.await.context("the reader panicked")?;
-    let measured = measured?;
+    let (writes, caught_up) = written?;
     read?;
 
-    Ok(measured)
+    finish(writes, caught_up, &tail)
 }
 
 /// How the table arms' reader learns of new rows.
@@ -717,6 +1006,15 @@ pub async fn read_after(
     batch: u32,
 ) -> Result<Vec<(Key, Uuid)>> {
     let limit = i64::from(batch);
+    let positioned = |position: i64, commit_id: Uuid| {
+        (
+            Key {
+                major: position,
+                minor: 0,
+            },
+            commit_id,
+        )
+    };
     match table {
         Table::FrontierLock => {
             let rows = sql::statement::frontier_read::Query::fixed()
@@ -727,18 +1025,10 @@ pub async fn read_after(
                 .fetch_all(pool)
                 .await
                 .context("reading the frontier-lock log")?;
-            rows.into_iter()
-                .map(|row| {
-                    let position = row.position.context("a visible row without a position")?;
-                    Ok((
-                        Key {
-                            major: position,
-                            minor: 0,
-                        },
-                        row.commit_id,
-                    ))
-                })
-                .collect()
+            Ok(rows
+                .into_iter()
+                .map(|row| positioned(row.position, row.commit_id))
+                .collect())
         }
         Table::Watermark => {
             let rows = sql::statement::watermark_read::Query::fixed()
@@ -763,6 +1053,20 @@ pub async fn read_after(
                 })
                 .collect())
         }
+        Table::UnsafeIdCursor => {
+            let rows = sql::statement::unsafe_id_read::Query::fixed()
+                .bind(sql::statement::unsafe_id_read::Params {
+                    after: cursor.major,
+                    limit,
+                })
+                .fetch_all(pool)
+                .await
+                .context("reading the watermark log by id")?;
+            Ok(rows
+                .into_iter()
+                .map(|row| positioned(row.id, row.commit_id))
+                .collect())
+        }
     }
 }
 
@@ -775,13 +1079,24 @@ pub struct Key {
     pub minor: i64,
 }
 
-/// What the writers did: the measured load, every commit they committed, the measured appends' CPU, and when
-/// the long transaction was open.
+/// What the writers did: the measured load, every commit they committed, and when things happened.
 struct Writes {
     load: measure::Load,
     ledger: HashMap<Uuid, Committed>,
-    cpu: Option<Cpu>,
+    /// When the measured appends started and stopped.
+    started: Instant,
+    stopped: Instant,
+    /// CPU when the measured appends started.
+    cpu_start: CpuTicks,
+    server: Option<ServerProcess>,
     hold: Option<Window>,
+}
+
+impl Writes {
+    /// CPU per second over `elapsed` since the measured appends started, read now.
+    fn cpu_since_start(&self, elapsed: Duration) -> Cpu {
+        cpu_between(self.cpu_start, cpu_ticks(self.server), elapsed)
+    }
 }
 
 /// When a long transaction held its transaction id.
@@ -793,11 +1108,19 @@ struct Window {
 
 /// Appends for the warm-up and the measured run; with `holder` and `--long-transaction`, holds a transaction
 /// id open from the start of the measured run.
-async fn write(target: Target, case: Case, args: &Args, holder: Option<&PgPool>) -> Result<Writes> {
+async fn write(
+    target: Target,
+    case: Case,
+    args: &Args,
+    holder: Option<&PgPool>,
+    server: Option<ServerProcess>,
+) -> Result<Writes> {
     let ledger: Ledger = Arc::new(Mutex::new(HashMap::new()));
-    let pacing = match args.rate {
+    let pacing = match case.cell.rate {
         0 => measure::Pacing::Closed,
-        rate => measure::Pacing::Every(Duration::from_secs_f64(case.writers as f64 / rate as f64)),
+        rate => measure::Pacing::Every(Duration::from_secs_f64(
+            case.cell.writers as f64 / rate as f64,
+        )),
     };
     let warm_up = Append {
         target,
@@ -805,7 +1128,8 @@ async fn write(target: Target, case: Case, args: &Args, holder: Option<&PgPool>)
         phase: Phase::WarmUp,
     };
     if !args.warmup.is_zero() {
-        let load = measure::drive(warm_up.clone(), case.writers, args.warmup, pacing, 13).await?;
+        let load =
+            measure::drive(warm_up.clone(), case.cell.writers, args.warmup, pacing, 13).await?;
         if let Some(error) = load.first_error {
             bail!("warming up: {error}");
         }
@@ -818,11 +1142,10 @@ async fn write(target: Target, case: Case, args: &Args, holder: Option<&PgPool>)
         phase: Phase::Measured,
         ..warm_up
     };
-    let before = cpu_ticks();
-    let load = measure::drive(measured, case.writers, args.duration, pacing, 17).await?;
-    let cpu = before
-        .zip(cpu_ticks())
-        .map(|(before, after)| cpu_between(before, after, load.elapsed));
+    let cpu_start = cpu_ticks(server);
+    let started = Instant::now();
+    let load = measure::drive(measured, case.cell.writers, args.duration, pacing, 17).await?;
+    let stopped = Instant::now();
     let hold = match holding {
         Some(holding) => Some(holding.await.context("the long transaction panicked")??),
         None => None,
@@ -832,7 +1155,10 @@ async fn write(target: Target, case: Case, args: &Args, holder: Option<&PgPool>)
     Ok(Writes {
         load,
         ledger,
-        cpu,
+        started,
+        stopped,
+        cpu_start,
+        server,
         hold,
     })
 }
@@ -855,15 +1181,22 @@ async fn hold_transaction(pool: PgPool, duration: Duration) -> Result<Window> {
     })
 }
 
-/// Writes, then waits for the reader and checks what it saw.
-async fn write_and_tail(
+/// When the reader held every commit, and the CPU used from the start of the measured appends until then.
+struct CaughtUp {
+    at: Instant,
+    cpu: Cpu,
+}
+
+/// Writes, then waits until the reader holds every commit or `--catch-up-limit` passes.
+async fn write_and_wait(
     target: Target,
     tail: &Arc<Mutex<Tail>>,
     holder: &PgPool,
     case: Case,
     args: &Args,
-) -> Result<Measured> {
-    let writes = write(target, case, args, Some(holder)).await?;
+    server: Option<ServerProcess>,
+) -> Result<(Writes, CaughtUp)> {
+    let writes = write(target, case, args, Some(holder), server).await?;
 
     let committed = writes.ledger.len() as u64;
     let deadline = Instant::now() + args.catch_up_limit;
@@ -872,22 +1205,28 @@ async fn write_and_tail(
     {
         tokio::time::sleep(CATCH_UP_CHECK).await;
     }
+    let at = Instant::now();
+    let cpu = writes.cpu_since_start(at.saturating_duration_since(writes.started));
 
-    let tailed = tail
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .check(&writes.ledger, writes.hold)?;
+    Ok((writes, CaughtUp { at, cpu }))
+}
+
+/// Checks what the stopped reader saw.
+fn finish(writes: Writes, caught_up: CaughtUp, tail: &Arc<Mutex<Tail>>) -> Result<Measured> {
+    let tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut delivery = tail.check(&writes.ledger, writes.hold, writes.stopped)?;
+    delivery.catch_up = caught_up.at.saturating_duration_since(writes.stopped);
 
     Ok(Measured {
         load: writes.load,
-        cpu: writes.cpu,
-        tailed: Some(tailed),
+        cpu: caught_up.cpu,
+        delivery: Some(delivery),
         recovering: None,
     })
 }
 
-/// How often the run checks whether the reader has caught up, once the writers stop. It only bounds how long
-/// the run waits; the visibility latency comes from the reader's own clock.
+/// How often the run checks whether the reader has caught up, once the writers stop. It bounds how precisely
+/// `catch_up_seconds` is measured; the visibility latency comes from the reader's own clock.
 const CATCH_UP_CHECK: Duration = Duration::from_millis(10);
 
 /// When each committed commit's append started and returned, by commit id.
@@ -977,7 +1316,7 @@ impl measure::Operation for Append {
     }
 }
 
-/// Feeds the subscription's events into the tail.
+/// Feeds the subscription's records into the tail.
 struct TailHandler {
     tail: Arc<Mutex<Tail>>,
 }
@@ -987,31 +1326,46 @@ impl handler::Handler for TailHandler {
         let now = Instant::now();
         let mut tail = self.tail.lock().unwrap_or_else(PoisonError::into_inner);
         for recorded in batch.iter() {
-            let batch::RawRecorded::Event(event) = recorded else {
-                continue;
-            };
             let key = Key {
-                major: event.position.to_i64(),
+                major: recorded.position().to_i64(),
                 minor: 0,
             };
-            tail.record(key, event.commit_id.as_uuid(), now);
+            match recorded {
+                batch::RawRecorded::Event(event) => {
+                    tail.record(key, event.commit_id.as_uuid(), now);
+                }
+                // A system event takes a position too; the log is contiguous only with it counted.
+                _ => tail.pass(key),
+            }
         }
 
         Ok(())
     }
 }
 
+/// Whether a log's positions follow each other with no hole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Positions {
+    /// Each position is the previous one plus one: pges's log and the frontier-lock log.
+    Contiguous,
+    /// Positions only grow: the watermark log, whose ids a rolled-back append leaves holes in.
+    Increasing,
+}
+
 /// What a tailing reader saw, in the order it saw it.
 #[derive(Debug)]
 pub struct Tail {
     events_per_commit: u64,
-    last: Option<(Key, Uuid)>,
+    positions: Positions,
+    last_key: Option<Key>,
+    last_commit: Option<Uuid>,
     commits: HashMap<Uuid, Seen>,
     /// Commits in the order the reader first saw them.
     order: Vec<Uuid>,
     /// Commits seen with all their events.
     complete: u64,
     out_of_order: u64,
+    gaps: u64,
     /// Commits seen again after another commit's events.
     split: u64,
 }
@@ -1024,29 +1378,31 @@ struct Seen {
 
 impl Tail {
     /// A reader that has seen nothing, of a log whose commits hold `events_per_commit` events each.
-    pub fn new(events_per_commit: usize) -> Self {
+    pub fn new(events_per_commit: usize, positions: Positions) -> Self {
         Self {
             events_per_commit: events_per_commit as u64,
-            last: None,
+            positions,
+            last_key: None,
+            last_commit: None,
             commits: HashMap::new(),
             order: Vec::new(),
             complete: 0,
             out_of_order: 0,
+            gaps: 0,
             split: 0,
         }
     }
 
     /// Records one event the reader saw at `at`.
     pub fn record(&mut self, key: Key, commit_id: Uuid, at: Instant) {
-        if let Some((last_key, last_commit)) = self.last {
-            if key <= last_key {
-                self.out_of_order += 1;
-            }
-            if commit_id != last_commit && self.commits.contains_key(&commit_id) {
-                self.split += 1;
-            }
+        self.pass(key);
+        if self
+            .last_commit
+            .is_some_and(|last| last != commit_id && self.commits.contains_key(&commit_id))
+        {
+            self.split += 1;
         }
-        self.last = Some((key, commit_id));
+        self.last_commit = Some(commit_id);
 
         if !self.commits.contains_key(&commit_id) {
             self.order.push(commit_id);
@@ -1062,12 +1418,30 @@ impl Tail {
         }
     }
 
+    /// Records a position the reader passed that holds no measured event.
+    pub fn pass(&mut self, key: Key) {
+        if let Some(last) = self.last_key {
+            if key <= last {
+                self.out_of_order += 1;
+            } else if self.positions == Positions::Contiguous && key.major != last.major + 1 {
+                self.gaps += 1;
+            }
+        }
+        self.last_key = Some(key);
+    }
+
     /// Checks what was seen against `ledger`, and measures the visibility latency of its measured commits,
-    /// also of those that returned during `hold`.
-    fn check(&self, ledger: &HashMap<Uuid, Committed>, hold: Option<Window>) -> Result<Tailed> {
+    /// also of those that returned during `hold`. The writers stopped at `stopped`.
+    fn check(
+        &self,
+        ledger: &HashMap<Uuid, Committed>,
+        hold: Option<Window>,
+        stopped: Instant,
+    ) -> Result<Delivery> {
         let mut check = Check {
             committed: ledger.len() as u64,
             out_of_order: self.out_of_order,
+            gaps: self.gaps,
             duplicates: self.split,
             ..Check::default()
         };
@@ -1077,6 +1451,8 @@ impl Tail {
             None => None,
         };
         let mut early = 0;
+        let mut measured = 0_u64;
+        let mut seen_during_writes = 0_u64;
 
         for (commit_id, committed) in ledger {
             let completed_at = self
@@ -1087,17 +1463,21 @@ impl Tail {
                 check.missing += 1;
                 continue;
             };
-            if committed.phase == Phase::Measured {
-                if completed_at < committed.returned {
-                    early += 1;
-                }
-                let latency = completed_at.saturating_duration_since(committed.returned);
-                visibility.record(latency);
-                let held =
-                    hold.is_some_and(|hold| (hold.from..=hold.to).contains(&committed.returned));
-                if let Some(during_hold) = during_hold.as_mut().filter(|_| held) {
-                    during_hold.record(latency);
-                }
+            if committed.phase != Phase::Measured {
+                continue;
+            }
+            measured += 1;
+            if completed_at < stopped {
+                seen_during_writes += 1;
+            }
+            if completed_at < committed.returned {
+                early += 1;
+            }
+            let latency = completed_at.saturating_duration_since(committed.returned);
+            visibility.record(latency);
+            let held = hold.is_some_and(|hold| (hold.from..=hold.to).contains(&committed.returned));
+            if let Some(during_hold) = during_hold.as_mut().filter(|_| held) {
+                during_hold.record(latency);
             }
         }
         for (commit_id, seen) in &self.commits {
@@ -1119,61 +1499,124 @@ impl Tail {
             latest_start = latest_start.max(Some(committed.started));
         }
 
-        Ok(Tailed {
+        Ok(Delivery {
             check,
             visibility,
             during_hold,
             early,
+            visible_during_writes: if measured == 0 {
+                0.0
+            } else {
+                seen_during_writes as f64 / measured as f64
+            },
+            catch_up: Duration::ZERO,
+            events: measured * self.events_per_commit,
+            commits: measured,
         })
     }
+}
+
+/// The PostgreSQL server's postmaster, when it runs on this machine and its processes are visible here.
+#[derive(Debug, Clone, Copy)]
+struct ServerProcess {
+    postmaster: u32,
+}
+
+/// Finds the server's postmaster through this connection's backend: the backend's process must exist here
+/// and name this database in its title, so a server elsewhere, or in another PID namespace, gives `None`.
+async fn server_process(pool: &PgPool) -> Option<ServerProcess> {
+    let backend = sql::statement::backend::Query::fixed()
+        .bind(sql::statement::backend::Params {})
+        .fetch_one(pool)
+        .await
+        .ok()?;
+    let pid = u32::try_from(backend.pid).ok()?;
+    let title = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let title = String::from_utf8_lossy(&title);
+    if !title.starts_with("postgres:") || !title.contains(backend.database.as_str()) {
+        return None;
+    }
+    let postmaster = process_stat(pid)?.parent;
+
+    Some(ServerProcess { postmaster })
 }
 
 /// Linux's clock ticks per second in `/proc` (`USER_HZ`), fixed by its ABI.
 const TICKS_PER_SECOND: f64 = 100.0;
 
-/// CPU time from `/proc`, in ticks: the whole machine's busy time and this process's.
+/// CPU time from `/proc`, in ticks.
 #[derive(Debug, Clone, Copy)]
 struct CpuTicks {
-    machine_busy: u64,
-    client: u64,
+    client: Option<u64>,
+    server: Option<u64>,
 }
 
-/// The machine's and this process's CPU time; `None` where `/proc` does not have them.
-fn cpu_ticks() -> Option<CpuTicks> {
-    let stat = std::fs::read_to_string("/proc/stat").ok()?;
-    let machine: Vec<u64> = stat
-        .lines()
-        .next()?
-        .strip_prefix("cpu ")?
-        .split_whitespace()
-        .map(|field| field.parse().ok())
-        .collect::<Option<_>>()?;
-    // user, nice, system, idle, iowait, irq, softirq, steal; guest time is already in user.
-    let busy = [0, 1, 2, 5, 6, 7]
-        .iter()
-        .map(|&index| machine.get(index).copied().unwrap_or(0))
-        .sum();
+fn cpu_ticks(server: Option<ServerProcess>) -> CpuTicks {
+    CpuTicks {
+        client: process_stat(std::process::id()).map(|stat| stat.own),
+        server: server.and_then(|server| server_ticks(server.postmaster)),
+    }
+}
 
-    let own = std::fs::read_to_string("/proc/self/stat").ok()?;
-    // Fields after the command name, which may hold spaces: utime and stime are the 12th and 13th.
-    let fields: Vec<&str> = own.rsplit_once(')')?.1.split_whitespace().collect();
-    let user: u64 = fields.get(11)?.parse().ok()?;
-    let system: u64 = fields.get(12)?.parse().ok()?;
+/// The CPU of the postmaster and every process it started: the live ones, and through the postmaster's
+/// waited-for children's time, the ones that have exited.
+fn server_ticks(postmaster: u32) -> Option<u64> {
+    let mut total = process_stat(postmaster)?.with_children;
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if let Some(stat) = process_stat(pid).filter(|stat| stat.parent == postmaster) {
+            total += stat.own;
+        }
+    }
 
-    Some(CpuTicks {
-        machine_busy: busy,
-        client: user + system,
+    Some(total)
+}
+
+/// What `/proc/<pid>/stat` says about a process's CPU, in ticks.
+#[derive(Debug, Clone, Copy)]
+struct ProcessStat {
+    parent: u32,
+    /// Its own user and system time.
+    own: u64,
+    /// Its own time and that of the children it has waited for.
+    with_children: u64,
+}
+
+fn process_stat(pid: u32) -> Option<ProcessStat> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_stat(&stat)
+}
+
+fn parse_stat(stat: &str) -> Option<ProcessStat> {
+    // Fields after the command name, which may hold spaces: ppid is the 2nd, utime, stime, cutime and
+    // cstime the 12th to 15th.
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let number = |index: usize| fields.get(index)?.parse::<u64>().ok();
+    let own = number(11)? + number(12)?;
+
+    Some(ProcessStat {
+        parent: fields.get(1)?.parse().ok()?,
+        own,
+        with_children: own + number(13)? + number(14)?,
     })
 }
 
 fn cpu_between(before: CpuTicks, after: CpuTicks, elapsed: Duration) -> Cpu {
     let seconds = elapsed.as_secs_f64().max(f64::EPSILON);
-    let machine = after.machine_busy.saturating_sub(before.machine_busy) as f64;
-    let client = after.client.saturating_sub(before.client) as f64;
+    let cores = |before: Option<u64>, after: Option<u64>| {
+        let ticks = after?.checked_sub(before?)?;
+        Some(ticks as f64 / TICKS_PER_SECOND / seconds)
+    };
 
     Cpu {
-        client: client / TICKS_PER_SECOND / seconds,
-        server: (machine - client).max(0.0) / TICKS_PER_SECOND / seconds,
+        client: cores(before.client, after.client),
+        server: cores(before.server, after.server),
     }
 }
 
@@ -1194,7 +1637,7 @@ mod tests {
     use tokio::time::Instant;
     use uuid::Uuid;
 
-    use super::{Committed, Key, Phase, Tail, Window};
+    use super::{Committed, Key, Phase, Positions, Tail, Window, median, parse_stat, server_ticks};
 
     fn key(major: i64) -> Key {
         Key { major, minor: 0 }
@@ -1213,17 +1656,36 @@ mod tests {
         let base = Instant::now();
         let [a, b] = [Uuid::now_v7(), Uuid::now_v7()];
         let ledger = HashMap::from([(a, committed(base, 0, 10)), (b, committed(base, 5, 15))]);
-        let mut tail = Tail::new(2);
+        let mut tail = Tail::new(2, Positions::Contiguous);
         let seen = base + Duration::from_millis(20);
         for (n, commit) in [a, a, b, b].into_iter().enumerate() {
             tail.record(key(n as i64 + 1), commit, seen);
         }
 
-        let tailed = tail.check(&ledger, None).unwrap();
-        assert!(tailed.check.passed(), "{:?}", tailed.check);
-        assert_eq!(tailed.visibility.count(), 2);
-        assert!(tailed.during_hold.is_none());
-        assert_eq!(tailed.early, 0);
+        let delivery = tail
+            .check(&ledger, None, base + Duration::from_millis(100))
+            .unwrap();
+        assert!(delivery.check.passed(), "{:?}", delivery.check);
+        assert_eq!(delivery.visibility.count(), 2);
+        assert!(delivery.during_hold.is_none());
+        assert_eq!(delivery.early, 0);
+        assert!((delivery.visible_during_writes - 1.0).abs() < f64::EPSILON);
+        assert_eq!(delivery.events, 4);
+    }
+
+    #[test]
+    fn a_tail_read_after_the_writers_stopped_shows_it() {
+        let base = Instant::now();
+        let a = Uuid::now_v7();
+        let ledger = HashMap::from([(a, committed(base, 0, 10))]);
+        let mut tail = Tail::new(1, Positions::Contiguous);
+        tail.record(key(1), a, base + Duration::from_millis(200));
+
+        let delivery = tail
+            .check(&ledger, None, base + Duration::from_millis(100))
+            .unwrap();
+        assert!(delivery.check.passed());
+        assert!(delivery.visible_during_writes.abs() < f64::EPSILON);
     }
 
     #[test]
@@ -1234,7 +1696,7 @@ mod tests {
             (before, committed(base, 0, 10)),
             (during, committed(base, 20, 30)),
         ]);
-        let mut tail = Tail::new(1);
+        let mut tail = Tail::new(1, Positions::Contiguous);
         tail.record(key(1), before, base + Duration::from_millis(11));
         tail.record(key(2), during, base + Duration::from_millis(500));
         let hold = Window {
@@ -1242,15 +1704,17 @@ mod tests {
             to: base + Duration::from_millis(490),
         };
 
-        let tailed = tail.check(&ledger, Some(hold)).unwrap();
-        assert!(tailed.check.passed(), "{:?}", tailed.check);
-        let during_hold = tailed.during_hold.unwrap().summary();
+        let delivery = tail
+            .check(&ledger, Some(hold), base + Duration::from_millis(600))
+            .unwrap();
+        assert!(delivery.check.passed(), "{:?}", delivery.check);
+        let during_hold = delivery.during_hold.unwrap().summary();
         assert_eq!(during_hold.count, 1);
         assert!(
             (465_000..=475_000).contains(&during_hold.max),
             "{during_hold:?}"
         );
-        assert_eq!(tailed.visibility.count(), 2);
+        assert_eq!(delivery.visibility.count(), 2);
     }
 
     #[test]
@@ -1268,20 +1732,60 @@ mod tests {
             (b, committed(base, 20, 30)),
             (c, committed(base, 40, 50)),
         ]);
-        let mut tail = Tail::new(1);
+        let mut tail = Tail::new(1, Positions::Contiguous);
         let seen = base + Duration::from_millis(60);
         tail.record(key(1), b, seen);
         tail.record(key(2), a, seen);
         tail.record(key(2), stray, seen);
-        tail.record(key(3), b, seen);
+        tail.record(key(5), b, seen);
 
-        let check = tail.check(&ledger, None).unwrap().check;
+        let check = tail
+            .check(&ledger, None, base + Duration::from_millis(100))
+            .unwrap()
+            .check;
         assert_eq!(check.committed, 3);
         assert_eq!(check.missing, 1);
         assert_eq!(check.duplicates, 2);
         assert_eq!(check.unknown, 1);
         assert_eq!(check.out_of_order, 1);
+        assert_eq!(check.gaps, 1);
         assert_eq!(check.real_time_violations, 1);
         assert!(!check.passed());
+    }
+
+    #[test]
+    fn nothing_committed_does_not_pass() {
+        let tail = Tail::new(1, Positions::Increasing);
+
+        let check = tail
+            .check(&HashMap::new(), None, Instant::now())
+            .unwrap()
+            .check;
+        assert!(!check.passed());
+    }
+
+    #[test]
+    fn a_process_stat_parses() {
+        let stat =
+            "1234 (postgres: a b) S 99 1234 1234 0 -1 4194560 100 0 0 0 7 3 20 10 20 0 1 0 5 0 0";
+
+        let parsed = parse_stat(stat).unwrap();
+        assert_eq!(parsed.parent, 99);
+        assert_eq!(parsed.own, 10);
+        assert_eq!(parsed.with_children, 40);
+    }
+
+    #[test]
+    fn a_process_tree_counts_its_own_time() {
+        // This process has no children; its tree's time is at least its own.
+        let pid = std::process::id();
+
+        assert!(server_ticks(pid).is_some());
+    }
+
+    #[test]
+    fn medians_take_the_middle() {
+        assert_eq!(median(&[3.0, 1.0, 2.0]), Some(2.0));
+        assert_eq!(median(&[]), None);
     }
 }
