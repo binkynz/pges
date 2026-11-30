@@ -33,6 +33,9 @@ wake-notify = []
 # Named fail points (the `fail` crate) where tests crash the process on purpose. For tests only: a fail point
 # configured through `fail::cfg` panics or returns there. Without the feature they compile to nothing.
 failpoints = ["dep:fail", "fail/failpoints"]
+# Constructors for Batch and RawEvent (`Batch::for_tests`, `RawEvent::for_tests`) so handler tests need no
+# database. Hidden from the docs and not covered by semver.
+testing = []
 # RawEvent::trace_parent, and the appends' trace from the current span (pges-postgres's otel feature).
 otel = ["dep:opentelemetry", "pges-core/otel", "pges-postgres/otel"]
 

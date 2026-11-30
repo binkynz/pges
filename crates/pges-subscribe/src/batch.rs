@@ -104,6 +104,30 @@ impl Batch {
         self.last_position
     }
 
+    /// What the batch does with an event type or schema version the decoding type does not know: the
+    /// subscription's [`on_unknown`](crate::subscription::Builder::on_unknown). A handler that decodes the
+    /// events itself follows the same policy.
+    pub fn on_unknown(&self) -> event::OnUnknown {
+        self.on_unknown
+    }
+
+    /// A batch of the given records, for handler tests without a database; its cut is the last record's
+    /// position, and it reads every category.
+    ///
+    /// # Panics
+    ///
+    /// When `records` is empty, or not in increasing position order.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    #[allow(clippy::expect_used, reason = "test seam; documented panic")]
+    pub fn for_tests(records: Vec<RawRecorded>, on_unknown: event::OnUnknown) -> Self {
+        let last_position = records
+            .last()
+            .expect("Batch::for_tests needs at least one record")
+            .position();
+        Self::new(records, last_position, on_unknown, None)
+    }
+
     /// The number of records.
     pub fn len(&self) -> usize {
         self.records.len()
@@ -216,6 +240,37 @@ pub struct RawEvent {
 }
 
 impl RawEvent {
+    /// An event with the given fields, for tests; `recorded_at` comes from the commit id.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_tests(
+        position: position::Position,
+        stream_id: stream::StreamId,
+        category: category::CategoryName,
+        category_id: category::CategoryId,
+        version: version::Version,
+        commit_id: commit::CommitId,
+        metadata: metadata::Metadata,
+        type_name: &str,
+        schema_version: event::SchemaVersion,
+        data: Bytes,
+    ) -> Self {
+        Self {
+            position,
+            stream_id,
+            category,
+            category_id,
+            version,
+            commit_id,
+            recorded_at: commit_id.recorded_at(),
+            metadata: Arc::new(metadata),
+            type_name: Arc::from(type_name),
+            schema_version,
+            data,
+        }
+    }
+
     /// The metadata for commits this event causes: correlation carried over (or this commit's id when the
     /// commit had none), causation this commit's id, trace carried over, and no actor. See
     /// [`metadata::Metadata::follow_up`].
