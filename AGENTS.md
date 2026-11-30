@@ -93,7 +93,7 @@ Types are self-descriptive. If a type needs a comment to explain what it is, ren
   config structs have public fields.
 - Positions and versions are at most `i64::MAX`; their constructors return `Option` and `to_i64` cannot fail.
 - Literals use the macros (`store_name!`, `category!`, `interval!`, `non_empty!`, `position!`, `version!`,
-  and each crate's own), which check them at compile time.
+  `content_type!`, and each crate's own), which check them at compile time.
 - No `String` for a closed set: it is an enum, with labels derived through `strum`, never a hand-written
   `label()` match.
 - Persisted shapes are versioned: the payload frame has a `format`, events have a schema version, snapshots a
@@ -204,10 +204,12 @@ A database error is a `Database(#[from] pges_postgres::error::DbError)` variant.
 `From<sqlx::Error>` (only `DbError` and `HandlerError` do): internal code turns a driver result into a `DbError`
 with the doc-hidden `pges_postgres::error::DbResult::db()` before `?`.
 
-Exceptions: `pges_core::__private::{category, store_name, schema_version, check_types}`,
-`pges_subscribe::__private::subscription_name`, and the macros `category!`, `store_name!`, `interval!`,
-`position!`, `version!`, `subscription_name!`, `shards!`, `lanes!` and `source_kind!` panic on an invalid
-literal inside a `const` item. `pges_replication::{slot_name!, publication_name!}` do the same with
+Exceptions: `pges_core::__private::{category, store_name, schema_version, check_types, content_type}`,
+`pges_subscribe::__private::subscription_name`, `pges_relay::__private::{extension_name, topic_prefix, topic,
+subject_prefix, subject}`, and the macros `category!`, `store_name!`, `interval!`, `position!`, `version!`,
+`content_type!`, `subscription_name!`, `shards!`, `lanes!`, `source_kind!`, `extension_name!`,
+`topic_prefix!`, `topic!`, `subject_prefix!`, `subject!` and `concurrency!` panic on an invalid literal inside a
+`const` item. `pges_replication::{slot_name!, publication_name!}` do the same with
 `Option::expect`. The panic is a compile error, never reached at run time; a `const fn` has no
 non-panicking alternative. `pges_testing::{position, version}` panic on an out-of-range number: they are
 test helpers.

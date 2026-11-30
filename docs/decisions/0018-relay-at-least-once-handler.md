@@ -17,8 +17,8 @@ cannot join the PostgreSQL transaction that moves a checkpoint, so delivery from
 - A sink keeps each stream gapless: no later message of a stream is acknowledged before an earlier one that
   failed. NATS publishes a stream's messages one at a time. Kafka relies on librdkafka's idempotent producer
   and its experimental `enable.gapless.guarantee`, with librdkafka's message timeout off.
-- One wire contract for every sink: the stream id as key, `pges-*` headers, ids `{stream}:{version}` and
-  `{stream}:deleted:{position}`, typed or raw payloads ([relay.md](../relay.md#the-wire-contract)).
+- One wire contract for every sink: the stream id as key, CloudEvents attributes as headers, typed or raw
+  payloads ([0019](0019-relay-wire-contract-cloudevents.md), [relay.md](../relay.md#the-wire-contract)).
 - Consumers dedupe on the stream's version. A stream deletion is terminal: nothing of the stream is applied
   after it, as a late or fenced publish can follow it.
 - No exactly-once into Kafka in the first release. It needs the relay's position inside the Kafka

@@ -23,6 +23,7 @@ alternatives it was chosen over. The other docs say what pges does; these say wh
 | [0016](0016-no-dcb-in-0-2.md) | No DCB in 0.2; it may return as an option script with its own scope. |
 | [0017](0017-trust-boundary-and-bounded-lock-waits.md) | Connected roles are trusted for availability only; lock waits are bounded; functions pin `search_path`. |
 | [0018](0018-relay-at-least-once-handler.md) | The relay is an at-least-once `run` handler with gapless sinks; consumers dedupe by version and treat deletions as terminal. |
+| [0019](0019-relay-wire-contract-cloudevents.md) | Relayed messages are CloudEvents 1.0 in binary mode on the Kafka and NATS bindings; ids include the destination. |
 
 ## When to write one
 

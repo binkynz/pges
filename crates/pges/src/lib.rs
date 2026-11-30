@@ -45,11 +45,11 @@
 )]
 #![cfg_attr(
     feature = "relay",
-    doc = " | [`relay`] | `pges-relay` | publishes log events to Kafka or NATS JetStream as an at-least-once subscription handler; consumer decode and dedupe |"
+    doc = " | [`relay`] | `pges-relay` | publishes log events to Kafka or NATS JetStream as CloudEvents, as an at-least-once subscription handler; consumer decode and dedupe |"
 )]
 #![cfg_attr(
     not(feature = "relay"),
-    doc = " | `relay` | `pges-relay` | publishes log events to Kafka or NATS JetStream as an at-least-once subscription handler; consumer decode and dedupe |"
+    doc = " | `relay` | `pges-relay` | publishes log events to Kafka or NATS JetStream as CloudEvents, as an at-least-once subscription handler; consumer decode and dedupe |"
 )]
 //!
 //! Each module is the crate itself, so its documentation is the crate's, and a path such as
