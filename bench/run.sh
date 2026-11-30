@@ -231,6 +231,17 @@ standby_down() {
 		die "the slot pges_standby is still in use"
 }
 
+# The kernel release without its flavour suffix (-generic, or a provider's name).
+kernel_release() { uname -r | sed -E 's/-[a-z][a-z0-9]*$//'; }
+
+# The size and kind of the disk holding $1, without its device name or model, which can name a provider.
+data_disk() {
+	local parent
+	parent=$(lsblk -n -o PKNAME -p "$1" 2>/dev/null | head -1 || true)
+	lsblk -n -d -o SIZE,ROTA "${parent:-$1}" 2>/dev/null |
+		awk '{ print $1, ($2 == "1" ? "rotational" : "SSD") }' || true
+}
+
 describe_machine() {
 	log "describing the machine"
 	local data_dir device
@@ -242,20 +253,18 @@ describe_machine() {
 		echo "$commit"
 		echo "## date"
 		date -u +%FT%TZ
-		# Not uname -a: the host name stays out of the results.
-		echo "## uname -srvmo"
-		uname -srvmo
-		echo "## /etc/os-release"
-		cat /etc/os-release
-		echo "## lscpu"
-		lscpu
-		echo "## free -g"
-		free -g
-		echo "## lsblk"
-		# No MODEL column: a cloud disk's model names its provider.
-		lsblk -o NAME,SIZE,TYPE,ROTA,MOUNTPOINTS
-		echo "## data directory: $data_dir on $device"
-		df -h "$data_dir"
+		# Only what describes the hardware class. No host name, hypervisor vendor, BIOS, board or product
+		# strings, device names or disk models: those can name the hosting provider.
+		echo "## kernel"
+		kernel_release
+		echo "## OS"
+		(. /etc/os-release && echo "$PRETTY_NAME")
+		echo "## CPU"
+		lscpu | grep -E '^(Architecture|Model name|CPU\(s\)|Thread\(s\) per core|Core\(s\) per socket|Socket\(s\)):'
+		echo "## memory"
+		free -g | awk '/^Mem:/ { print $2 " GiB" }'
+		echo "## data disk"
+		data_disk "$device"
 		echo "## PostgreSQL"
 		sql "SELECT version()"
 		echo "## PostgreSQL settings not at their default"
@@ -266,14 +275,13 @@ describe_machine() {
 	local settings disk
 	settings=$(sql "SELECT coalesce(json_object_agg(name, current_setting(name) ORDER BY name), '{}')
 	                FROM pg_settings WHERE source NOT IN ('default', 'override', 'client', 'session')")
-	disk=$(lsblk -n -d -o NAME,SIZE,ROTA "$(lsblk -n -o PKNAME -p "$device" 2>/dev/null | head -1 || true)" 2>/dev/null |
-		awk '{ $3 = ($3 == "1" ? "rotational" : "SSD"); print }' || true)
+	disk=$(data_disk "$device")
 	jq -n \
 		--arg commit "$commit" --argjson dirty "$dirty" --arg date "$(date -u +%FT%TZ)" \
 		--argjson quick "$([[ $quick == 1 ]] && echo true || echo false)" \
 		--arg cpus "$(nproc)" --arg cpu_model "$(lscpu | sed -n 's/^Model name: *//p' | head -1)" \
 		--arg memory_gib "$(($(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) / 1048576))" \
-		--arg disk "${disk:-$device}" --arg kernel "$(uname -r)" \
+		--arg disk "${disk:-?}" --arg kernel "$(kernel_release)" \
 		--arg os "$(. /etc/os-release && echo "$PRETTY_NAME")" \
 		--arg version "$(sql "SHOW server_version")" --argjson settings "$settings" \
 		--arg client "$( ((managed)) && echo "pges-bench on the same machine, over the Unix socket" || echo "an external server")" \
