@@ -1,8 +1,9 @@
 //! A sink publishing to Kafka (feature `kafka`).
 //!
-//! [`KafkaSink`] publishes each message to `{prefix}.{category}`, keyed by the stream id as text, with the
-//! [`wire`](crate::wire) headers, the message id among them. The default partitioner hashes the
-//! key, so a stream's messages share a partition and keep their order while the topic's partition count
+//! [`KafkaSink`] publishes each message to `{prefix}.{category}`, keyed by the stream id as text, as a
+//! CloudEvent in binary content mode on the Kafka binding ([`wire::Binding::Kafka`]): attributes in `ce_*`
+//! headers, the media type in `content-type`, the event's data as the value. The default partitioner hashes
+//! the key, so a stream's messages share a partition and keep their order while the topic's partition count
 //! stays the same. The relay does not create topics.
 //!
 //! # No gaps
@@ -34,11 +35,11 @@
 //!
 //! Such a request's messages can land after the retry's, so an older version can follow a newer one.
 //! Consumers dedupe on the version, which drops it. A late message can also follow the stream's deletion;
-//! only a consumer that treats the deletion as terminal ([`Dedupe::deleted`](crate::dedupe::Dedupe::deleted))
-//! drops it. With [`tombstones`](KafkaSink::tombstones) on a compacted topic, such a late message brings a
-//! deleted stream back into the topic; that use needs Kafka transactions, which are planned.
+//! only a consumer that treats the deletion as terminal ([`Dedupe`](crate::dedupe::Dedupe)) drops it. With
+//! [`Deletions::Tombstone`] on a compacted topic, such a late message brings a deleted stream back into the
+//! topic; that use needs Kafka transactions, which are planned.
 
-use std::{fmt, time::Duration};
+use std::{borrow::Cow, fmt, time::Duration};
 
 use rdkafka::{
     ClientConfig,
@@ -48,9 +49,9 @@ use rdkafka::{
 };
 use tokio::task::JoinHandle;
 
-use pges_core::interval;
+use pges_core::{category, interval};
 
-use crate::{message, sink};
+use crate::{message, sink, wire};
 
 /// How long a batch may take, from the first send to the last acknowledgement, by default. Above
 /// librdkafka's default `topic.metadata.propagation.max.ms` (30 s), so a missing topic fails as a missing
@@ -81,6 +82,169 @@ const IN_FLIGHT: &[&str] = &["max.in.flight.requests.per.connection", "max.in.fl
 /// Enables transactions, which the sink does not use.
 const TRANSACTIONAL_ID: &str = "transactional.id";
 
+/// A topic prefix: the sink publishes to `{prefix}.{category}`.
+///
+/// One or more of the characters Kafka allows in a topic name (ASCII letters, digits, `.`, `_` and `-`), at
+/// most [`TopicPrefix::MAX_LEN`] of them, so that every topic built from it, with a dot and a category name
+/// of up to 40 characters, stays within Kafka's 249. Write a literal with
+/// [`topic_prefix!`](crate::topic_prefix!); parse one read at run time with [`TopicPrefix::parse`].
+///
+/// ```
+/// use pges_relay::kafka;
+///
+/// const SHOP: kafka::TopicPrefix = pges_relay::topic_prefix!("shop");
+///
+/// assert_eq!(SHOP.as_str(), "shop");
+/// assert!(kafka::TopicPrefix::parse("shop events").is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TopicPrefix(Cow<'static, str>);
+
+impl TopicPrefix {
+    /// The longest prefix: Kafka's 249 less a dot and the longest category name.
+    pub const MAX_LEN: usize = MAX_TOPIC_LEN - 1 - category::CategoryName::MAX_LEN;
+
+    /// Validates a static prefix. For a literal, [`topic_prefix!`](crate::topic_prefix!) turns an invalid
+    /// one into a compile error instead.
+    pub const fn new(prefix: &'static str) -> Result<Self, TopicError> {
+        match validate_topic(prefix.as_bytes(), Self::MAX_LEN) {
+            Ok(()) => Ok(Self(Cow::Borrowed(prefix))),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Validates a prefix read at run time.
+    pub fn parse(prefix: impl Into<String>) -> Result<Self, TopicError> {
+        let prefix = prefix.into();
+        validate_topic(prefix.as_bytes(), Self::MAX_LEN)?;
+
+        Ok(Self(Cow::Owned(prefix)))
+    }
+
+    /// The prefix.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The topic of `category` under this prefix, `{prefix}.{category}`.
+    pub fn topic(&self, category: category::CategoryName) -> Topic {
+        Topic(Cow::Owned(format!("{}.{category}", self.0)))
+    }
+
+    pub(crate) const fn borrowed(prefix: &'static str) -> Self {
+        Self(Cow::Borrowed(prefix))
+    }
+}
+
+impl fmt::Display for TopicPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A Kafka topic name: one to 249 ASCII letters, digits, `.`, `_` and `-`, and not `.` or `..`. What a
+/// custom route ([`KafkaSink::topic`]) returns; build the topics once, at startup, so a bad name fails there.
+/// Write a literal with [`topic!`](crate::topic!); parse one read at run time with [`Topic::parse`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Topic(Cow<'static, str>);
+
+impl Topic {
+    /// Validates a static topic name. For a literal, [`topic!`](crate::topic!) turns an invalid one into a
+    /// compile error instead.
+    pub const fn new(topic: &'static str) -> Result<Self, TopicError> {
+        match validate_topic(topic.as_bytes(), MAX_TOPIC_LEN) {
+            Ok(()) => Ok(Self(Cow::Borrowed(topic))),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Validates a topic name read at run time.
+    pub fn parse(topic: impl Into<String>) -> Result<Self, TopicError> {
+        let topic = topic.into();
+        validate_topic(topic.as_bytes(), MAX_TOPIC_LEN)?;
+
+        Ok(Self(Cow::Owned(topic)))
+    }
+
+    /// The topic name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) const fn borrowed(topic: &'static str) -> Self {
+        Self(Cow::Borrowed(topic))
+    }
+}
+
+impl fmt::Display for Topic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Why a string is not a [`Topic`] or [`TopicPrefix`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum TopicError {
+    /// The name is empty.
+    #[error("a topic name cannot be empty")]
+    Empty,
+    /// The name is longer than allowed: 249 for a topic, [`TopicPrefix::MAX_LEN`] for a prefix.
+    #[error("the topic name is too long")]
+    TooLong,
+    /// The name has a character Kafka does not allow, or is `.` or `..`.
+    #[error(
+        "a topic name has only ASCII letters, digits, '.', '_' and '-', and is not '.' or '..'"
+    )]
+    Invalid,
+}
+
+/// A [`TopicPrefix`] from a literal, checked at compile time (feature `kafka`).
+///
+/// ```compile_fail
+/// let invalid = pges_relay::topic_prefix!("shop events");
+/// ```
+#[macro_export]
+macro_rules! topic_prefix {
+    ($prefix:expr $(,)?) => {{
+        const PREFIX: $crate::kafka::TopicPrefix = $crate::__private::topic_prefix($prefix);
+
+        PREFIX
+    }};
+}
+
+/// A [`Topic`] from a literal, checked at compile time (feature `kafka`).
+///
+/// ```
+/// const AUDIT: pges_relay::kafka::Topic = pges_relay::topic!("shop.audit");
+/// ```
+///
+/// ```compile_fail
+/// let invalid = pges_relay::topic!("..");
+/// ```
+#[macro_export]
+macro_rules! topic {
+    ($topic:expr $(,)?) => {{
+        const TOPIC: $crate::kafka::Topic = $crate::__private::topic($topic);
+
+        TOPIC
+    }};
+}
+
+/// What [`KafkaSink`] sends for a stream deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Deletions {
+    /// A message with an empty value.
+    EmptyValue,
+    /// A tombstone: a null value, so a compacted topic drops the stream's messages. This is how the
+    /// CloudEvents Kafka binding writes an event with no data.
+    ///
+    /// After a failed batch, a message the broker appends late can follow the tombstone and bring the stream
+    /// back in a compacted topic (see [the module docs](self)).
+    Tombstone,
+}
+
 /// Publishes to Kafka through an idempotent, gapless producer.
 ///
 /// [`publish`](sink::Sink::publish) queues every message of the batch in order, then waits for every
@@ -99,19 +263,16 @@ const TRANSACTIONAL_ID: &str = "transactional.id";
 /// could not be queued are not sent. After a delivery failure or a timeout, the sink retires its producer
 /// (see [the module docs](self)) and builds a new one from the same configuration for the next batch.
 ///
-/// - [`sink::SinkError::Transient`]: the batch took longer than the delivery timeout, a broker could not
+/// - [`sink::PublishError::Transient`]: the batch took longer than the delivery timeout, a broker could not
 ///   be reached, a partition had no leader, the producer hit a fatal error (librdkafka's idempotence or
 ///   gapless guarantee), a new producer could not be created, the previous producer was still being
 ///   retired after the delivery timeout, or the broker returned another retriable error.
-/// - [`sink::SinkError::Fatal`]: the topic does not exist (with topic auto-creation off) or its name is
-///   invalid, a message is larger than the producer or the broker accepts, or the client is not
-///   authenticated or not authorized. A batch with both returns a fatal error.
-/// - [`sink::SinkError::Fatal`], with nothing of the batch sent: a header name is not valid
-///   ([`is_valid_header_name`](crate::wire::is_valid_header_name)). Kafka could send it, but NATS could not,
-///   and both sinks take the same messages.
+/// - [`sink::PublishError::Fatal`]: the topic does not exist (with topic auto-creation off), a message is
+///   larger than the producer or the broker accepts, or the client is not authenticated or not authorized. A
+///   batch with both returns a fatal error.
 pub struct KafkaSink {
     producer: Producer,
-    topic: Topic,
+    route: Route,
     deletions: Deletions,
     delivery_timeout: interval::Interval,
 }
@@ -126,39 +287,36 @@ impl KafkaSink {
     ///
     /// # Errors
     ///
-    /// - [`ConfigError::Conflict`]: `config` sets one of those to another value, or sets more than
-    ///   [`MAX_IN_FLIGHT`] requests in flight.
+    /// - [`ConfigError::Conflict`]: `config` sets one of those to another value.
+    /// - [`ConfigError::InFlightOutOfRange`]: `config` sets the requests in flight to 0, more than
+    ///   [`MAX_IN_FLIGHT`], or not a number.
     /// - [`ConfigError::Transactional`]: `config` sets `transactional.id`.
     /// - [`ConfigError::Producer`]: librdkafka rejected the configuration.
-    pub fn new(mut config: ClientConfig, prefix: impl Into<String>) -> Result<Self, ConfigError> {
+    pub fn new(mut config: ClientConfig, prefix: TopicPrefix) -> Result<Self, ConfigError> {
         fix(&mut config)?;
         let producer = Producer::new(config)?;
 
         Ok(Self {
             producer,
-            topic: Topic::Prefix(prefix.into()),
-            deletions: Deletions::Message,
+            route: Route::Prefix(prefix),
+            deletions: Deletions::EmptyValue,
             delivery_timeout: DEFAULT_DELIVERY_TIMEOUT,
         })
     }
 
-    /// Chooses each message's topic with `topic` in place of `{prefix}.{category}`. A stream's messages
+    /// Chooses each message's topic with `route` in place of `{prefix}.{category}`. A stream's messages
     /// keep their order only within one topic, so all of a stream's messages should go to the same one.
     pub fn topic(
         mut self,
-        topic: impl Fn(&message::OutboundMessage) -> String + Send + 'static,
+        route: impl Fn(&message::OutboundMessage) -> Topic + Send + 'static,
     ) -> Self {
-        self.topic = Topic::Custom(Box::new(topic));
+        self.route = Route::Custom(Box::new(route));
         self
     }
 
-    /// Sends stream deletions as tombstones, with a null value, so a compacted topic drops the stream's
-    /// messages. By default a deletion is a message with an empty value.
-    ///
-    /// After a failed batch, a message the broker appends late can follow the tombstone and bring the
-    /// stream back in a compacted topic (see [the module docs](self)).
-    pub fn tombstones(mut self) -> Self {
-        self.deletions = Deletions::Tombstone;
+    /// What to send for a stream deletion; [`Deletions::EmptyValue`] by default.
+    pub fn deletions(mut self, deletions: Deletions) -> Self {
+        self.deletions = deletions;
         self
     }
 
@@ -174,18 +332,17 @@ impl sink::Sink for KafkaSink {
     async fn publish(
         &mut self,
         messages: &[message::OutboundMessage],
-    ) -> Result<(), sink::SinkError> {
-        sink::check_header_names(messages)?;
+    ) -> Result<(), sink::PublishError> {
         // Topics first: the closure need not be `Sync` when only the producer is held across awaits.
-        let topics: Vec<_> = messages.iter().map(|m| self.topic.of(m)).collect();
+        let topics: Vec<_> = messages.iter().map(|m| self.route.of(m)).collect();
         self.producer
             .retired(self.delivery_timeout.get())
             .await
-            .map_err(|error| sink::SinkError::Transient(Box::new(error)))?;
+            .map_err(|error| sink::PublishError::Transient(Box::new(error)))?;
         let producer = self
             .producer
             .current()
-            .map_err(|error| sink::SinkError::Transient(Box::new(error)))?;
+            .map_err(|error| sink::PublishError::Transient(Box::new(error)))?;
         let send = send(producer, self.deletions, messages, &topics);
         let sent = tokio::time::timeout(self.delivery_timeout.get(), send).await;
 
@@ -193,7 +350,9 @@ impl sink::Sink for KafkaSink {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(failure)) => failure,
             Err(_) => Failure {
-                error: sink::SinkError::Transient(Box::new(TimedOut(self.delivery_timeout.get()))),
+                error: sink::PublishError::Transient(Box::new(TimedOut(
+                    self.delivery_timeout.get(),
+                ))),
                 replace: Replace::Producer,
             },
         };
@@ -208,7 +367,7 @@ impl sink::Sink for KafkaSink {
 impl fmt::Debug for KafkaSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KafkaSink")
-            .field("topic", &self.topic)
+            .field("route", &self.route)
             .field("deletions", &self.deletions)
             .field("delivery_timeout", &self.delivery_timeout)
             .finish_non_exhaustive()
@@ -227,7 +386,18 @@ pub enum ConfigError {
         /// The value in the configuration.
         value: String,
         /// The value the sink needs.
-        required: String,
+        required: &'static str,
+    },
+    /// The configuration sets the requests in flight per connection to a value outside 1 to `max`: an
+    /// idempotent producer keeps its order only up to [`MAX_IN_FLIGHT`].
+    #[error("the sink needs {key} from 1 to {max}, the configuration sets {value}")]
+    InFlightOutOfRange {
+        /// The setting.
+        key: String,
+        /// The value in the configuration.
+        value: String,
+        /// The highest value the sink accepts.
+        max: u32,
     },
     /// The configuration sets `transactional.id`; the sink does not use transactions.
     #[error("the sink does not use transactions; remove transactional.id")]
@@ -242,7 +412,7 @@ async fn send(
     producer: &FutureProducer,
     deletions: Deletions,
     messages: &[message::OutboundMessage],
-    topics: &[String],
+    topics: &[Topic],
 ) -> Result<(), Failure> {
     let mut queued = Vec::with_capacity(messages.len());
     let mut not_queued = None;
@@ -278,18 +448,19 @@ async fn send(
 async fn queue(
     producer: &FutureProducer,
     deletions: Deletions,
-    topic: &str,
+    topic: &Topic,
     message: &message::OutboundMessage,
     queued: &mut Vec<DeliveryFuture>,
 ) -> Result<DeliveryFuture, Queue> {
-    let key = message.key.to_string();
-    let tombstone = message.kind == message::Kind::Deleted && deletions == Deletions::Tombstone;
+    let key = message.stream_id.to_string();
+    let tombstone =
+        matches!(message.body, message::Body::Deleted) && deletions == Deletions::Tombstone;
     loop {
-        let mut record = FutureRecord::<str, [u8]>::to(topic)
+        let mut record = FutureRecord::<str, [u8]>::to(topic.as_str())
             .key(key.as_str())
             .headers(headers(message));
         if !tombstone {
-            record = record.payload(&message.payload[..]);
+            record = record.payload(message.payload());
         }
 
         match producer.send_result(record) {
@@ -407,40 +578,32 @@ struct StillRetiring(Duration);
 #[error("could not create a new Kafka producer")]
 struct NotCreated(#[source] KafkaError);
 
-enum Topic {
-    Prefix(String),
-    Custom(Box<dyn Fn(&message::OutboundMessage) -> String + Send>),
+enum Route {
+    Prefix(TopicPrefix),
+    Custom(Box<dyn Fn(&message::OutboundMessage) -> Topic + Send>),
 }
 
-impl fmt::Debug for Topic {
+impl fmt::Debug for Route {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Prefix(prefix) => f.debug_tuple("Prefix").field(prefix).finish(),
+            Self::Prefix(prefix) => f.debug_tuple("Prefix").field(&prefix.as_str()).finish(),
             Self::Custom(_) => f.write_str("Custom"),
         }
     }
 }
 
-impl Topic {
-    fn of(&self, message: &message::OutboundMessage) -> String {
+impl Route {
+    fn of(&self, message: &message::OutboundMessage) -> Topic {
         match self {
-            Self::Prefix(prefix) => format!("{prefix}.{}", message.category),
-            Self::Custom(topic) => topic(message),
+            Self::Prefix(prefix) => prefix.topic(message.destination),
+            Self::Custom(route) => route(message),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Deletions {
-    /// A message with an empty value.
-    Message,
-    /// A null value.
-    Tombstone,
-}
-
 /// A failed batch and whether its producer may be reused.
 struct Failure {
-    error: sink::SinkError,
+    error: sink::PublishError,
     replace: Replace,
 }
 
@@ -464,7 +627,7 @@ async fn acknowledged(
     producer: &FutureProducer,
     queued: Vec<DeliveryFuture>,
 ) -> Result<(), Failure> {
-    let mut error: Option<sink::SinkError> = None;
+    let mut error: Option<sink::PublishError> = None;
     for delivery in queued {
         // A fatal producer may never resolve the rest: the batch has failed, so stop waiting.
         if error.is_some() && producer.client().fatal_error().is_some() {
@@ -473,7 +636,7 @@ async fn acknowledged(
         let failed = match delivery.await {
             Ok(Ok(_)) => continue,
             Ok(Err((failed, _))) => classify(failed),
-            Err(canceled) => sink::SinkError::Transient(Box::new(canceled)),
+            Err(canceled) => sink::PublishError::Transient(Box::new(canceled)),
         };
         error = Some(match error {
             None => failed,
@@ -490,32 +653,33 @@ async fn acknowledged(
     }
 }
 
-fn worst(a: sink::SinkError, b: sink::SinkError) -> sink::SinkError {
+fn worst(a: sink::PublishError, b: sink::PublishError) -> sink::PublishError {
     match (&a, &b) {
-        (sink::SinkError::Transient(_), sink::SinkError::Fatal(_)) => b,
+        (sink::PublishError::Transient(_), sink::PublishError::Fatal(_)) => b,
         _ => a,
     }
 }
 
 fn headers(message: &message::OutboundMessage) -> OwnedHeaders {
-    let mut headers = OwnedHeaders::new_with_capacity(message.headers.len());
-    for (name, value) in &message.headers {
+    let rendered = message.headers(wire::Binding::Kafka);
+    let mut headers = OwnedHeaders::new_with_capacity(rendered.len());
+    for (name, value) in &rendered {
         headers = headers.insert(Header {
             key: name.as_ref(),
-            value: Some(value.as_str()),
+            value: Some(value.as_ref()),
         });
     }
 
     headers
 }
 
-fn classify(error: KafkaError) -> sink::SinkError {
+fn classify(error: KafkaError) -> sink::PublishError {
     let fatal = error.rdkafka_error_code().is_some_and(is_permanent);
 
     if fatal {
-        sink::SinkError::Fatal(Box::new(error))
+        sink::PublishError::Fatal(Box::new(error))
     } else {
-        sink::SinkError::Transient(Box::new(error))
+        sink::PublishError::Transient(Box::new(error))
     }
 }
 
@@ -574,7 +738,11 @@ fn fix(config: &mut ClientConfig) -> Result<(), ConfigError> {
     for name in IN_FLIGHT {
         if let Some(value) = config.get(name) {
             if !matches!(value.trim().parse::<u32>(), Ok(1..=MAX_IN_FLIGHT)) {
-                return Err(conflict(name, value, &format!("1 to {MAX_IN_FLIGHT}")));
+                return Err(ConfigError::InFlightOutOfRange {
+                    key: (*name).to_owned(),
+                    value: value.to_owned(),
+                    max: MAX_IN_FLIGHT,
+                });
             }
             set = true;
         }
@@ -595,12 +763,37 @@ fn same_value(value: &str, required: &str) -> bool {
     value == required
 }
 
-fn conflict(name: &str, value: &str, required: &str) -> ConfigError {
+fn conflict(name: &str, value: &str, required: &'static str) -> ConfigError {
     ConfigError::Conflict {
         key: name.to_owned(),
         value: value.to_owned(),
-        required: required.to_owned(),
+        required,
     }
+}
+
+/// Kafka's longest topic name.
+pub(crate) const MAX_TOPIC_LEN: usize = 249;
+
+/// The rule behind [`Topic`] and [`TopicPrefix`]: one to `max` of Kafka's legal characters, not `.` or `..`.
+pub(crate) const fn validate_topic(name: &[u8], max: usize) -> Result<(), TopicError> {
+    if name.is_empty() {
+        return Err(TopicError::Empty);
+    }
+    if name.len() > max {
+        return Err(TopicError::TooLong);
+    }
+    if matches!(name, b"." | b"..") {
+        return Err(TopicError::Invalid);
+    }
+    let mut at = 0;
+    while at < name.len() {
+        if !name[at].is_ascii_alphanumeric() && !matches!(name[at], b'.' | b'_' | b'-') {
+            return Err(TopicError::Invalid);
+        }
+        at += 1;
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -651,7 +844,7 @@ mod tests {
         assert_eq!(config.get("message.timeout.ms"), None);
         assert_eq!(config.get("max.in.flight"), Some("2"));
         assert_eq!(config.get("max.in.flight.requests.per.connection"), None);
-        KafkaSink::new(config, "t").unwrap();
+        KafkaSink::new(config, crate::topic_prefix!("t")).unwrap();
     }
 
     #[test]
@@ -663,14 +856,24 @@ mod tests {
             ("request.required.acks", "0"),
             ("message.timeout.ms", "30000"),
             ("delivery.timeout.ms", "300000"),
-            ("max.in.flight.requests.per.connection", "6"),
-            ("max.in.flight", "0"),
-            ("max.in.flight", "many"),
         ];
         for (key, value) in refused {
             let error = fix(&mut config(&[(key, value)])).unwrap_err();
             assert!(
                 matches!(&error, ConfigError::Conflict { key: k, value: v, .. } if k == key && v == value),
+                "{key}={value}: {error:?}"
+            );
+        }
+        let out_of_range = [
+            ("max.in.flight.requests.per.connection", "6"),
+            ("max.in.flight", "0"),
+            ("max.in.flight", "many"),
+        ];
+        for (key, value) in out_of_range {
+            let error = fix(&mut config(&[(key, value)])).unwrap_err();
+            assert!(
+                matches!(&error, ConfigError::InFlightOutOfRange { key: k, value: v, max: MAX_IN_FLIGHT }
+                    if k == key && v == value),
                 "{key}={value}: {error:?}"
             );
         }
@@ -681,20 +884,25 @@ mod tests {
 
     #[test]
     fn debug_shows_the_settings_not_the_producer() {
-        let sink = KafkaSink::new(config(&[]), "shop").unwrap().tombstones();
-        let relay = crate::relay::Relay::new(sink, crate::map::Raw::new());
+        let sink = KafkaSink::new(config(&[]), crate::topic_prefix!("shop"))
+            .unwrap()
+            .deletions(Deletions::Tombstone);
+        let relay = crate::Relay::new(crate::map::Raw::new(), sink);
 
         let text = format!("{relay:?}");
 
-        assert!(text.contains(r#"topic: Prefix("shop")"#), "{text}");
+        assert!(text.contains(r#"route: Prefix("shop")"#), "{text}");
         assert!(text.contains("deletions: Tombstone"), "{text}");
     }
 
     #[test]
     fn new_rejects_an_invalid_config() {
-        let error = KafkaSink::new(config(&[("no.such.setting", "1")]), "t")
-            .err()
-            .unwrap();
+        let error = KafkaSink::new(
+            config(&[("no.such.setting", "1")]),
+            crate::topic_prefix!("t"),
+        )
+        .err()
+        .unwrap();
 
         assert!(matches!(error, ConfigError::Producer(_)), "{error:?}");
     }
@@ -714,7 +922,7 @@ mod tests {
         ];
         for code in fatal {
             let class = classify(KafkaError::MessageProduction(code));
-            assert!(matches!(class, sink::SinkError::Fatal(_)), "{code:?}");
+            assert!(matches!(class, sink::PublishError::Fatal(_)), "{code:?}");
         }
         let transient = [
             Code::QueueFull,
@@ -733,9 +941,53 @@ mod tests {
         ];
         for code in transient {
             let class = classify(KafkaError::MessageProduction(code));
-            assert!(matches!(class, sink::SinkError::Transient(_)), "{code:?}");
+            assert!(
+                matches!(class, sink::PublishError::Transient(_)),
+                "{code:?}"
+            );
         }
         let canceled = classify(KafkaError::Canceled);
-        assert!(matches!(canceled, sink::SinkError::Transient(_)));
+        assert!(matches!(canceled, sink::PublishError::Transient(_)));
+    }
+
+    #[test]
+    fn topics_and_prefixes() {
+        let longest_prefix = "p".repeat(TopicPrefix::MAX_LEN);
+        let prefix = TopicPrefix::parse(longest_prefix.clone()).unwrap();
+        let longest_category = category::CategoryName::parse("c".repeat(40)).unwrap();
+        let topic = prefix.topic(longest_category);
+        assert_eq!(topic.as_str().len(), MAX_TOPIC_LEN);
+        assert_eq!(Topic::parse(topic.as_str()), Ok(topic.clone()));
+        assert_eq!(
+            TopicPrefix::parse(format!("{longest_prefix}p")),
+            Err(TopicError::TooLong)
+        );
+        assert_eq!(
+            Topic::parse("t".repeat(MAX_TOPIC_LEN + 1)),
+            Err(TopicError::TooLong)
+        );
+
+        for valid in ["shop", "shop.v1", "Shop_events-2", "..x"] {
+            assert_eq!(TopicPrefix::parse(valid).unwrap().as_str(), valid);
+            assert_eq!(Topic::parse(valid).unwrap().to_string(), valid);
+        }
+        assert_eq!(TopicPrefix::parse(""), Err(TopicError::Empty));
+        assert_eq!(Topic::parse(""), Err(TopicError::Empty));
+        for invalid in ["shop events", "shop/x", "caf\u{e9}", "a*", ".", ".."] {
+            assert_eq!(
+                TopicPrefix::parse(invalid),
+                Err(TopicError::Invalid),
+                "{invalid}"
+            );
+            assert_eq!(Topic::parse(invalid), Err(TopicError::Invalid), "{invalid}");
+        }
+
+        const SHOP: TopicPrefix = crate::topic_prefix!("shop");
+        const AUDIT: Topic = crate::topic!("shop.audit");
+        assert_eq!(
+            SHOP.topic(pges_core::category!("orders")).as_str(),
+            "shop.orders"
+        );
+        assert_eq!(AUDIT, Topic::new("shop.audit").unwrap());
     }
 }

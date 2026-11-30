@@ -2150,6 +2150,7 @@ dependencies = [
  "pges-core",
  "pges-derive",
  "pges-postgres",
+ "pges-relay",
  "pges-sequencer",
  "pges-subscribe",
  "pges-testing",

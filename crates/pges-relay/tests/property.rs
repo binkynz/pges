@@ -1,12 +1,11 @@
-//! Ordering under random inputs, without a broker. The relay, over arbitrary interleavings of streams cut into
-//! arbitrary batches with sink failures part-way through, publishes each stream's versions without a gap,
-//! and a consumer with `Dedupe` applies each exactly once. `Dedupe`, over arbitrary at-least-once delivery
-//! sequences (repeated runs, late old versions, a deletion anywhere), applies a gap-free prefix of each
-//! stream's versions and nothing after its deletion.
+//! Ordering under random inputs, without a broker. The mappers keep the log's position order. The relay, over
+//! arbitrary interleavings of streams cut into arbitrary batches with sink failures part-way through,
+//! publishes each stream's versions without a gap, and a consumer that decodes each message and asks
+//! `Dedupe::check` applies each exactly once. `Dedupe`, over arbitrary at-least-once delivery sequences
+//! (repeated runs, late old versions, a deletion anywhere), applies a gap-free prefix of each stream's
+//! versions and nothing after its deletion.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-mod common;
 
 use std::collections::BTreeMap;
 
@@ -14,9 +13,12 @@ use bytes::Bytes;
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use common::memory;
 use pges_core::{category, commit, event, metadata, position, stream, version};
-use pges_relay::{dedupe, map, message, relay, sink, wire};
+use pges_relay::{
+    consume, dedupe,
+    map::{self, Mapper as _},
+    message, sink, wire,
+};
 use pges_subscribe::{batch, handler::Handler as _};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, pges_derive::Event)]
@@ -134,7 +136,7 @@ fn relay_log(
     batches: &[BatchPlan],
     mapping: Mapping,
 ) -> Vec<message::OutboundMessage> {
-    let sink = memory::MemorySink::new();
+    let sink = sink::Memory::new();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -144,17 +146,13 @@ fn relay_log(
     runtime.block_on(async {
         match mapping {
             Mapping::Raw => {
-                let mut relay = relay::Relay::new(sink.clone(), map::Raw::new());
+                let mut relay = pges_relay::Relay::new(map::Raw::new(), sink.clone());
                 while records.peek().is_some() {
                     publish(&mut relay, &sink, &mut records, plans.next().unwrap()).await;
                 }
             }
             Mapping::Typed => {
-                let mapper = map::Typed::new().map::<JobEvent, PublicJob>(|e| {
-                    let JobEvent::Noted { n } = e.event;
-                    Some(PublicJob::Noted { n })
-                });
-                let mut relay = relay::Relay::new(sink.clone(), mapper);
+                let mut relay = pges_relay::Relay::new(typed(), sink.clone());
                 while records.peek().is_some() {
                     publish(&mut relay, &sink, &mut records, plans.next().unwrap()).await;
                 }
@@ -166,26 +164,27 @@ fn relay_log(
 }
 
 /// Handles the next batch as a subscription does: retried from its start until the handler returns `Ok`.
+fn typed() -> map::Typed {
+    map::Typed::new()
+        .map::<JobEvent, PublicJob>(|e| {
+            let JobEvent::Noted { n } = e.event;
+            Some(PublicJob::Noted { n })
+        })
+        .unwrap()
+        .deletions(map::Deletions::Forward)
+}
+
 async fn publish<M: map::Mapper>(
-    relay: &mut relay::Relay<memory::MemorySink, M>,
-    sink: &memory::MemorySink,
+    relay: &mut pges_relay::Relay<M, sink::Memory>,
+    sink: &sink::Memory,
     records: &mut impl Iterator<Item = batch::RawRecorded>,
     plan: &BatchPlan,
 ) {
     let batch = batch::Batch::for_tests(records.take(plan.size).collect(), event::OnUnknown::Fail);
     if let Some(n) = plan.fail_after {
-        sink.fail_after(n, sink::SinkError::Transient("injected".into()));
+        sink.fail_after(n, sink::PublishError::Transient("injected".into()));
     }
     while relay.handle(&batch).await.is_err() {}
-}
-
-fn version_of(message: &message::OutboundMessage) -> u64 {
-    let (_, value) = message
-        .headers
-        .iter()
-        .find(|(name, _)| *name == wire::VERSION)
-        .unwrap();
-    value.parse().unwrap()
 }
 
 /// One message as a consumer sees it.
@@ -193,6 +192,16 @@ fn version_of(message: &message::OutboundMessage) -> u64 {
 enum Delivery {
     Event(u64),
     Deleted,
+}
+
+/// `message` as a consumer of `binding` decodes it.
+fn decoded(
+    message: &message::OutboundMessage,
+    binding: wire::Binding,
+) -> consume::Envelope<PublicJob> {
+    let headers = message.headers(binding);
+
+    consume::decode(binding, headers.as_slice(), message.payload()).unwrap()
 }
 
 /// What a consumer applied of each stream, and the streams whose deletion it handled.
@@ -204,21 +213,33 @@ struct Consumer {
 }
 
 impl Consumer {
-    fn receive(&mut self, stream_id: stream::StreamId, delivery: Delivery) {
-        match delivery {
-            Delivery::Deleted if self.dedupe.is_deleted(&stream_id) => {}
-            Delivery::Deleted => {
-                self.dedupe.deleted(stream_id);
-                self.deleted.push(stream_id);
-            }
-            Delivery::Event(v) => {
-                let version = version::Version::new(v).unwrap();
-                if self.dedupe.should_apply(&stream_id, version) {
-                    self.applied.entry(stream_id).or_default().push(v);
-                    self.dedupe.applied(stream_id, version);
-                }
-            }
+    /// Applies `envelope` when `Dedupe::check` says so, then records it.
+    fn receive_envelope<T>(&mut self, envelope: &consume::Envelope<T>) {
+        if self.dedupe.check(envelope) != dedupe::Verdict::Apply {
+            return;
         }
+        match envelope.version() {
+            Some(version) => self
+                .applied
+                .entry(envelope.stream_id)
+                .or_default()
+                .push(version.get()),
+            None => self.deleted.push(envelope.stream_id),
+        }
+        self.dedupe.record(envelope);
+    }
+
+    fn receive(&mut self, stream_id: stream::StreamId, delivery: Delivery) {
+        let position = position::Position::new(1).unwrap();
+        let body = match delivery {
+            Delivery::Event(v) => consume::Body::Event {
+                version: version::Version::new(v).unwrap(),
+                commit_id: commit::CommitId::generate(),
+                event: (),
+            },
+            Delivery::Deleted => consume::Body::Deleted,
+        };
+        self.receive_envelope(&consume::Envelope::new(stream_id, JOBS, position, body));
     }
 }
 
@@ -249,6 +270,7 @@ proptest! {
         picks in prop::collection::vec(any::<u8>(), 1..64),
         batches in prop::collection::vec(batch_plan(), 1..8),
         mapping in prop_oneof![Just(Mapping::Raw), Just(Mapping::Typed)],
+        binding in prop_oneof![Just(wire::Binding::Kafka), Just(wire::Binding::Nats)],
     ) {
         let streams: Vec<_> = plans
             .into_iter()
@@ -262,17 +284,13 @@ proptest! {
         let mut highest: BTreeMap<stream::StreamId, u64> = BTreeMap::new();
         let mut consumer = Consumer::default();
         for message in &published {
-            let delivery = match message.kind {
-                message::Kind::Deleted => Delivery::Deleted,
-                _ => {
-                    let v = version_of(message);
-                    let last = highest.entry(message.key).or_default();
-                    prop_assert!(v <= *last + 1, "stream {}: v{v} after v{last}", message.key);
-                    *last = (*last).max(v);
-                    Delivery::Event(v)
-                }
-            };
-            consumer.receive(message.key, delivery);
+            let envelope = decoded(message, binding);
+            if let Some(v) = envelope.version().map(version::Version::get) {
+                let last = highest.entry(envelope.stream_id).or_default();
+                prop_assert!(v <= *last + 1, "stream {}: v{v} after v{last}", envelope.stream_id);
+                *last = (*last).max(v);
+            }
+            consumer.receive_envelope(&envelope);
         }
         for (stream_id, plan) in &streams {
             let applied = consumer.applied.get(stream_id).cloned().unwrap_or_default();
@@ -327,11 +345,48 @@ proptest! {
 
             let deleted = delivered.iter().any(|d| matches!(d, Delivery::Deleted));
             prop_assert_eq!(consumer.dedupe.is_deleted(stream_id), deleted);
+            prop_assert_eq!(consumer.deleted.iter().filter(|id| *id == stream_id).count(), usize::from(deleted));
             if deleted {
                 for v in 1..=MAX_EVENTS * 8 {
                     prop_assert!(!consumer.dedupe.should_apply(stream_id, version::Version::new(v).unwrap()));
+                    let late = consume::Envelope::new(
+                        *stream_id,
+                        JOBS,
+                        position::Position::new(v).unwrap(),
+                        consume::Body::Event {
+                            version: version::Version::new(v).unwrap(),
+                            commit_id: commit::CommitId::generate(),
+                            event: (),
+                        },
+                    );
+                    prop_assert_eq!(consumer.dedupe.check(&late), dedupe::Verdict::AfterDeletion);
                 }
             }
         }
+    }
+
+    #[test]
+    fn mappers_keep_position_order(
+        plans in prop::collection::vec(stream_plan(), 1..=MAX_STREAMS),
+        picks in prop::collection::vec(any::<u8>(), 1..64),
+        mapping in prop_oneof![Just(Mapping::Raw), Just(Mapping::Typed)],
+    ) {
+        let streams: Vec<_> = plans
+            .into_iter()
+            .map(|plan| (stream::StreamId::new_v7(), plan))
+            .collect();
+        let records = log(&streams, &picks);
+        prop_assume!(!records.is_empty());
+        let positions: Vec<u64> = records.iter().map(|r| r.position().get()).collect();
+        let batch = batch::Batch::for_tests(records, event::OnUnknown::Fail);
+
+        let messages = match mapping {
+            Mapping::Raw => map::Raw::new().messages(&batch).unwrap(),
+            Mapping::Typed => typed().messages(&batch).unwrap(),
+        };
+
+        // Every event and deletion of the log, one message each, in the log's order.
+        let mapped: Vec<u64> = messages.iter().map(|m| m.position.get()).collect();
+        prop_assert_eq!(mapped, positions);
     }
 }

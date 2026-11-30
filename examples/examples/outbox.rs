@@ -2,21 +2,21 @@
 //! work, a relay publishes each placed order to NATS JetStream as the public `OrderPlaced` event, and a
 //! consumer in another service reads the messages back and applies each order once, through `Dedupe`.
 //!
-//! The relay is an at-least-once subscription handler, so a restart can publish a run of messages again.
-//! The consumer drops them by stream and version. The example feeds the consumer every message twice, as a
-//! redelivery would.
+//! Each message is a CloudEvent on the NATS binding. The relay is an at-least-once subscription handler, so
+//! a restart can publish a run of messages again. The consumer drops them by stream and version. The example
+//! feeds the consumer every message twice, as a redelivery would.
 //!
 //! It needs a NATS server with JetStream: `NATS_URL` names one, or else a Docker container runs one. Run
 //! it with `cargo run -p pges-examples --example outbox`.
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use async_nats::jetstream::message::StreamMessage;
 use sqlx::Executor as _;
 
 use pges::core::{interval, stream, version};
-use pges::relay::{consume, dedupe, map, nats, relay};
+use pges::relay::{consume, dedupe, map, nats, wire};
 use pges::subscribe::subscription::StoreExt as _;
 use pges_examples::{harness, nats as server, shop, wait};
 
@@ -54,11 +54,11 @@ async fn outbox(env: &harness::Env) -> Result<()> {
         .execute("CREATE TABLE orders (order_id uuid PRIMARY KEY, sku text NOT NULL, quantity int NOT NULL)")
         .await?;
 
-    // The relay creates no JetStream streams: a stream captures the subjects, and its duplicate window
-    // lets the server drop a message the relay publishes twice.
+    // The relay creates no JetStream streams: a stream captures the sink's subjects, and its duplicate
+    // window lets the server drop a message the relay publishes twice.
     let topic = server::Topic::create().await?;
-    let subjects = format!("{}.>", topic.prefix);
-    nats::ensure_stream(&topic.js, &topic.name, &subjects, MIN_DUPLICATE_WINDOW).await?;
+    let sink = nats::NatsSink::new(topic.js.clone(), nats::SubjectPrefix::parse(&topic.prefix)?);
+    sink.ensure_stream(&topic.name, MIN_DUPLICATE_WINDOW).await?;
 
     // Maps `OrderEvent` to `PublicOrder`; `Shipped` is not public, so the mapping skips it. The relay
     // publishes to `{prefix}.public_orders`.
@@ -68,13 +68,12 @@ async fn outbox(env: &harness::Env) -> Result<()> {
                 Some(PublicOrder::OrderPlaced { sku: sku.clone(), quantity: *quantity })
             }
             shop::OrderEvent::Shipped => None,
-        });
-    let sink = nats::NatsSink::new(topic.js.clone(), topic.prefix.clone());
+        })?;
     let relay = store
         .subscription(pges::subscribe::subscription_name!("orders-relay.v1"))
         .category::<shop::OrderEvent>()
         .waker(env.waker())
-        .run(relay::Relay::new(sink, mapper))
+        .run(pges::relay::Relay::new(mapper, sink))
         .spawn();
 
     // Each order: the row and the event commit together, or neither does.
@@ -138,30 +137,30 @@ struct Consumer {
 
 impl Consumer {
     fn receive(&mut self, message: &StreamMessage) -> Result<()> {
-        let envelope = consume::decode::<PublicOrder>(&message.headers, &message.payload)?;
-        let order = match envelope.body {
-            consume::Body::Event(PublicOrder::OrderPlaced { sku, quantity }) => (sku, quantity),
-            // A deletion is terminal: purge the order, and ignore any later message of its stream, which a
-            // relay that lost its lease can still publish.
-            consume::Body::Deleted => {
-                if self.dedupe.is_deleted(&envelope.stream_id) {
-                    self.repeats += 1;
-                } else {
-                    self.applied.remove(&envelope.stream_id);
-                    self.dedupe.deleted(envelope.stream_id);
-                }
-                return Ok(());
-            }
-            other => anyhow::bail!("not an order.placed event: {other:?}"),
-        };
-        let version = envelope.version.context("an event without a version")?;
-        if !self.dedupe.should_apply(&envelope.stream_id, version) {
+        let envelope = consume::decode::<PublicOrder>(
+            wire::Binding::Nats,
+            &message.headers,
+            &message.payload,
+        )?;
+        if dedupe::Verdict::Apply != self.dedupe.check(&envelope) {
+            // A repeat, or a message of an order already deleted, which a relay that lost its lease can
+            // still publish.
             self.repeats += 1;
             return Ok(());
         }
-        // A real consumer writes its state here, and records the version once that write is durable.
-        self.applied.insert(envelope.stream_id, order);
-        self.dedupe.applied(envelope.stream_id, version);
+
+        // A real consumer writes its state here, and records the message once that write is durable.
+        match &envelope.body {
+            consume::Body::Event { event: PublicOrder::OrderPlaced { sku, quantity }, .. } => {
+                self.applied.insert(envelope.stream_id, (sku.clone(), *quantity));
+            }
+            // A deletion is terminal: purge the order.
+            consume::Body::Deleted => {
+                self.applied.remove(&envelope.stream_id);
+            }
+            other => bail!("not an order.placed event: {other:?}"),
+        }
+        self.dedupe.record(&envelope);
         Ok(())
     }
 }

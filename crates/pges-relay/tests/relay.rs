@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use sqlx::Executor;
 use uuid::Uuid;
 
-use common::{memory, recovery};
+use common::recovery;
 use pges_core::{category, commit, event, metadata, position, stream, version};
 use pges_postgres::{admin, store};
-use pges_relay::{map, relay, sink, wire};
+use pges_relay::{map, message, sink, wire};
 use pges_subscribe::{
     batch,
     handler::{self, Handler as _},
@@ -60,21 +60,25 @@ fn error() -> handler::BoxError {
 async fn relay_publishes_mapped_batch() {
     let (a, b) = (stream::StreamId::new_v7(), stream::StreamId::new_v7());
     let batch = batch_of(vec![record(1, a, 1), record(2, b, 1), record(3, a, 2)]);
-    let memory = memory::MemorySink::new();
-    let mut relay = relay::Relay::new(memory.clone(), map::Raw::new());
+    let memory = sink::Memory::new();
+    let mut relay = pges_relay::Relay::new(map::Raw::new(), memory.clone());
 
     relay.handle(&batch).await.unwrap();
 
     let published = memory.published();
-    let ids: Vec<&str> = published.iter().map(|m| m.id.as_str()).collect();
+    let ids: Vec<wire::MessageId> = published.iter().map(message::OutboundMessage::id).collect();
+    let v = |n| version::Version::new(n).unwrap();
     assert_eq!(
         ids,
         [
-            wire::event_id(&a, version::Version::new(1).unwrap()),
-            wire::event_id(&b, version::Version::new(1).unwrap()),
-            wire::event_id(&a, version::Version::new(2).unwrap()),
+            wire::MessageId::event(JOBS, a, v(1)),
+            wire::MessageId::event(JOBS, b, v(1)),
+            wire::MessageId::event(JOBS, a, v(2)),
         ]
     );
+    assert_eq!(relay.sink().published().len(), 3);
+    let (_, sink) = relay.into_parts();
+    assert_eq!(sink.published(), published);
 }
 
 #[tokio::test]
@@ -84,8 +88,8 @@ async fn empty_batch_skips_sink() {
     impl sink::Sink for Never {
         async fn publish(
             &mut self,
-            _: &[pges_relay::message::OutboundMessage],
-        ) -> Result<(), sink::SinkError> {
+            _: &[message::OutboundMessage],
+        ) -> Result<(), sink::PublishError> {
             panic!("the sink was called for an empty message list");
         }
     }
@@ -96,13 +100,13 @@ async fn empty_batch_skips_sink() {
         fn messages(
             &mut self,
             _: &batch::Batch,
-        ) -> Result<Vec<pges_relay::message::OutboundMessage>, map::MapError> {
+        ) -> Result<Vec<message::OutboundMessage>, map::MapError> {
             Ok(Vec::new())
         }
     }
 
     let batch = batch_of(vec![record(1, stream::StreamId::new_v7(), 1)]);
-    relay::Relay::new(Never, Nothing)
+    pges_relay::Relay::new(Nothing, Never)
         .handle(&batch)
         .await
         .unwrap();
@@ -110,12 +114,12 @@ async fn empty_batch_skips_sink() {
 
 #[tokio::test]
 async fn transient_sink_error_is_transient() {
-    let memory = memory::MemorySink::new();
-    memory.fail_after(1, sink::SinkError::Transient(error()));
+    let memory = sink::Memory::new();
+    memory.fail_after(1, sink::PublishError::Transient(error()));
     let a = stream::StreamId::new_v7();
     let batch = batch_of(vec![record(1, a, 1), record(2, a, 2)]);
 
-    let result = relay::Relay::new(memory.clone(), map::Raw::new())
+    let result = pges_relay::Relay::new(map::Raw::new(), memory.clone())
         .handle(&batch)
         .await;
 
@@ -132,11 +136,11 @@ async fn transient_sink_error_is_transient() {
 
 #[tokio::test]
 async fn fatal_sink_error_is_fatal() {
-    let memory = memory::MemorySink::new();
-    memory.fail_after(0, sink::SinkError::Fatal(error()));
+    let memory = sink::Memory::new();
+    memory.fail_after(0, sink::PublishError::Fatal(error()));
     let batch = batch_of(vec![record(1, stream::StreamId::new_v7(), 1)]);
 
-    let result = relay::Relay::new(memory.clone(), map::Raw::new())
+    let result = pges_relay::Relay::new(map::Raw::new(), memory.clone())
         .handle(&batch)
         .await;
 
@@ -217,12 +221,12 @@ async fn end_to_end_with_subscription() -> Result<()> {
     }
     sequence_all(&pool).await?;
 
-    let memory = memory::MemorySink::new();
+    let memory = sink::Memory::new();
     let subscription = store
         .subscription(subscription_name!("relay"))
         .all_categories()
         .batch_size(std::num::NonZeroU32::new(4).unwrap())
-        .run(relay::Relay::new(memory.clone(), map::Raw::new()));
+        .run(pges_relay::Relay::new(map::Raw::new(), memory.clone()));
     let errors = recovery::track(subscription.status(), |status| match &status.state {
         subscription::State::Recovering(error) => Some(recovery::report(&**error)),
         _ => None,
@@ -243,20 +247,15 @@ async fn end_to_end_with_subscription() -> Result<()> {
         "the relay recovered from errors: {errors:?}"
     );
 
-    let mut versions: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let mut versions: BTreeMap<stream::StreamId, Vec<u64>> = BTreeMap::new();
     for message in memory.published() {
-        let header = |name: &str| {
-            message
-                .headers
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| value.clone())
-                .unwrap()
+        let message::Body::Event { version, .. } = message.body else {
+            anyhow::bail!("not an event: {message:?}");
         };
         versions
-            .entry(header(wire::STREAM))
+            .entry(message.stream_id)
             .or_default()
-            .push(header(wire::VERSION).parse()?);
+            .push(version.get());
     }
     ensure!(versions.len() == 3, "streams: {versions:?}");
     for (id, seen) in &versions {

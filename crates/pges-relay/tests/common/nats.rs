@@ -62,7 +62,7 @@ pub async fn jetstream() -> Result<jetstream::Context> {
 pub struct TestStream {
     pub js: jetstream::Context,
     pub name: String,
-    pub prefix: String,
+    pub prefix: pges_relay::nats::SubjectPrefix,
 }
 
 impl TestStream {
@@ -80,7 +80,11 @@ impl TestStream {
         })
         .await?;
 
-        Ok(Self { js, name, prefix })
+        Ok(Self {
+            js,
+            name,
+            prefix: pges_relay::nats::SubjectPrefix::parse(prefix)?,
+        })
     }
 
     /// Every message stored so far, in stream order.

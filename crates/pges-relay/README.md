@@ -12,6 +12,20 @@ The wire contract, the guarantees and the broker setup are in
 
 - `kafka`: `kafka::KafkaSink`. It builds librdkafka from source, which needs a C toolchain and make.
 - `nats`: `nats::NatsSink`, for NATS JetStream.
+- `testing`: `sink::Memory`, a sink that records what it is given, and pges-subscribe's batch builders, for
+  tests of a mapper or a handler without a broker.
+
+## Wire contract
+
+Every message is a [CloudEvent](https://cloudevents.io) in binary content mode: the event's data is the
+payload, and its attributes are headers, `ce_*` on Kafka and `ce-*` on NATS. Consumers in any language can
+read it with a CloudEvents SDK; Rust consumers use `consume::decode` and `dedupe::Dedupe`.
+
+## Versioning
+
+`KafkaSink::new` takes an `rdkafka::ClientConfig`, `NatsSink::new` an `async_nats::jetstream::Context`, and
+`consume::Headers` is implemented for their header types. A release of pges-relay that moves to a new
+rdkafka or async-nats version (both are before 1.0) is a breaking release.
 
 ## Example
 
@@ -22,7 +36,7 @@ is `nats::NatsSink` or `kafka::KafkaSink`.
 use serde::{Deserialize, Serialize};
 
 use pges_postgres::store;
-use pges_relay::{map, relay, sink};
+use pges_relay::{map, sink};
 use pges_subscribe::{subscription::StoreExt, subscription_name};
 
 #[derive(Debug, Clone, Serialize, Deserialize, pges_derive::Event)]
@@ -51,11 +65,11 @@ async fn relay_orders(
             quantity: *quantity,
         }),
         OrderEvent::Shipped => None,
-    });
+    })?;
     let running = store
         .subscription(subscription_name!("orders-relay.v1"))
         .category::<OrderEvent>()
-        .run(relay::Relay::new(sink, mapper))
+        .run(pges_relay::Relay::new(mapper, sink))
         .spawn();
 
     // ... until the application stops:

@@ -1,17 +1,12 @@
 //! Turning a batch into messages: [`Raw`] forwards events as stored, [`Typed`] maps each category's events to
 //! a public event type.
 
-use std::{borrow::Cow, collections::BTreeMap, fmt};
-
-use bytes::Bytes;
+use std::{collections::BTreeMap, fmt};
 
 use pges_core::{category, event, position, stream};
 use pges_subscribe::{batch, handler};
 
-use crate::{message, wire};
-
-/// The `content-type` both mappers send unless told otherwise.
-pub const DEFAULT_CONTENT_TYPE: &str = "application/json";
+use crate::message;
 
 /// Turns a batch into the messages to publish.
 ///
@@ -23,25 +18,69 @@ pub trait Mapper: Send {
     -> Result<Vec<message::OutboundMessage>, MapError>;
 }
 
-/// Forwards every event as stored: its type name, schema version and bytes. Stream deletions become
-/// [`message::Kind::Deleted`] messages; other system events are skipped.
+/// What a mapper does with stream deletions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Deletions {
+    /// Publish each as a deletion message ([`message::Body::Deleted`]).
+    Forward,
+    /// Publish nothing for them.
+    Drop,
+}
+
+/// Forwards every event as stored: its type name, schema version and bytes, in its own category. Stream
+/// deletions become [`message::Body::Deleted`] messages unless [`Raw::deletions`] drops them; other system
+/// events are skipped.
+///
+/// The store does not record which codec wrote an event, so the `datacontenttype` is configured:
+/// [`event::ContentType::JSON`] unless [`Raw::content_type`] sets another, and per category with
+/// [`Raw::category_content_type`].
 #[derive(Debug, Clone)]
 pub struct Raw {
-    content_type: String,
+    content_type: event::ContentType,
+    by_category: BTreeMap<category::CategoryName, event::ContentType>,
+    deletions: Deletions,
 }
 
 impl Raw {
-    /// A mapper sending [`DEFAULT_CONTENT_TYPE`].
+    /// A mapper labelling every event [`event::ContentType::JSON`] and forwarding deletions.
     pub fn new() -> Self {
         Self {
-            content_type: DEFAULT_CONTENT_TYPE.to_owned(),
+            content_type: event::ContentType::JSON,
+            by_category: BTreeMap::new(),
+            deletions: Deletions::Forward,
         }
     }
 
-    /// The `content-type` header of event messages.
-    pub fn content_type(mut self, content_type: &str) -> Self {
-        content_type.clone_into(&mut self.content_type);
+    /// The media type of events of categories without one of their own.
+    pub fn content_type(mut self, content_type: event::ContentType) -> Self {
+        self.content_type = content_type;
         self
+    }
+
+    /// The media type of `category`'s events.
+    pub fn category_content_type(
+        mut self,
+        category: category::CategoryName,
+        content_type: event::ContentType,
+    ) -> Self {
+        self.by_category.insert(category, content_type);
+        self
+    }
+
+    /// What to do with stream deletions; [`Deletions::Forward`] by default.
+    pub fn deletions(mut self, deletions: Deletions) -> Self {
+        self.deletions = deletions;
+        self
+    }
+
+    fn stored(&self, raw: &batch::RawEvent) -> message::OutboundMessage {
+        let content_type = self
+            .by_category
+            .get(&raw.category)
+            .unwrap_or(&self.content_type);
+
+        message::OutboundMessage::stored(raw, content_type.clone())
     }
 }
 
@@ -59,14 +98,14 @@ impl Mapper for Raw {
         let messages = batch
             .iter()
             .filter_map(|record| match record {
-                batch::RawRecorded::Event(raw) => Some(stored_message(raw, &self.content_type)),
+                batch::RawRecorded::Event(raw) => Some(self.stored(raw)),
                 batch::RawRecorded::System(batch::SystemEvent::StreamDeleted {
                     position,
                     stream_id,
                     category,
-                }) => Some(deletion_message(
-                    *position, *stream_id, *category, *category,
-                )),
+                }) if self.deletions == Deletions::Forward => Some(
+                    message::OutboundMessage::deletion(*position, *stream_id, *category),
+                ),
                 _ => None,
             })
             .collect();
@@ -75,43 +114,61 @@ impl Mapper for Raw {
     }
 }
 
+/// What a [`Typed`] mapper does with an event of a category it has no mapping for.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum Unmapped {
+    /// Fail the batch with [`MapError::Unmapped`].
+    Fail,
+    /// Forward it as stored, as the given [`Raw`] mapper does, with its media types.
+    Raw(Raw),
+}
+
 /// Maps each category's events to a public event type, registered per category with [`Typed::map`].
 ///
 /// - An event of a category with no mapping fails the batch with [`MapError::Unmapped`], unless
-///   [`Typed::raw_for_unmapped`] forwards such events as stored: nothing is dropped silently.
+///   [`Unmapped::Raw`] forwards such events as stored: nothing is dropped silently.
 /// - An event type or schema version the mapping's input type does not know is skipped or fails the batch
 ///   with [`MapError::Decode`], following the subscription's
 ///   [`on_unknown`](pges_subscribe::subscription::Builder::on_unknown).
-/// - Stream deletions become [`message::Kind::Deleted`] messages in the mapped category, unless
-///   [`Typed::drop_deletions`] turns them off. Other system events are skipped.
+/// - Stream deletions are dropped unless [`Typed::deletions`] forwards them, as a
+///   [`message::Body::Deleted`] message in the mapped category. Other system events are skipped.
+///
+/// Deletions are dropped by default because one is published for every deleted stream of a mapped category,
+/// also for a stream whose events the mapping always skipped: consumers would see the ids of streams that
+/// were never public.
 pub struct Typed {
     mappings: BTreeMap<category::CategoryName, Mapping>,
     unmapped: Unmapped,
     deletions: Deletions,
-    content_type: String,
 }
 
 impl Typed {
-    /// A mapper with no mappings, failing on unmapped categories, forwarding deletions and sending
-    /// [`DEFAULT_CONTENT_TYPE`].
+    /// A mapper with no mappings, failing on unmapped categories and dropping deletions.
     pub fn new() -> Self {
         Self {
             mappings: BTreeMap::new(),
             unmapped: Unmapped::Fail,
-            deletions: Deletions::Forward,
-            content_type: DEFAULT_CONTENT_TYPE.to_owned(),
+            deletions: Deletions::Drop,
         }
     }
 
     /// Maps the events of `E`'s category with `f` to `Out`, published in `Out`'s category with `Out`'s type
-    /// name, schema version and encoding. `f` returning `None` skips the event. A second mapping for the same
-    /// category replaces the first.
+    /// name, schema version, codec and [`CONTENT_TYPE`](event::Event::CONTENT_TYPE). `f` returning `None`
+    /// skips the event.
+    ///
+    /// # Errors
+    ///
+    /// [`DuplicateMapping`] when `E`'s category already has a mapping: one category has one mapping.
     pub fn map<E: event::Event, Out: event::Event>(
         mut self,
         mut f: impl FnMut(&position::LogEvent<E>) -> Option<Out> + Send + 'static,
-    ) -> Self {
+    ) -> Result<Self, DuplicateMapping> {
         let () = E::__CHECK;
         let () = Out::__CHECK;
+        if self.mappings.contains_key(&E::CATEGORY) {
+            return Err(DuplicateMapping(E::CATEGORY));
+        }
 
         let map: MapFn = Box::new(move |raw, on_unknown| {
             let Some(event) = decode::<E>(raw, on_unknown)? else {
@@ -121,16 +178,12 @@ impl Typed {
                 return Ok(None);
             };
 
-            let mut data = Vec::new();
-            out.encode(&mut data).map_err(|source| MapError::Encode {
-                position: raw.position,
-                source,
-            })?;
-            Ok(Some(Mapped {
-                type_name: out.type_name(),
-                schema_version: out.schema_version(),
-                payload: Bytes::from(data),
-            }))
+            message::OutboundMessage::mapped(raw, &out)
+                .map(Some)
+                .map_err(|source| MapError::Encode {
+                    position: raw.position,
+                    source,
+                })
         });
         self.mappings.insert(
             E::CATEGORY,
@@ -139,32 +192,20 @@ impl Typed {
                 map,
             },
         );
+
+        Ok(self)
+    }
+
+    /// What to do with events of categories with no mapping; [`Unmapped::Fail`] by default.
+    pub fn unmapped(mut self, unmapped: Unmapped) -> Self {
+        self.unmapped = unmapped;
         self
     }
 
-    /// Forwards events and deletions of categories with no mapping as stored, as [`Raw`] does, instead of
-    /// failing the batch.
-    pub fn raw_for_unmapped(mut self) -> Self {
-        self.unmapped = Unmapped::Raw;
-        self
-    }
-
-    /// Drops stream deletions instead of publishing them. By default they are published.
-    ///
-    /// A deletion is published for every deleted stream of a mapped category, also one whose events the
-    /// mapping always skipped. Consumers then see the ids of streams that were never public. Drop deletions
-    /// when stream ids must stay private.
-    pub fn drop_deletions(mut self) -> Self {
-        self.deletions = Deletions::Drop;
-        self
-    }
-
-    /// The `content-type` header of event messages, mapped or forwarded as stored.
-    ///
-    /// It is one value for every mapping. When the mappings' output types use different codecs, some
-    /// messages carry a wrong `content-type`; publish each codec's types through a relay of its own.
-    pub fn content_type(mut self, content_type: &str) -> Self {
-        content_type.clone_into(&mut self.content_type);
+    /// What to do with stream deletions, of mapped and unmapped categories alike; [`Deletions::Drop`] by
+    /// default.
+    pub fn deletions(mut self, deletions: Deletions) -> Self {
+        self.deletions = deletions;
         self
     }
 
@@ -172,9 +213,9 @@ impl Typed {
         &self,
         category: category::CategoryName,
     ) -> Result<category::CategoryName, MapError> {
-        match (self.mappings.get(&category), self.unmapped) {
+        match (self.mappings.get(&category), &self.unmapped) {
             (Some(mapping), _) => Ok(mapping.destination),
-            (None, Unmapped::Raw) => Ok(category),
+            (None, Unmapped::Raw(_)) => Ok(category),
             (None, Unmapped::Fail) => Err(MapError::Unmapped(category)),
         }
     }
@@ -197,7 +238,6 @@ impl fmt::Debug for Typed {
             .field("mappings", &mappings)
             .field("unmapped", &self.unmapped)
             .field("deletions", &self.deletions)
-            .field("content_type", &self.content_type)
             .finish()
     }
 }
@@ -212,36 +252,27 @@ impl Mapper for Typed {
 
         for record in batch.iter() {
             match record {
-                batch::RawRecorded::Event(raw) => match self.mappings.get_mut(&raw.category) {
-                    Some(mapping) => {
-                        if let Some(mapped) = (mapping.map)(raw, on_unknown)? {
-                            messages.push(event_message(
-                                raw,
-                                mapping.destination,
-                                mapped.type_name,
-                                mapped.schema_version,
-                                mapped.payload,
-                                &self.content_type,
-                            ));
+                batch::RawRecorded::Event(raw) => {
+                    match (self.mappings.get_mut(&raw.category), &self.unmapped) {
+                        (Some(mapping), _) => {
+                            if let Some(message) = (mapping.map)(raw, on_unknown)? {
+                                messages.push(message);
+                            }
                         }
+                        (None, Unmapped::Raw(stored)) => messages.push(stored.stored(raw)),
+                        (None, Unmapped::Fail) => return Err(MapError::Unmapped(raw.category)),
                     }
-                    None if self.unmapped == Unmapped::Raw => {
-                        messages.push(stored_message(raw, &self.content_type));
-                    }
-                    None => return Err(MapError::Unmapped(raw.category)),
-                },
+                }
                 batch::RawRecorded::System(batch::SystemEvent::StreamDeleted {
                     position,
                     stream_id,
                     category,
                 }) if self.deletions == Deletions::Forward => {
                     let destination = self.destination(*category)?;
-                    messages.push(deletion_message(
-                        *position,
-                        *stream_id,
-                        *category,
-                        destination,
-                    ));
+                    messages.push(
+                        message::OutboundMessage::deletion(*position, *stream_id, *category)
+                            .with_destination(destination),
+                    );
                 }
                 _ => {}
             }
@@ -251,15 +282,20 @@ impl Mapper for Typed {
     }
 }
 
+/// [`Typed::map`] was given a second mapping for a category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("category {0} already has a mapping")]
+pub struct DuplicateMapping(pub category::CategoryName);
+
 /// A batch could not be mapped. Every variant stops the subscription ([`handler::HandlerError::Fatal`]):
 /// mapping the same events again gives the same result.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum MapError {
-    /// An event or deletion of a category the [`Typed`] mapper has no mapping for, without
-    /// [`Typed::raw_for_unmapped`].
+    /// An event or deletion of a category the [`Typed`] mapper has no mapping for, under
+    /// [`Unmapped::Fail`].
     #[error(
-        "no mapping for category {0}; add one, or forward unmapped categories with raw_for_unmapped"
+        "no mapping for category {0}; add one, or forward unmapped categories with Unmapped::Raw"
     )]
     Unmapped(category::CategoryName),
     /// An event could not be decoded as its mapping's input type: an unknown type or schema version under
@@ -283,30 +319,17 @@ impl From<MapError> for handler::HandlerError {
     }
 }
 
-type MapFn =
-    Box<dyn FnMut(&batch::RawEvent, event::OnUnknown) -> Result<Option<Mapped>, MapError> + Send>;
+type MapFn = Box<
+    dyn FnMut(
+            &batch::RawEvent,
+            event::OnUnknown,
+        ) -> Result<Option<message::OutboundMessage>, MapError>
+        + Send,
+>;
 
 struct Mapping {
     destination: category::CategoryName,
     map: MapFn,
-}
-
-struct Mapped {
-    type_name: &'static str,
-    schema_version: event::SchemaVersion,
-    payload: Bytes,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Unmapped {
-    Fail,
-    Raw,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Deletions {
-    Forward,
-    Drop,
 }
 
 /// `raw` decoded as `E`; `None` for an unknown type under [`event::OnUnknown::Skip`].
@@ -350,93 +373,5 @@ fn decode<E: event::Event>(
             type_name: raw.type_name.to_string(),
             schema_version: raw.schema_version,
         })),
-    }
-}
-
-/// An event forwarded as stored, in its own category.
-fn stored_message(raw: &batch::RawEvent, content_type: &str) -> message::OutboundMessage {
-    event_message(
-        raw,
-        raw.category,
-        &raw.type_name,
-        raw.schema_version,
-        raw.data.clone(),
-        content_type,
-    )
-}
-
-fn event_message(
-    raw: &batch::RawEvent,
-    destination: category::CategoryName,
-    type_name: &str,
-    schema_version: event::SchemaVersion,
-    payload: Bytes,
-    content_type: &str,
-) -> message::OutboundMessage {
-    let id = wire::event_id(&raw.stream_id, raw.version);
-    let mut headers = vec![
-        (Cow::Borrowed(wire::ID), id.clone()),
-        (Cow::Borrowed(wire::STREAM), raw.stream_id.to_string()),
-        (Cow::Borrowed(wire::CATEGORY), raw.category.to_string()),
-        (Cow::Borrowed(wire::VERSION), raw.version.to_string()),
-        (Cow::Borrowed(wire::POSITION), raw.position.to_string()),
-        (Cow::Borrowed(wire::COMMIT), raw.commit_id.to_string()),
-        (
-            Cow::Borrowed(wire::RECORDED_AT),
-            wire::format_recorded_at(raw.recorded_at),
-        ),
-        (Cow::Borrowed(wire::TYPE), type_name.to_owned()),
-        (
-            Cow::Borrowed(wire::SCHEMA_VERSION),
-            schema_version.to_string(),
-        ),
-        (Cow::Borrowed(wire::CONTENT_TYPE), content_type.to_owned()),
-    ];
-    if let Some(correlation) = raw.metadata.correlation_id {
-        headers.push((Cow::Borrowed(wire::CORRELATION), correlation.to_string()));
-    }
-    if let Some(causation) = raw.metadata.causation_id {
-        headers.push((Cow::Borrowed(wire::CAUSATION), causation.to_string()));
-    }
-    if let Some(trace) = &raw.metadata.trace {
-        headers.push((Cow::Borrowed(wire::TRACEPARENT), trace.traceparent.clone()));
-    }
-
-    message::OutboundMessage {
-        kind: message::Kind::Event,
-        key: raw.stream_id,
-        id,
-        category: destination,
-        position: raw.position,
-        headers,
-        payload,
-    }
-}
-
-fn deletion_message(
-    position: position::Position,
-    stream_id: stream::StreamId,
-    source: category::CategoryName,
-    destination: category::CategoryName,
-) -> message::OutboundMessage {
-    let id = wire::deletion_id(&stream_id, position);
-
-    message::OutboundMessage {
-        kind: message::Kind::Deleted,
-        key: stream_id,
-        id: id.clone(),
-        category: destination,
-        position,
-        headers: vec![
-            (Cow::Borrowed(wire::ID), id),
-            (Cow::Borrowed(wire::STREAM), stream_id.to_string()),
-            (Cow::Borrowed(wire::CATEGORY), source.to_string()),
-            (Cow::Borrowed(wire::POSITION), position.to_string()),
-            (
-                Cow::Borrowed(wire::TYPE),
-                wire::STREAM_DELETED_TYPE.to_owned(),
-            ),
-        ],
-        payload: Bytes::new(),
     }
 }
