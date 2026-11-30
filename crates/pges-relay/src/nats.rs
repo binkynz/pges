@@ -2,8 +2,8 @@
 //!
 //! [`NatsSink`] publishes each message to `{prefix}.{category}`, with the [`wire`](crate::wire) headers and
 //! the message id as `Nats-Msg-Id`, so the server drops a republished copy within the stream's duplicate
-//! window. [`ensure_stream`] checks that the destination stream exists and that its window is long enough;
-//! the relay does not create streams.
+//! window. [`ensure_stream`] checks that the destination stream exists, captures the relay's subjects and
+//! has a long enough window; the relay does not create streams.
 
 use std::{collections::HashMap, fmt, future::Future, num::NonZeroUsize, time::Duration};
 
@@ -101,6 +101,12 @@ pub enum EnsureError {
     /// No JetStream stream has the name.
     #[error("the JetStream stream does not exist")]
     Missing,
+    /// None of the stream's subjects captures every subject the relay publishes to.
+    #[error("the JetStream stream does not capture {subjects}")]
+    NotCaptured {
+        /// The subjects asked for.
+        subjects: String,
+    },
     /// The stream's duplicate window is shorter than required.
     #[error("the JetStream stream's duplicate window is {actual:?}, shorter than {required:?}")]
     WindowTooShort {
@@ -114,8 +120,12 @@ pub enum EnsureError {
     Nats(#[source] sink::BoxError),
 }
 
-/// Checks that the JetStream stream `name` exists and dedupes message ids for at least
-/// `min_duplicate_window`.
+/// Checks that the JetStream stream `name` exists, that one of its subjects captures `subjects`, and that it
+/// dedupes message ids for at least `min_duplicate_window`.
+///
+/// `subjects` is a subject or a wildcard pattern: `{prefix}.>` for a [`NatsSink::new`] sink, or one
+/// destination's subject. A message to a subject no stream captures fails as transient (no responders), so a
+/// wrongly scoped stream would otherwise show only as retries.
 ///
 /// A relay that retries a batch republishes it; the server drops the copies whose ids it saw within the
 /// window. The window reduces duplicates; it does not remove them, so consumers still dedupe on the version.
@@ -126,11 +136,13 @@ pub enum EnsureError {
 /// # Errors
 ///
 /// - [`EnsureError::Missing`]: no stream has the name.
+/// - [`EnsureError::NotCaptured`]: none of its subjects captures `subjects`.
 /// - [`EnsureError::WindowTooShort`]: its duplicate window is shorter than `min_duplicate_window`.
 /// - [`EnsureError::Nats`]: the request failed.
 pub async fn ensure_stream(
     js: &jetstream::Context,
     name: &str,
+    subjects: &str,
     min_duplicate_window: Duration,
 ) -> Result<(), EnsureError> {
     let stream = match js.get_stream(name).await {
@@ -139,7 +151,18 @@ pub async fn ensure_stream(
         Err(error) => return Err(EnsureError::Nats(Box::new(error))),
     };
 
-    let actual = stream.cached_info().config.duplicate_window;
+    let config = &stream.cached_info().config;
+    if !config
+        .subjects
+        .iter()
+        .any(|filter| captures(filter, subjects))
+    {
+        return Err(EnsureError::NotCaptured {
+            subjects: subjects.to_owned(),
+        });
+    }
+
+    let actual = config.duplicate_window;
     if actual < min_duplicate_window {
         return Err(EnsureError::WindowTooShort {
             actual,
@@ -316,6 +339,20 @@ fn has_code(error: &(dyn std::error::Error + 'static), code: jetstream::ErrorCod
         .source()
         .and_then(|source| source.downcast_ref::<jetstream::Error>())
         .is_some_and(|api| api.error_code() == code)
+}
+
+/// Whether the stream subject `filter` matches every subject `subjects` matches. `*` matches one token and
+/// `>` the rest, one token or more.
+fn captures(filter: &str, subjects: &str) -> bool {
+    let (mut filter, mut subjects) = (filter.split('.'), subjects.split('.'));
+    loop {
+        match (filter.next(), subjects.next()) {
+            (None, None) | (Some(">"), Some(_)) => return true,
+            (Some("*"), Some(token)) if token != ">" => {}
+            (Some(wanted), Some(token)) if wanted == token => {}
+            _ => return false,
+        }
+    }
 }
 
 fn is_stream_not_found(error: &jetstream::context::GetStreamError) -> bool {
@@ -505,6 +542,36 @@ mod tests {
 
         assert_eq!(prefix, r#"Prefix("shop")"#);
         assert_eq!(custom, "Custom");
+    }
+
+    #[test]
+    fn captures_follows_wildcards() {
+        let captured = [
+            ("shop.>", "shop.>"),
+            ("shop.>", "shop.orders"),
+            (">", "shop.>"),
+            ("shop.*", "shop.orders"),
+            ("shop.*", "shop.*"),
+            ("*.>", "shop.orders.v1"),
+            ("shop.orders", "shop.orders"),
+        ];
+        for (filter, subjects) in captured {
+            assert!(captures(filter, subjects), "{filter} captures {subjects}");
+        }
+        let not_captured = [
+            ("shop.*", "shop.>"),
+            ("shop.orders", "shop.>"),
+            ("shop.>", "shop"),
+            ("shop.>", "other.orders"),
+            ("shop", "shop.orders"),
+            ("shop.orders.v1", "shop.orders"),
+        ];
+        for (filter, subjects) in not_captured {
+            assert!(
+                !captures(filter, subjects),
+                "{filter} does not capture {subjects}"
+            );
+        }
     }
 
     #[test]

@@ -147,15 +147,16 @@ streams to other partitions.
 
 **NATS JetStream.** Create a JetStream stream that captures `{prefix}.>`. Set its duplicate window to at least
 as long as the relay's retry delays, so the server drops the copies of a retried batch. Check both at startup
-with `nats::ensure_stream(&js, name, min_duplicate_window)`: it fails with `EnsureError::Missing` or
-`EnsureError::WindowTooShort`. The sink treats a stream that does not answer as transient, because JetStream
-does not answer while it elects a leader or recovers, so a stream that was never created fails only when the
-subscription runs out of retries. A subject that is not a valid publish subject, and a message the server or
+with `nats::ensure_stream(&js, name, "{prefix}.>", min_duplicate_window)`: it fails with
+`EnsureError::Missing`, `EnsureError::NotCaptured` or `EnsureError::WindowTooShort`. The sink treats a stream
+that does not answer as transient, because JetStream does not answer while it elects a leader or recovers. A
+stream that was never created, or one that does not capture the subjects, fails only when the subscription
+runs out of retries. A subject that is not a valid publish subject, and a message the server or
 the stream refuses as too large, are fatal.
 
 | Guarantee | Test |
 |---|---|
-| `ensure_stream` rejects a stream with a short duplicate window. | `crates/pges-relay/tests/nats.rs`, `ensure_stream_rejects_short_window` |
+| `ensure_stream` rejects a missing stream, a short duplicate window and subjects the stream does not capture. | `crates/pges-relay/tests/nats.rs`, `ensure_stream_rejects_short_window`, `ensure_stream_rejects_uncaptured_subjects` |
 | A missing stream is transient; an invalid subject and an oversized message are fatal. | `crates/pges-relay/tests/nats.rs`, `nats_missing_stream_is_transient`, `nats_invalid_subject_is_fatal`, `nats_oversized_messages_are_fatal` |
 | A missing Kafka topic and an oversized message are fatal. | `crates/pges-relay/tests/kafka.rs`, `kafka_unknown_topic_is_fatal`, `kafka_oversized_message_is_fatal` |
 | A custom topic or subject replaces the prefix rule. | `crates/pges-relay/tests/kafka.rs`, `kafka_topic_closure_overrides_prefix`; `crates/pges-relay/tests/nats.rs`, `nats_subject_closure_overrides_prefix` |
