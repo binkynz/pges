@@ -43,8 +43,14 @@ fn all_sql_comes_from_the_registry() -> Result<()> {
 async fn queries_match_their_registry_types() -> Result<()> {
     let db = pges_testing::TestDb::new().await?;
     let mut conn = setup(&db).await?;
-    // The run-pg statements read and write the read model.
-    conn.execute(statement::CREATE_PROJECTION.sql()).await?;
+    // The run-pg statements read and write the read model; the gap-free statements their logs.
+    for schema in [
+        &statement::CREATE_PROJECTION,
+        &statement::FRONTIER_SCHEMA,
+        &statement::WATERMARK_SCHEMA,
+    ] {
+        conn.execute(schema.sql()).await?;
+    }
     let values = values();
 
     let mut failures = Vec::new();
@@ -104,6 +110,8 @@ async fn ddl_statements_run() -> Result<()> {
         &statement::CREATE_PROJECTION,
         &statement::TRUNCATE_PROJECTION,
         &statement::CREATE_HANDLED,
+        &statement::FRONTIER_SCHEMA,
+        &statement::WATERMARK_SCHEMA,
     ] {
         run(&mut conn, &mut ran, statement, &values).await?;
     }

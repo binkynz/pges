@@ -366,8 +366,8 @@ examples/            pges-examples (publish = false): runnable examples
                      rustfmt.toml keeps short expressions on one line, as the README's code is
 bench/               pges-bench (publish = false): benchmarks (see bench/README.md)
                      (cargo run -p pges-bench --release --
-                     <append|sequencer|outbox-notify|read|partitions|wake|command|run-pg|retention-load|
-                     sync-replica|failover|scale|server|report>); bench/run.sh runs them all for
+                     <append|sequencer|outbox-notify|read|partitions|wake|gap-free|command|run-pg|
+                     retention-load|sync-replica|failover|scale|server|report>); bench/run.sh runs them all for
                      docs/benchmarks.md;
                      tests/smoke.rs runs each for about a second under cargo test
 docs/                concepts, operations, schema, testing, benchmarks, decisions/ (ADRs)

@@ -583,3 +583,41 @@ async fn sync_replica_runs() {
         assert_eq!(number(record, "recovering"), 0.0, "{record}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gap_free_runs() {
+    let report = run(&[
+        "gap-free",
+        "--writers",
+        "1,4",
+        "--events-per-commit",
+        "1,5",
+        "--duration",
+        "500ms",
+        "--warmup",
+        "100ms",
+        "--streams",
+        "100",
+    ])
+    .await;
+
+    assert_eq!(report.records.len(), 12);
+    for record in &report.records {
+        assert!(number(record, "commits") > 0.0, "{record}");
+        assert_eq!(number(record, "errors"), 0.0, "{record}");
+        assert_eq!(record["correct"], true, "{record}");
+        assert_eq!(
+            number(record, "events"),
+            number(record, "commits") * number(record, "events_per_commit"),
+            "{record}"
+        );
+        assert_eq!(
+            record["visibility"]["count"].as_u64(),
+            record["commits"].as_u64(),
+            "{record}"
+        );
+        if record["arm"] == "sequencer" {
+            assert_eq!(number(record, "recovering"), 0.0, "{record}");
+        }
+    }
+}

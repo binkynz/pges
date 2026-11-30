@@ -36,6 +36,7 @@ matter. WAL counters are server-wide, so run on a server nothing else writes to.
 | `read` | The catch-up rate of a subscription over `--events` events, and `load` latency for streams of each of `--lengths` events. |
 | `partitions` | Category and store-wide reads as a category's daily leaves grow (`--leaves`): catch-up rate, planning and execution time, plan-cache memory, relation locks, and lock-manager waits under `--readers`. |
 | `wake` | Commit-to-handler lag for many live subscriptions, woken by the in-process watch or the gRPC watch, while writers append at `--rate`. Also the connections in use and any `Recovering` states. |
+| `gap-free` | Whether the sequencer earns its complexity. pges against two simpler gap-free logs on plain tables: positions from a one-row frontier locked until commit, and a transaction-id watermark that reads below the snapshot's xmin. Append commits/s, events/s and latency, and commit-to-reader visibility, at each `--writers` and `--events-per-commit`. A tailing reader checks every arm for missing, duplicate and reordered events. |
 | `sync-replica` | Append latency and sequencer lag with a synchronous standby (`synchronous_standby_names`, `synchronized_standby_slots`, a failover slot) against the same run with it asynchronous. Needs a primary whose standby streams as `pges_standby` through the slot `pges_standby`; it toggles the mode with `ALTER SYSTEM`, over `--rounds` that alternate the order. `--standby-host` records where the standby runs. |
 | `failover` | The delivery gap while a lease changes hands, with writers appending at `--rate`: two sequencers, or two instances of one subscription (sharded or not, `run_pg` or `run`), the holder stopped cleanly or crashed. Takeover time, the new leader's first logged position, commit-to-delivery lag, and missing and duplicate deliveries. |
 | `scale` | Appends, loads, catch-up, the sequencer and retention in a large, lasting database ([Scale](#scale)). |
@@ -50,11 +51,14 @@ Notes on method:
 - `append` runs `ANALYZE` after its prefill, as autovacuum would. `--statistics autovacuum` skips it, so the
   appends start with the plans the prefill cached.
 - `append` runs a `CHECKPOINT` first, unless `--checkpoint skip`.
-- `append`, `outbox-notify`, `load`, `command`, `run-pg`'s lag run and `retention-load` run unmeasured for
-  `--warmup` first, so connections are open and statements prepared.
+- `append`, `outbox-notify`, `load`, `command`, `run-pg`'s lag run, `retention-load` and `gap-free` run
+  unmeasured for `--warmup` first, so connections are open and statements prepared.
 - The sequencer's writers are an open loop. A call's latency counts from when it was due, so a stall shows in
   the calls it delayed. Each append's position is read back from the log by commit id, so the lag is exact
   per event.
+- `gap-free`'s table arms append with one statement per transaction, the cheapest form of each design.
+  Their readers poll, sleeping `--poll-interval` after a read that was not full. The watermark arm's horizon
+  is cluster-wide: any transaction on the server holds it back, so run it on a server nothing else writes to.
 - `partitions` also runs a one-statement category read (`bench/sql/partitions/category_read_lateral.sql`), to
   compare with the two-step read the crates use.
 
