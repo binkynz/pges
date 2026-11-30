@@ -181,6 +181,10 @@ synchronous-standby case. A seed fixes the schedule of a random workload: append
 sequencers and subscriptions. The job summary lists the seeds first. Replay a failure with
 `PGES_INVARIANTS_SEEDS=<seed>,`.
 
+pges-relay's `crash` test (`relay_survives_kill_and_retry`) takes a seed too. The seed fixes where its sink
+fails and where the relay crashes. `PGES_RELAY_CRASH_SEED=<seed>` sets it; without it the test uses a fixed
+seed. The test prints the seed it used.
+
 ## TLA+ specification
 
 `spec/Pges.tla` models the sequencer, the logical source and subscriptions, with crashes, stalls and

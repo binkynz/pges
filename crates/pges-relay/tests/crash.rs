@@ -1,5 +1,8 @@
 //! Crashes and retries do not break a stream's order: with a sink that fails part-way through batches and
 //! a subscription killed twice, a consumer that dedupes still applies every stream's events once, in order.
+//!
+//! A seed fixes the failure schedule and the crash points. The test prints it; replay a run with
+//! `PGES_RELAY_CRASH_SEED=<seed>`.
 
 #![cfg(feature = "nats")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -43,17 +46,17 @@ const STORE: pges_core::store::StoreName = pges_core::store_name!("es");
 const STREAMS: usize = 20;
 const EVENTS: u32 = 50;
 const TOTAL: usize = STREAMS * EVENTS as usize;
-/// Messages acknowledged by the broker (repeats included) at which the relay crashes, part-way through
-/// a batch.
-const KILL_AT: [usize; 2] = [300, 650];
+/// How many times the relay crashes, part-way through a batch.
+const KILLS: usize = 2;
 /// How long the consumer may take to apply every event.
 const DEADLINE: Duration = Duration::from_secs(60);
 /// Commits per batch: small, so the run has many batches to fail and crash in.
 const BATCH_SIZE: NonZeroU32 = NonZeroU32::new(16).unwrap();
 /// Above the duplicate window, so the server stores a retried batch's repeats.
 const RETRY_BACKOFF: interval::Interval = pges_core::interval!(200 ms);
-/// The seed of the prefix lengths a failing publish lets through.
-const SEED: u64 = 0x5eed_0007;
+/// The seed of the failure schedule when `PGES_RELAY_CRASH_SEED` does not give one: the prefix lengths a
+/// failing publish lets through, and the acknowledged-message counts the relay crashes at.
+const DEFAULT_SEED: u64 = 0x5eed_0007;
 /// JetStream's shortest duplicate window.
 const DUPLICATE_WINDOW: Duration = Duration::from_millis(100);
 /// A short lease, so a restart takes over from a killed instance quickly.
@@ -116,7 +119,9 @@ impl<S: sink::Sink> sink::Sink for Flaky<S> {
             match kill {
                 Some(at) if schedule.acked + messages.len() >= at => {
                     schedule.kills.remove(0);
-                    Plan::Crash(at.saturating_sub(schedule.acked))
+                    // Never the whole batch: the crash lands part-way through it.
+                    let n = at.saturating_sub(schedule.acked);
+                    Plan::Crash(n.min(messages.len().saturating_sub(1)))
                 }
                 _ if schedule.publishes.is_multiple_of(3) => {
                     schedule.failures += 1;
@@ -322,6 +327,53 @@ impl Consumer {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_survives_kill_and_retry() -> Result<()> {
+    let seed = match std::env::var("PGES_RELAY_CRASH_SEED") {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .context("PGES_RELAY_CRASH_SEED is a number")?,
+        Err(_) => DEFAULT_SEED,
+    };
+    println!("seed {seed}");
+
+    survive_kill_and_retry(seed)
+        .await
+        .with_context(|| format!("seed {seed}: replay with PGES_RELAY_CRASH_SEED={seed}"))
+}
+
+/// Joins the writers that finished, so a failed one stops the test with its own error.
+async fn reap(
+    writers: &mut Vec<JoinHandle<Result<stream::StreamId>>>,
+    ids: &mut Vec<stream::StreamId>,
+) -> Result<()> {
+    let (done, running): (Vec<_>, Vec<_>) = writers.drain(..).partition(JoinHandle::is_finished);
+    *writers = running;
+    for writer in done {
+        ids.push(
+            writer
+                .await
+                .context("a writer panicked")?
+                .context("a writer failed")?,
+        );
+    }
+
+    Ok(())
+}
+
+/// The [`KILLS`] acknowledged-message counts to crash at: the first in 200..450, each next one 150..350
+/// after the one before, so two fall well inside the run's 1000 messages.
+fn kill_points(rng: &mut SplitMix) -> Vec<usize> {
+    let mut at = 200 + (rng.next() % 250) as usize;
+    let mut points = vec![at];
+    while points.len() < KILLS {
+        at += 150 + (rng.next() % 200) as usize;
+        points.push(at);
+    }
+
+    points
+}
+
+async fn survive_kill_and_retry(seed: u64) -> Result<()> {
     let db = pges_testing::TestDb::new().await?;
     let mut conn = db.connect().await?;
     pges_testing::create_store(
@@ -363,18 +415,21 @@ async fn relay_survives_kill_and_retry() -> Result<()> {
     // server lets the republished messages through, so the consumer's `Dedupe` is what drops them.
     let target = nats::TestStream::new(DUPLICATE_WINDOW).await?;
     let (crashed, mut crashes) = mpsc::unbounded_channel();
+    let mut rng = SplitMix(seed);
+    let crash_points = kill_points(&mut rng);
+    println!("crashing at {crash_points:?} acknowledged messages");
     let schedule = Arc::new(Mutex::new(Schedule {
         publishes: 0,
-        rng: SplitMix(SEED),
+        rng,
         failures: 0,
         acked: 0,
-        kills: KILL_AT.to_vec(),
+        kills: crash_points,
         crashed,
     }));
     let mut running = Instance::start(&db, &target, &schedule).await?;
     let mut relay_errors = Vec::new();
 
-    let writers: Vec<_> = (0..STREAMS)
+    let mut writers: Vec<_> = (0..STREAMS)
         .map(|_| {
             let store = writer.clone();
             let id = stream::StreamId::new_v7();
@@ -389,6 +444,7 @@ async fn relay_survives_kill_and_retry() -> Result<()> {
         })
         .collect();
 
+    let mut ids = Vec::new();
     let mut consumer = Consumer::new();
     let mut kills = 0;
     let deadline = tokio::time::Instant::now() + DEADLINE;
@@ -401,6 +457,7 @@ async fn relay_survives_kill_and_retry() -> Result<()> {
             );
         }
         running.check_running().await?;
+        reap(&mut writers, &mut ids).await?;
         if crashes.try_recv().is_ok() {
             // The instance hangs part-way through a batch; abort it as a crash or a lost process would,
             // and start a fresh one, which takes over once the lease lapses and resumes from the checkpoint.
@@ -412,7 +469,6 @@ async fn relay_survives_kill_and_retry() -> Result<()> {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    let mut ids = Vec::new();
     for writer in writers {
         ids.push(writer.await??);
     }
@@ -426,9 +482,17 @@ async fn relay_survives_kill_and_retry() -> Result<()> {
         let applied = consumer.applied.get(id).context("a stream never applied")?;
         ensure!(*applied == expected, "stream {id} applied {applied:?}");
     }
-    ensure!(kills == KILL_AT.len(), "{kills} kills of {}", KILL_AT.len());
+    ensure!(kills == KILLS, "{kills} kills of {KILLS}");
     let failures = schedule.lock().unwrap().failures;
     ensure!(failures > 0, "no publish failed");
+    // Each failure or crash repeats at most one batch: a restart resumes from the checkpoint, not from the
+    // start of the log.
+    let most = TOTAL + (failures as usize + kills) * BATCH_SIZE.get() as usize;
+    ensure!(
+        consumer.received <= most,
+        "{} messages received, more than {most}: a restart did not resume from the checkpoint",
+        consumer.received
+    );
     ensure!(consumer.repeats > 0, "the broker never repeated a message");
     println!(
         "{} messages received, {} repeats dropped, {failures} injected failures",
