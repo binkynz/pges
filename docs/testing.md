@@ -142,7 +142,7 @@ as above.
   the workspace version has the next minor version.
 - `upgrade`: builds a database with the previous release from crates.io, then runs
   `crates/pges/tests/upgrade.rs` on it. The test migrates, reads, appends, and resumes the sequencer and a
-  subscription. 0.1.x has no upgrade path, so `ci/upgrade.sh` skips the check until 0.2.0 is pinned.
+  subscription. `ci/upgrade.sh` refuses a pin older than 0.2.0, since 0.1.x has no upgrade path.
 
 `lint` and `test` use Rust 1.97.1, the toolchain of the compile-fail snapshots. The tests start their own
 PostgreSQL container, because GitHub service containers cannot set `wal_level = logical`.
