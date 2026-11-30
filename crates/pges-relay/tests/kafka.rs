@@ -629,16 +629,18 @@ async fn kafka_timed_out_batch_lands_nothing_after_the_retry() -> Result<()> {
 #[tokio::test]
 async fn kafka_publish_dropped_mid_retirement_makes_the_next_one_wait() -> Result<()> {
     let mock = Mock::new()?;
-    let mut sink = mock.sink()?.delivery_timeout(pges_core::interval!(2 s));
+    let mut sink = mock.sink()?.delivery_timeout(pges_core::interval!(5 s));
     let (_, warm_up) = interleaved(1, 1);
     sink.publish(&warm_up).await?;
     let (_, sent) = interleaved(1, 6);
-    // The in-flight request's answer takes 6 s: the batch times out at 2 s, and retiring the producer waits
-    // for that answer until about 6 s.
+    // Each edge has at least 2 s to spare on a slow runner. The in-flight request's answer takes 14 s. The
+    // batch times out at 5 s, and retiring the producer waits for that answer until about 14 s. The publish
+    // is dropped at 7 s. The next one waits until 12 s and finds the retirement still running. The one
+    // after waits from 12 s to about 14 s, 3 s short of its 5 s limit.
     mock.cluster
-        .broker_round_trip_time(Mock::BROKER, Duration::from_secs(6))?;
+        .broker_round_trip_time(Mock::BROKER, Duration::from_secs(14))?;
 
-    let dropped = tokio::time::timeout(Duration::from_millis(2500), sink.publish(&sent)).await;
+    let dropped = tokio::time::timeout(Duration::from_secs(7), sink.publish(&sent)).await;
     assert!(dropped.is_err(), "publish finished before it was dropped");
     let still_retiring = sink.publish(&sent).await.unwrap_err();
     mock.cluster
