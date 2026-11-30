@@ -1,12 +1,13 @@
 //! Support for the runnable examples in `examples/examples/`: the shop they all model ([`shop`]), a ready
-//! store with the sequencer running ([`harness`]), a scratch database for each run ([`database`]), and
-//! waiting with a time limit ([`wait`]).
+//! store with the sequencer running ([`harness`]), a scratch database for each run ([`database`]), a
+//! NATS server for the relay example ([`nats`]), and waiting with a time limit ([`wait`]).
 //!
 //! Run an example with `cargo run -p pges-examples --example <name>`. `cargo test -p pges-examples` runs
 //! them all.
 
 pub mod database;
 pub mod harness;
+pub mod nats;
 pub mod shop;
 pub mod wait;
 

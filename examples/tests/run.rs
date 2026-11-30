@@ -13,6 +13,9 @@ mod commands;
 #[path = "../examples/metadata.rs"]
 mod metadata;
 #[allow(dead_code)]
+#[path = "../examples/outbox.rs"]
+mod outbox;
+#[allow(dead_code)]
 #[path = "../examples/projections.rs"]
 mod projections;
 #[allow(dead_code)]
@@ -74,4 +77,9 @@ async fn sequencer_runs() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn metadata_runs() -> anyhow::Result<()> {
     metadata::run().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outbox_runs() -> anyhow::Result<()> {
+    outbox::run().await
 }

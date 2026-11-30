@@ -2029,6 +2029,7 @@ dependencies = [
  "pges-core",
  "pges-derive",
  "pges-postgres",
+ "pges-relay",
  "pges-replication",
  "pges-sequencer",
  "pges-subscribe",
@@ -2096,12 +2097,14 @@ name = "pges-examples"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "async-nats",
  "futures-util",
  "opentelemetry",
  "opentelemetry_sdk",
  "pges",
  "pges-testing",
  "sqlx",
+ "testcontainers",
  "tokio",
  "tracing",
  "tracing-opentelemetry",

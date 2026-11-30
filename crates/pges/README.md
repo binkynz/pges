@@ -17,6 +17,8 @@ without the others, such as `pges-sequencer` in a service of its own.
   `source-logical` adds the logical source. `watch-notify`, `watch-grpc` and `watch-grpc-tls` add the
   sequencer's announcements.
 - `replication`: the logical replication client; `tls` adds TLS to it.
+- `relay`: publishes log events to a message broker; `relay-kafka` and `relay-nats` add the sinks. See
+  [docs/relay.md](https://github.com/binkynz/pges/blob/main/docs/relay.md).
 - `otel`: W3C trace context from the current `tracing` span on appends, and back on delivered events.
 
 ## Example
