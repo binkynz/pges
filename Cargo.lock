@@ -2067,6 +2067,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pges-relay"
+version = "0.2.0"
+dependencies = [
+ "bytes",
+ "pges-core",
+ "pges-derive",
+ "pges-subscribe",
+ "serde",
+ "thiserror",
+ "time",
+ "uuid",
+]
+
+[[package]]
 name = "pges-replication"
 version = "0.2.0"
 dependencies = [

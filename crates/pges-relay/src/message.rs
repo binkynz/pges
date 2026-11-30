@@ -1,0 +1,36 @@
+//! What a mapper produces and a sink publishes.
+
+use bytes::Bytes;
+
+use pges_core::{category, position, stream};
+
+/// What an [`OutboundMessage`] carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Kind {
+    /// An event, with its encoded payload.
+    Event,
+    /// The stream was deleted; the payload is empty.
+    Deleted,
+}
+
+/// One message to publish, following the [`wire`](crate::wire) contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundMessage {
+    /// What the message carries.
+    pub kind: Kind,
+    /// The message key: the stream id, so a stream's messages stay in order on the broker.
+    pub key: stream::StreamId,
+    /// The message id: [`wire::event_id`](crate::wire::event_id) or
+    /// [`wire::deletion_id`](crate::wire::deletion_id).
+    pub id: String,
+    /// The destination category: the mapped type's category in typed mode, the stream's category otherwise.
+    /// Sinks derive the topic or subject from it.
+    pub category: category::CategoryName,
+    /// The event's position in the store's log.
+    pub position: position::Position,
+    /// Header names and values, in a fixed order.
+    pub headers: Vec<(&'static str, String)>,
+    /// The encoded event; empty for [`Kind::Deleted`].
+    pub payload: Bytes,
+}
