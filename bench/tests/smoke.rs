@@ -589,7 +589,7 @@ async fn gap_free_runs() {
     let report = run(&[
         "gap-free",
         "--writers",
-        "1,4",
+        "2",
         "--events-per-commit",
         "1,5",
         "--duration",
@@ -601,16 +601,23 @@ async fn gap_free_runs() {
     ])
     .await;
 
+    // Per events-per-commit: sequencer, pges-append-only, and each table arm polled and notified.
     assert_eq!(report.records.len(), 12);
     for record in &report.records {
         assert!(number(record, "commits") > 0.0, "{record}");
         assert_eq!(number(record, "errors"), 0.0, "{record}");
-        assert_eq!(record["correct"], true, "{record}");
         assert_eq!(
             number(record, "events"),
             number(record, "commits") * number(record, "events_per_commit"),
             "{record}"
         );
+        assert!(number(record, "server_cpu_cores") >= 0.0, "{record}");
+        if record["arm"] == "pges-append-only" {
+            assert!(record["visibility"].is_null(), "{record}");
+            assert!(record["correct"].is_null(), "{record}");
+            continue;
+        }
+        assert_eq!(record["correct"], true, "{record}");
         assert_eq!(
             record["visibility"]["count"].as_u64(),
             record["commits"].as_u64(),
@@ -618,6 +625,48 @@ async fn gap_free_runs() {
         );
         if record["arm"] == "sequencer" {
             assert_eq!(number(record, "recovering"), 0.0, "{record}");
+        } else {
+            assert!(
+                record["wake"] == "poll" || record["wake"] == "notify",
+                "{record}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gap_free_long_transaction_runs() {
+    let report = run(&[
+        "gap-free",
+        "--writers",
+        "2",
+        "--events-per-commit",
+        "1",
+        "--wakes",
+        "notify",
+        "--duration",
+        "1500ms",
+        "--warmup",
+        "100ms",
+        "--streams",
+        "100",
+        "--long-transaction",
+        "1s",
+    ])
+    .await;
+
+    // No pges-append-only: it has no reader to hold back.
+    assert_eq!(report.records.len(), 3);
+    for record in &report.records {
+        assert_eq!(record["correct"], true, "{record}");
+        assert!(
+            record["visibility_during_hold"]["count"].as_u64().unwrap() > 0,
+            "{record}"
+        );
+        // Commits early in the hold wait for it to end only where the horizon is server-wide.
+        let held_max = record["visibility_during_hold"]["max_us"].as_f64().unwrap();
+        if record["arm"] == "watermark" {
+            assert!(held_max > 500_000.0, "{record}");
         }
     }
 }

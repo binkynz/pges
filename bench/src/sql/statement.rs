@@ -814,6 +814,34 @@ pges::postgres::typed_query! {
     }
 }
 
+/// Makes every append to the frontier-lock log send a NOTIFY.
+pub const FRONTIER_NOTIFY: template::Statement = template::Statement {
+    name: "gap_free/frontier_notify",
+    files: &[sql_file!("gap_free/frontier_notify.sql")],
+    kind: template::Kind::Ddl,
+    params: &[],
+    columns: &[],
+};
+
+/// Makes every append to the watermark log send a NOTIFY.
+pub const WATERMARK_NOTIFY: template::Statement = template::Statement {
+    name: "gap_free/watermark_notify",
+    files: &[sql_file!("gap_free/watermark_notify.sql")],
+    kind: template::Kind::Ddl,
+    params: &[],
+    columns: &[],
+};
+
+pges::postgres::typed_query! {
+    /// Takes a transaction id for the open transaction.
+    pub HOLD_XID, mod hold_xid {
+        name: "gap_free/hold_xid",
+        files: [sql_file!("gap_free/hold_xid.sql")],
+        params {},
+        row { tx: i64 },
+    }
+}
+
 /// Every statement of this crate.
 pub const ALL: &[&template::Statement] = &[
     &ANALYZE,
@@ -892,6 +920,9 @@ pub const ALL: &[&template::Statement] = &[
     &WATERMARK_SCHEMA,
     &WATERMARK_APPEND,
     &WATERMARK_READ,
+    &FRONTIER_NOTIFY,
+    &WATERMARK_NOTIFY,
+    &HOLD_XID,
 ];
 
 /// Every query of this crate with its Rust types, for the registry test.
@@ -943,4 +974,5 @@ pub const TYPED: &[typed::Shape] = &[
     typed::Shape::of::<frontier_read::Query>(),
     typed::Shape::of::<watermark_append::Query>(),
     typed::Shape::of::<watermark_read::Query>(),
+    typed::Shape::of::<hold_xid::Query>(),
 ];

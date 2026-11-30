@@ -258,6 +258,7 @@ const CASE_NUMBERS: &[&str] = &[
     "events_per_commit",
     "leaves",
     "length",
+    "long_transaction_s",
     "payload_bytes",
     "poll_interval_ms",
     "readers",
@@ -296,6 +297,8 @@ const OTHER_RESULTS: &[&str] = &[
     "out_of_order",
     "real_time_violations",
     "correct",
+    "server_cpu_cores",
+    "client_cpu_cores",
     "recovering",
     "errors",
 ];

@@ -112,6 +112,8 @@ async fn ddl_statements_run() -> Result<()> {
         &statement::CREATE_HANDLED,
         &statement::FRONTIER_SCHEMA,
         &statement::WATERMARK_SCHEMA,
+        &statement::FRONTIER_NOTIFY,
+        &statement::WATERMARK_NOTIFY,
     ] {
         run(&mut conn, &mut ran, statement, &values).await?;
     }
