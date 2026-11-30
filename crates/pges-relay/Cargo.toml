@@ -24,6 +24,11 @@ pges-subscribe = { path = "../pges-subscribe", version = "=0.2.0", default-featu
 thiserror = "2"
 
 [dev-dependencies]
+anyhow = "1.0.105"
+pges-postgres = { path = "../pges-postgres" }
+pges-testing = { path = "../pges-testing" }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid"] }
+tokio = { version = "1.44", features = ["macros", "rt-multi-thread", "sync", "time"] }
 pges-derive = { path = "../pges-derive" }
 pges-subscribe = { path = "../pges-subscribe", default-features = false, features = ["testing"] }
 serde = { version = "1", features = ["derive"] }
