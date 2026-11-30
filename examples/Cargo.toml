@@ -19,7 +19,7 @@ opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
 pges = { path = "../crates/pges", features = ["derive", "subscribe", "wake-inproc", "wake-grpc", "sequencer", "watch-grpc", "relay-nats", "otel"] }
 pges-testing = { path = "../crates/pges-testing" }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid"] }
-testcontainers = "0.27"
+testcontainers = { version = "0.27", features = ["reusable-containers"] }
 tokio = { version = "1.44", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1.41"
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
