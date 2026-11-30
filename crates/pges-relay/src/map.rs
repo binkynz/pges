@@ -150,12 +150,19 @@ impl Typed {
     }
 
     /// Drops stream deletions instead of publishing them. By default they are published.
+    ///
+    /// A deletion is published for every deleted stream of a mapped category, also one whose events the
+    /// mapping always skipped. Consumers then see the ids of streams that were never public. Drop deletions
+    /// when stream ids must stay private.
     pub fn drop_deletions(mut self) -> Self {
         self.deletions = Deletions::Drop;
         self
     }
 
     /// The `content-type` header of event messages, mapped or forwarded as stored.
+    ///
+    /// It is one value for every mapping. When the mappings' output types use different codecs, some
+    /// messages carry a wrong `content-type`; publish each codec's types through a relay of its own.
     pub fn content_type(mut self, content_type: &str) -> Self {
         content_type.clone_into(&mut self.content_type);
         self

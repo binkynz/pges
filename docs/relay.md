@@ -40,8 +40,11 @@ A mapper turns a batch into messages, in position order.
   own category, type names and schema versions, so the shop can change its internal events without breaking
   consumers. A mapping function returns `None` to keep an event private. An event of a category with no
   mapping fails the batch, unless `raw_for_unmapped` forwards it as stored: nothing is dropped silently.
-- A stream deletion becomes a message of its own in both. `Typed::drop_deletions` turns that off. Other
-  system events are not published.
+- A stream deletion becomes a message of its own in both. `Typed::drop_deletions` turns that off. In typed
+  mode a deletion is published also for a stream whose events the mapping always skipped. Other system events
+  are not published.
+- The `content-type` header is one value per mapper. Mappings whose public types use different codecs need a
+  relay each.
 
 Mapping must be deterministic: the same event always gives the same message. A relay that lost its lease and
 its successor then publish identical messages, and a broker or a consumer that drops repeats by id sees them
