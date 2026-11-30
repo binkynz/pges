@@ -58,7 +58,8 @@ async fn outbox(env: &harness::Env) -> Result<()> {
     // The relay creates no JetStream streams: a stream captures the subjects, and its duplicate window
     // lets the server drop a message the relay publishes twice.
     let topic = server::Topic::create().await?;
-    nats::ensure_stream(&topic.js, &topic.name, MIN_DUPLICATE_WINDOW).await?;
+    let subjects = format!("{}.>", topic.prefix);
+    nats::ensure_stream(&topic.js, &topic.name, &subjects, MIN_DUPLICATE_WINDOW).await?;
 
     // Maps `OrderEvent` to `PublicOrder`; `Shipped` is not public, so the mapping skips it. The relay
     // publishes to `{prefix}.public_orders`.

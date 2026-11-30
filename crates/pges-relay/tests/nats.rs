@@ -244,9 +244,10 @@ async fn nats_oversized_messages_are_fatal() -> Result<()> {
 async fn ensure_stream_rejects_short_window() -> Result<()> {
     let short = Duration::from_secs(30);
     let target = TestStream::new(short).await?;
+    let subjects = format!("{}.>", target.prefix);
 
-    nats::ensure_stream(&target.js, &target.name, short).await?;
-    let error = nats::ensure_stream(&target.js, &target.name, short * 2)
+    nats::ensure_stream(&target.js, &target.name, &subjects, short).await?;
+    let error = nats::ensure_stream(&target.js, &target.name, &subjects, short * 2)
         .await
         .unwrap_err();
     assert!(
@@ -257,10 +258,29 @@ async fn ensure_stream_rejects_short_window() -> Result<()> {
         ),
         "{error:?}"
     );
-    let error = nats::ensure_stream(&target.js, "pges_no_such_stream", short)
+    let error = nats::ensure_stream(&target.js, "pges_no_such_stream", &subjects, short)
         .await
         .unwrap_err();
     assert!(matches!(error, nats::EnsureError::Missing), "{error:?}");
+
+    target.delete().await
+}
+
+#[tokio::test]
+async fn ensure_stream_rejects_uncaptured_subjects() -> Result<()> {
+    let short = Duration::from_secs(30);
+    let target = TestStream::new(short).await?;
+
+    let one_category = format!("{}.orders", target.prefix);
+    nats::ensure_stream(&target.js, &target.name, &one_category, short).await?;
+    let other_prefix = format!("{}x.>", target.prefix);
+    let error = nats::ensure_stream(&target.js, &target.name, &other_prefix, short)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, nats::EnsureError::NotCaptured { subjects } if *subjects == other_prefix),
+        "{error:?}"
+    );
 
     target.delete().await
 }
