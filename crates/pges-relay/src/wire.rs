@@ -6,6 +6,8 @@
 //! carries [`ID`], [`STREAM`], [`CATEGORY`], [`POSITION`] and [`TYPE`] (set to [`STREAM_DELETED_TYPE`]), and
 //! an empty payload.
 //!
+//! A custom mapper may add headers of its own. Their names follow [`is_valid_header_name`].
+//!
 //! [`CATEGORY`] is always the source category, the stream's category in the store, also when a typed mapper
 //! publishes the event as another type: the destination category only chooses the topic or subject.
 //!
@@ -46,6 +48,12 @@ pub const TRACEPARENT: &str = "traceparent";
 
 /// The [`TYPE`] of a deletion message: the store's own stream-deleted system event type.
 pub const STREAM_DELETED_TYPE: &str = event::STREAM_DELETED;
+
+/// Whether `name` can be a header name on every sink: one or more visible ASCII characters, none of them a
+/// `:`. NATS accepts no other names, so a sink refuses a batch with any other name as fatal.
+pub fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_graphic() && c != ':')
+}
 
 /// The id of an event message, `{stream_id}:{version}`: the same event always has the same id, so a broker
 /// that dedupes on ids drops a republished copy.
@@ -115,6 +123,16 @@ mod tests {
 
     fn at(millis: u64) -> String {
         format_recorded_at(SystemTime::UNIX_EPOCH + Duration::from_millis(millis))
+    }
+
+    #[test]
+    fn header_names() {
+        for valid in [ID, CONTENT_TYPE, TRACEPARENT, "x-tenant", "A_b.c~1"] {
+            assert!(is_valid_header_name(valid), "{valid}");
+        }
+        for invalid in ["", "x:y", "x y", "x\ny", "caf\u{e9}", "\u{7f}"] {
+            assert!(!is_valid_header_name(invalid), "{invalid:?}");
+        }
     }
 
     #[test]
