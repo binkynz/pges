@@ -24,6 +24,7 @@ pub mod command;
 pub mod database;
 pub mod event;
 pub mod failover;
+pub mod gap_free;
 pub mod measure;
 pub mod outbox_notify;
 pub mod partitions;
@@ -91,6 +92,10 @@ pub enum Command {
     /// `Admin::apply_retention` dropping old leaves under appends, loads and a subscription: run time, and
     /// latency and lag against a baseline.
     RetentionLoad(retention_load::Args),
+    /// Whether the sequencer earns its complexity: pges against a frontier-lock table and a transaction-id
+    /// watermark, the simpler ways to a gap-free log, in append throughput, latency and visibility to a
+    /// tailing reader, each checked for missing, duplicate and reordered events.
+    GapFree(gap_free::Args),
     /// Not a measurement: writes the results of `bench/run.sh` as a Markdown page.
     Report(publish::Args),
 }
@@ -119,6 +124,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<report::Report> {
         Command::Command(args) => Benchmark::Command(args),
         Command::RunPg(args) => Benchmark::RunPg(args),
         Command::RetentionLoad(args) => Benchmark::RetentionLoad(args),
+        Command::GapFree(args) => Benchmark::GapFree(args),
     };
     let server = database::Server::new(cli.database_url);
 
@@ -138,6 +144,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<report::Report> {
         Benchmark::Command(args) => command::run(&server, &args).await?,
         Benchmark::RunPg(args) => run_pg::run(&server, &args).await?,
         Benchmark::RetentionLoad(args) => retention_load::run(&server, &args).await?,
+        Benchmark::GapFree(args) => gap_free::run(&server, &args).await?,
     };
 
     report::print_environment(&environment);
@@ -178,6 +185,7 @@ enum Benchmark {
     Command(command::Args),
     RunPg(run_pg::Args),
     RetentionLoad(retention_load::Args),
+    GapFree(gap_free::Args),
 }
 
 #[cfg(doctest)]

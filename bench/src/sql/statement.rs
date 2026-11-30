@@ -756,6 +756,64 @@ pges::postgres::typed_query! {
     }
 }
 
+/// Creates the gap-free benchmark's frontier-lock log: the events table, the one-row frontier and the trigger
+/// that assigns positions under the frontier's row lock.
+pub const FRONTIER_SCHEMA: template::Statement = template::Statement {
+    name: "gap_free/frontier_schema",
+    files: &[sql_file!("gap_free/frontier_schema.sql")],
+    kind: template::Kind::Ddl,
+    params: &[],
+    columns: &[],
+};
+
+pges::postgres::typed_query! {
+    /// Appends one commit's events to the frontier-lock log.
+    pub FRONTIER_APPEND, mod frontier_append {
+        name: "gap_free/frontier_append",
+        files: [sql_file!("gap_free/frontier_append.sql")],
+        params<'q> { commit_id: Uuid, payloads: &'q [Vec<u8>] },
+        row {},
+    }
+}
+
+pges::postgres::typed_query! {
+    /// Reads the frontier-lock log after a position.
+    pub FRONTIER_READ, mod frontier_read {
+        name: "gap_free/frontier_read",
+        files: [sql_file!("gap_free/frontier_read.sql")],
+        params { after: i64, limit: i64 },
+        row { position: Option<i64>, commit_id: Uuid, payload: Vec<u8> },
+    }
+}
+
+/// Creates the gap-free benchmark's watermark log: an events table recording each row's transaction id.
+pub const WATERMARK_SCHEMA: template::Statement = template::Statement {
+    name: "gap_free/watermark_schema",
+    files: &[sql_file!("gap_free/watermark_schema.sql")],
+    kind: template::Kind::Ddl,
+    params: &[],
+    columns: &[],
+};
+
+pges::postgres::typed_query! {
+    /// Appends one commit's events to the watermark log.
+    pub WATERMARK_APPEND, mod watermark_append {
+        name: "gap_free/watermark_append",
+        files: [sql_file!("gap_free/watermark_append.sql")],
+        like frontier_append,
+    }
+}
+
+pges::postgres::typed_query! {
+    /// Reads the watermark log after a (tx, id) cursor, below the snapshot's xmin.
+    pub WATERMARK_READ, mod watermark_read {
+        name: "gap_free/watermark_read",
+        files: [sql_file!("gap_free/watermark_read.sql")],
+        params { after_tx: i64, after_id: i64, limit: i64 },
+        row { tx: i64, id: i64, commit_id: Uuid, payload: Vec<u8> },
+    }
+}
+
 /// Every statement of this crate.
 pub const ALL: &[&template::Statement] = &[
     &ANALYZE,
@@ -828,6 +886,12 @@ pub const ALL: &[&template::Statement] = &[
     &TRANSACTION_TIMEOUT,
     &FILL_RETAINED_STREAMS,
     &CURRENT_USER,
+    &FRONTIER_SCHEMA,
+    &FRONTIER_APPEND,
+    &FRONTIER_READ,
+    &WATERMARK_SCHEMA,
+    &WATERMARK_APPEND,
+    &WATERMARK_READ,
 ];
 
 /// Every query of this crate with its Rust types, for the registry test.
@@ -875,4 +939,8 @@ pub const TYPED: &[typed::Shape] = &[
     typed::Shape::of::<projected::Query>(),
     typed::Shape::of::<fill_retained_streams::Query>(),
     typed::Shape::of::<current_user::Query>(),
+    typed::Shape::of::<frontier_append::Query>(),
+    typed::Shape::of::<frontier_read::Query>(),
+    typed::Shape::of::<watermark_append::Query>(),
+    typed::Shape::of::<watermark_read::Query>(),
 ];

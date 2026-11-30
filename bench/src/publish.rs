@@ -255,13 +255,16 @@ const CASE_NUMBERS: &[&str] = &[
     "batch",
     "batch_size",
     "concurrency",
+    "events_per_commit",
     "leaves",
     "length",
     "payload_bytes",
+    "poll_interval_ms",
     "readers",
     "shards",
     "subscriptions",
     "target_rate",
+    "writers",
 ];
 
 /// Throughput fields, most telling first.
@@ -280,6 +283,7 @@ const THROUGHPUTS: &[&str] = &[
 
 /// Results that are neither a latency nor the throughput, shown in the last column of a record's first row.
 const OTHER_RESULTS: &[&str] = &[
+    "commits_per_s",
     "sequenced_events_per_s",
     "drain_events_per_s",
     "stop_seconds",
@@ -288,6 +292,10 @@ const OTHER_RESULTS: &[&str] = &[
     "gap_seconds",
     "missing",
     "duplicates",
+    "unknown",
+    "out_of_order",
+    "real_time_violations",
+    "correct",
     "recovering",
     "errors",
 ];
@@ -522,6 +530,42 @@ mod tests {
         assert_eq!(rows[1][5], "7.10");
         assert_eq!(rows[0][6], "recovering=0");
         assert_eq!(rows[1][6], "");
+    }
+
+    #[test]
+    fn a_gap_free_record_shows_its_check() {
+        let record = json!({
+            "bench": "gap-free",
+            "arm": "watermark",
+            "source": null,
+            "writers": 16,
+            "events_per_commit": 10,
+            "commits_per_s": 1234.5,
+            "events_per_s": 12345.0,
+            "append_latency": { "count": 10, "p50_us": 1000, "p99_us": 2000, "p999_us": 3000, "max_us": 4000 },
+            "visibility": { "count": 10, "p50_us": 500, "p99_us": 900, "p999_us": 950, "max_us": 990 },
+            "missing": 0,
+            "duplicates": 0,
+            "unknown": 0,
+            "out_of_order": 0,
+            "real_time_violations": 0,
+            "correct": true,
+            "recovering": null,
+        });
+
+        let rows = rows(&record);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0][0],
+            "arm=watermark, events_per_commit=10, writers=16"
+        );
+        assert_eq!(rows[0][2], "12345 events/s");
+        assert_eq!(
+            rows[0][6],
+            "commits_per_s=1234.50, missing=0, duplicates=0, unknown=0, out_of_order=0, \
+             real_time_violations=0, correct=true"
+        );
+        assert_eq!(rows[1][1], "visibility");
     }
 
     #[test]
