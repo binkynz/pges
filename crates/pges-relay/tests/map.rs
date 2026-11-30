@@ -188,6 +188,7 @@ fn raw_forwards_bytes_and_headers() {
     assert_eq!(message.position.get(), 42);
     assert_eq!(message.payload, Bytes::from_static(br#"{"total":9}"#));
     let expected: Vec<(&str, String)> = vec![
+        ("pges-id", format!("{stream_id}:3")),
         ("pges-stream", stream_id.to_string()),
         ("pges-category", "orders".into()),
         ("pges-version", "3".into()),
@@ -396,6 +397,10 @@ fn deletion_becomes_tombstone_message() {
         assert_eq!(tombstone.position.get(), 7);
         assert!(tombstone.payload.is_empty());
         assert_eq!(header(tombstone, "pges-type"), Some("$stream-deleted"));
+        assert_eq!(
+            header(tombstone, "pges-id"),
+            Some(format!("{stream_id}:deleted:7").as_str())
+        );
         assert_eq!(
             header(tombstone, "pges-stream"),
             Some(stream_id.to_string().as_str())

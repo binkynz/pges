@@ -185,6 +185,7 @@ async fn nats_publishes_with_headers_and_msg_id() -> Result<()> {
             .find(|m| header(m, "Nats-Msg-Id") == message.id)
             .unwrap_or_else(|| panic!("{} not stored", message.id));
         assert_eq!(copy.subject.as_str(), format!("{}.jobs", target.prefix));
+        assert_eq!(header(copy, "pges-id"), message.id);
         assert_eq!(copy.payload, message.payload);
         for (name, value) in &message.headers {
             assert_eq!(header(copy, name), value, "header {name}");

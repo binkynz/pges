@@ -1,9 +1,10 @@
 //! The message contract every sink follows: header names, message ids and value formats.
 //!
-//! Headers are strings. An event message carries [`STREAM`], [`CATEGORY`], [`VERSION`], [`POSITION`],
-//! [`COMMIT`], [`RECORDED_AT`], [`TYPE`], [`SCHEMA_VERSION`] and [`CONTENT_TYPE`], plus [`CORRELATION`],
-//! [`CAUSATION`] and [`TRACEPARENT`] when the commit's metadata has them. A deletion carries [`STREAM`],
-//! [`CATEGORY`], [`POSITION`] and [`TYPE`] (set to [`STREAM_DELETED_TYPE`]), and an empty payload.
+//! Headers are strings. An event message carries [`ID`], [`STREAM`], [`CATEGORY`], [`VERSION`],
+//! [`POSITION`], [`COMMIT`], [`RECORDED_AT`], [`TYPE`], [`SCHEMA_VERSION`] and [`CONTENT_TYPE`], plus
+//! [`CORRELATION`], [`CAUSATION`] and [`TRACEPARENT`] when the commit's metadata has them. A deletion
+//! carries [`ID`], [`STREAM`], [`CATEGORY`], [`POSITION`] and [`TYPE`] (set to [`STREAM_DELETED_TYPE`]), and
+//! an empty payload.
 //!
 //! [`CATEGORY`] is always the source category, the stream's category in the store, also when a typed mapper
 //! publishes the event as another type: the destination category only chooses the topic or subject.
@@ -15,6 +16,8 @@ use std::time::SystemTime;
 
 use pges_core::{event, position, stream, version};
 
+/// The message id: [`event_id`] or [`deletion_id`]. The same event always has the same id.
+pub const ID: &str = "pges-id";
 /// The stream id, the message key: a stream's messages share it, so a broker keeps them in order.
 pub const STREAM: &str = "pges-stream";
 /// The stream's category in the store: the source category, also in typed mode.
