@@ -38,7 +38,7 @@
 //! drops it. With [`tombstones`](KafkaSink::tombstones) on a compacted topic, such a late message brings a
 //! deleted stream back into the topic; that use needs Kafka transactions, which are planned.
 
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
 use rdkafka::{
     ClientConfig,
@@ -198,6 +198,16 @@ impl sink::Sink for KafkaSink {
         }
 
         Err(failure.error)
+    }
+}
+
+impl fmt::Debug for KafkaSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KafkaSink")
+            .field("topic", &self.topic)
+            .field("deletions", &self.deletions)
+            .field("delivery_timeout", &self.delivery_timeout)
+            .finish_non_exhaustive()
     }
 }
 
@@ -396,6 +406,15 @@ struct NotCreated(#[source] KafkaError);
 enum Topic {
     Prefix(String),
     Custom(Box<dyn Fn(&message::OutboundMessage) -> String + Send>),
+}
+
+impl fmt::Debug for Topic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Prefix(prefix) => f.debug_tuple("Prefix").field(prefix).finish(),
+            Self::Custom(_) => f.write_str("Custom"),
+        }
+    }
 }
 
 impl Topic {
@@ -654,6 +673,17 @@ mod tests {
 
         let error = fix(&mut config(&[("transactional.id", "relay")])).unwrap_err();
         assert!(matches!(error, ConfigError::Transactional), "{error:?}");
+    }
+
+    #[test]
+    fn debug_shows_the_settings_not_the_producer() {
+        let sink = KafkaSink::new(config(&[]), "shop").unwrap().tombstones();
+        let relay = crate::relay::Relay::new(sink, crate::map::Raw::new());
+
+        let text = format!("{relay:?}");
+
+        assert!(text.contains(r#"topic: Prefix("shop")"#), "{text}");
+        assert!(text.contains("deletions: Tombstone"), "{text}");
     }
 
     #[test]
