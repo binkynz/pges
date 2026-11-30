@@ -61,7 +61,7 @@ Header values are strings. `crates/pges-relay/src/wire.rs` defines them.
 | `pges-version` | the event's version in its stream (events only) |
 | `pges-position` | the event's position in the store's log |
 | `pges-commit` | the id of the commit that wrote the event (events only) |
-| `pges-recorded-at` | when the commit was recorded, UTC, fixed width: `2026-11-30T19:02:39.500Z` (events only) |
+| `pges-recorded-at` | when the commit was recorded, RFC 3339, UTC, fixed width: `2026-11-30T19:02:39.500Z` (events only) |
 | `pges-type` | the event type name: as stored in raw mode, the public type's in typed mode; `$stream-deleted` for a deletion |
 | `pges-schema-version` | the payload's schema version (events only) |
 | `content-type` | the payload's media type, `application/json` unless the mapper sets another (events only) |
@@ -160,12 +160,16 @@ most five requests in flight per connection, the most an idempotent producer can
   when a message fails, so no later message is written. librdkafka marks that setting experimental. The
   tests above run it against a real broker and a mock cluster, not against every Kafka version.
 - **A failed batch retires the producer.** After a failure or a timeout the sink drops the messages not yet
-  sent, waits up to the producer's `request.timeout.ms` for its requests in flight, destroys the producer, and
-  creates a new one for the next batch. A relay that keeps failing creates and destroys a producer for each
-  failed batch.
-- **A publish can take twice the delivery timeout.** `delivery_timeout` (default 60 s) bounds a batch. A
-  publish first waits for a retiring producer, up to the delivery timeout, and then sends within another
-  delivery timeout. Size the subscription's retry delays and any alert on a slow batch for that.
+  sent. A producer that is still healthy gets up to its `request.timeout.ms` (30 s by default) to finish the
+  requests in flight; a producer stopped by a fatal error is purged without waiting. Then the sink destroys
+  the producer and creates a new one for the next batch. A relay that keeps failing creates and destroys a
+  producer for each failed batch.
+- **How long a publish can take.** `delivery_timeout` (default 60 s) bounds the sending of a batch, and the
+  retirement after a failure comes on top of it: a failed publish takes up to `delivery_timeout` plus
+  `request.timeout.ms`, 90 s with the defaults. If a previous publish was dropped while its producer was
+  retiring, the next one first waits for that retirement, up to another `delivery_timeout`, so a publish
+  takes up to twice `delivery_timeout` plus `request.timeout.ms`, 150 s with the defaults. Size the
+  subscription's retry delays and any alert on a slow batch for that.
 - **The late-append window.** A request the broker appends after the client gave up on it can land after the
   retry's messages, so an older version can follow a newer one. That happens when the wait for requests in
   flight ran out, when the connection broke with the request on the wire, and when a fatal producer's requests
