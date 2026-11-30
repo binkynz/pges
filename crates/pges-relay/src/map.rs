@@ -19,7 +19,8 @@ pub const DEFAULT_CONTENT_TYPE: &str = "application/json";
 /// its lease and its successor publish identical duplicates.
 pub trait Mapper: Send {
     /// The batch's messages, in position order. An error stops the batch; nothing of it is published.
-    fn map(&mut self, batch: &batch::Batch) -> Result<Vec<message::OutboundMessage>, MapError>;
+    fn messages(&mut self, batch: &batch::Batch)
+    -> Result<Vec<message::OutboundMessage>, MapError>;
 }
 
 /// Forwards every event as stored: its type name, schema version and bytes. Stream deletions become
@@ -51,7 +52,10 @@ impl Default for Raw {
 }
 
 impl Mapper for Raw {
-    fn map(&mut self, batch: &batch::Batch) -> Result<Vec<message::OutboundMessage>, MapError> {
+    fn messages(
+        &mut self,
+        batch: &batch::Batch,
+    ) -> Result<Vec<message::OutboundMessage>, MapError> {
         let messages = batch
             .iter()
             .filter_map(|record| match record {
@@ -79,7 +83,7 @@ impl Mapper for Raw {
 ///   with [`MapError::Decode`], following the subscription's
 ///   [`on_unknown`](pges_subscribe::subscription::Builder::on_unknown).
 /// - Stream deletions become [`message::Kind::Deleted`] messages in the mapped category, unless
-///   [`Typed::forward_deletions`] turns them off. Other system events are skipped.
+///   [`Typed::drop_deletions`] turns them off. Other system events are skipped.
 pub struct Typed {
     mappings: BTreeMap<category::CategoryName, Mapping>,
     unmapped: Unmapped,
@@ -142,13 +146,9 @@ impl Typed {
         self
     }
 
-    /// Whether stream deletions are published (the default) or dropped.
-    pub fn forward_deletions(mut self, forward: bool) -> Self {
-        self.deletions = if forward {
-            Deletions::Forward
-        } else {
-            Deletions::Drop
-        };
+    /// Drops stream deletions instead of publishing them (the default).
+    pub fn drop_deletions(mut self) -> Self {
+        self.deletions = Deletions::Drop;
         self
     }
 
@@ -193,7 +193,10 @@ impl fmt::Debug for Typed {
 }
 
 impl Mapper for Typed {
-    fn map(&mut self, batch: &batch::Batch) -> Result<Vec<message::OutboundMessage>, MapError> {
+    fn messages(
+        &mut self,
+        batch: &batch::Batch,
+    ) -> Result<Vec<message::OutboundMessage>, MapError> {
         let on_unknown = batch.on_unknown();
         let mut messages = Vec::with_capacity(batch.len());
 
