@@ -536,3 +536,27 @@ fn recorded_at_is_fixed_width_utc_with_milliseconds() {
         );
     }
 }
+
+#[test]
+fn outbound_message_new_sets_every_field() {
+    let stream_id = stream::StreamId::new_v7();
+    let position = position::Position::new(9).unwrap();
+
+    let message = message::OutboundMessage::new(
+        message::Kind::Deleted,
+        stream_id,
+        "id".into(),
+        ORDERS,
+        position,
+        vec![("pges-type", "$stream-deleted".into())],
+        Bytes::new(),
+    );
+
+    assert!(matches!(message.kind, message::Kind::Deleted));
+    assert_eq!(message.key, stream_id);
+    assert_eq!(message.id, "id");
+    assert_eq!(message.category, ORDERS);
+    assert_eq!(message.position, position);
+    assert_eq!(header(&message, "pges-type"), Some("$stream-deleted"));
+    assert!(message.payload.is_empty());
+}
