@@ -2070,12 +2070,17 @@ dependencies = [
 name = "pges-relay"
 version = "0.2.0"
 dependencies = [
+ "anyhow",
  "bytes",
  "pges-core",
  "pges-derive",
+ "pges-postgres",
  "pges-subscribe",
+ "pges-testing",
  "serde",
+ "sqlx",
  "thiserror",
+ "tokio",
  "uuid",
 ]
 
