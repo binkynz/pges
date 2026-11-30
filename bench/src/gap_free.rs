@@ -26,6 +26,10 @@
 //! Each case runs in a scratch database of its own, after a CHECKPOINT and `--settle`. The reader starts from
 //! the beginning before the writers. Writers append for `--warmup`, then for `--duration` measured, closed
 //! loop or at `--rate` commits per second. An open loop measures each append's latency from when it was due.
+//! A rate may carry a label, `capacity` (a share of the slowest arm's maximum) or `overload` (beyond what some
+//! arms sustain), which the record gives as `load`. A case is `sustained` when every run appended at least
+//! 97% of its target rate and its reader caught up within a second of the writers stopping. The latencies of
+//! a case that is not sustained describe a growing queue, not a steady state.
 //! Then the run waits until the reader has seen every commit (`catch_up_seconds`), or `--catch-up-limit`
 //! passes, and stops the reader before checking what it read.
 //!
@@ -108,9 +112,9 @@ pub struct Args {
     pub events_per_commit: Vec<usize>,
     /// Commits per second all writers aim for together, comma-separated: one measurement per rate. 0 appends
     /// as fast as they can (closed loop); a rate is an open loop whose latency counts from when each append
-    /// was due.
-    #[arg(long = "rate", value_delimiter = ',', default_value = "0")]
-    pub rates: Vec<u64>,
+    /// was due. `N:capacity` or `N:overload` labels a rate in the results.
+    #[arg(long = "rate", value_delimiter = ',', default_value = "0", value_parser = parse_rate)]
+    pub rates: Vec<Rate>,
     /// How long each case appends, measured.
     #[arg(long, default_value = "5s", value_parser = crate::parse_duration)]
     pub duration: Duration,
@@ -179,6 +183,55 @@ pub enum Wake {
     Notify,
 }
 
+/// A target append rate, and what it stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    /// Commits per second all writers aim for together; 0 for as fast as they can.
+    pub per_second: u64,
+    /// What the rate stands for.
+    pub load: Load,
+}
+
+/// What a target rate stands for, as the results label it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Load {
+    /// No target: each writer appends again as soon as its append returns.
+    Closed,
+    /// A fixed rate every arm is expected to sustain.
+    Fixed,
+    /// A share of the slowest arm's closed-loop maximum, so every arm runs below its own.
+    Capacity,
+    /// Beyond what some arms sustain: their latency grows for the whole run.
+    Overload,
+}
+
+/// Parses `--rate`'s values: `N`, or `N:capacity` / `N:overload`.
+pub fn parse_rate(text: &str) -> Result<Rate, String> {
+    let (number, label) = text.split_once(':').unwrap_or((text, "fixed"));
+    let per_second: u64 = number
+        .trim()
+        .parse()
+        .map_err(|_| format!("not a rate: {text:?} (try 1000 or 1000:capacity)"))?;
+    let load =
+        Load::from_str(label.trim(), true).map_err(|_| format!("not a rate label: {label:?}"))?;
+
+    match (per_second, load) {
+        (0, _) => Ok(Rate {
+            per_second,
+            load: Load::Closed,
+        }),
+        (_, Load::Closed) => Err(format!("{text:?}: a rate above 0 is not closed")),
+        (_, load) => Ok(Rate { per_second, load }),
+    }
+}
+
+/// The least share of its target rate a run must append to count as sustained.
+const SUSTAINED_RATE_SHARE: f64 = 0.97;
+
+/// The longest catch-up after the writers stop for a run to count as sustained: a reader that needs longer
+/// was falling behind.
+const SUSTAINED_CATCH_UP: Duration = Duration::from_secs(1);
+
 /// The NOTIFY channel of the table arms; `sql/gap_free/*_notify.sql` send on it.
 pub const NOTIFY_CHANNEL: &str = "bench_gap_free";
 
@@ -199,6 +252,7 @@ pub async fn run(server: &database::Server, args: &Args) -> Result<report::Repor
             "writers",
             "ev/commit",
             "rate",
+            "load",
             "events/s",
             "appended ev/s",
             "catch-up s",
@@ -214,6 +268,7 @@ pub async fn run(server: &database::Server, args: &Args) -> Result<report::Repor
             "dup",
             "order",
             "correct",
+            "sustained",
         ],
     );
     let cells = cells(args);
@@ -259,7 +314,7 @@ pub async fn run(server: &database::Server, args: &Args) -> Result<report::Repor
 struct Cell {
     writers: usize,
     events_per_commit: usize,
-    rate: u64,
+    rate: Rate,
 }
 
 /// An arm, and for a table arm its wake.
@@ -435,6 +490,18 @@ fn push(report: &mut report::Report, case: Case, args: &Args, runs: &[Result<Mea
                 .iter()
                 .all(|delivery| delivery.check.passed() && delivery.visible_during_writes > 0.0)
     });
+    let target = case.cell.rate.per_second as f64;
+    let sustained = failed == 0
+        && !ok.is_empty()
+        && ok.iter().all(|run| {
+            let kept_rate =
+                target == 0.0 || run.load.calls_per_second() >= SUSTAINED_RATE_SHARE * target;
+            let kept_reader = run
+                .delivery
+                .as_ref()
+                .is_none_or(|delivery| delivery.catch_up <= SUSTAINED_CATCH_UP);
+            kept_rate && kept_reader
+        });
     let server_runs: Option<Vec<f64>> = ok.iter().map(|run| run.cpu.server).collect();
     let client_runs: Option<Vec<f64>> = ok.iter().map(|run| run.cpu.client).collect();
     let server_cpu = server_runs.as_deref().and_then(median);
@@ -464,7 +531,9 @@ fn push(report: &mut report::Report, case: Case, args: &Args, runs: &[Result<Mea
         "throughput": if has_reader { "delivered" } else { "appended" },
         "writers": case.cell.writers,
         "events_per_commit": case.cell.events_per_commit,
-        "target_rate": case.cell.rate,
+        "target_rate": case.cell.rate.per_second,
+        "load": load_label(case.cell.rate.load),
+        "sustained": sustained,
         "payload_bytes": args.payload,
         "poll_interval_ms": case.variant.wake.map(|_| args.poll_interval.as_secs_f64() * 1000.0),
         "long_transaction_s": (!args.long_transaction.is_zero()).then_some(args.long_transaction.as_secs_f64()),
@@ -513,6 +582,12 @@ fn push(report: &mut report::Report, case: Case, args: &Args, runs: &[Result<Mea
     if correct == Some(false) {
         eprintln!("gap-free: {name} {wake_name:?} failed its check: {check:?}");
     }
+    if !sustained {
+        eprintln!(
+            "gap-free: {name} {wake_name:?} at {:?} was not sustained; its latencies are not steady-state",
+            case.cell.rate
+        );
+    }
 
     let dash = || "-".to_owned();
     let ms = |summary: &Option<MedianSummary>, pick: fn(&MedianSummary) -> u64| {
@@ -534,10 +609,11 @@ fn push(report: &mut report::Report, case: Case, args: &Args, runs: &[Result<Mea
             wake_name.unwrap_or_else(dash),
             case.cell.writers.to_string(),
             case.cell.events_per_commit.to_string(),
-            match case.cell.rate {
+            match case.cell.rate.per_second {
                 0 => "max".into(),
                 rate => rate.to_string(),
             },
+            load_label(case.cell.rate.load),
             median(&events_runs).map_or_else(dash, report::rate),
             median(&appended_runs).map_or_else(dash, report::rate),
             median(&catch_up_runs).map_or_else(dash, |seconds| format!("{seconds:.2}")),
@@ -553,6 +629,7 @@ fn push(report: &mut report::Report, case: Case, args: &Args, runs: &[Result<Mea
             count(check.duplicates),
             count(check.out_of_order + check.gaps + check.real_time_violations),
             correct.map_or_else(dash, |correct| correct.to_string()),
+            sustained.to_string(),
         ],
     );
 }
@@ -1116,7 +1193,7 @@ async fn write(
     server: Option<ServerProcess>,
 ) -> Result<Writes> {
     let ledger: Ledger = Arc::new(Mutex::new(HashMap::new()));
-    let pacing = match case.cell.rate {
+    let pacing = match case.cell.rate.per_second {
         0 => measure::Pacing::Closed,
         rate => measure::Pacing::Every(Duration::from_secs_f64(
             case.cell.writers as f64 / rate as f64,
@@ -1420,12 +1497,16 @@ impl Tail {
 
     /// Records a position the reader passed that holds no measured event.
     pub fn pass(&mut self, key: Key) {
-        if let Some(last) = self.last_key {
-            if key <= last {
-                self.out_of_order += 1;
-            } else if self.positions == Positions::Contiguous && key.major != last.major + 1 {
+        match self.last_key {
+            Some(last) if key <= last => self.out_of_order += 1,
+            Some(last)
+                if self.positions == Positions::Contiguous && key.major != last.major + 1 =>
+            {
                 self.gaps += 1;
             }
+            // A contiguous log starts at position 1, and the reader reads it from the beginning.
+            None if self.positions == Positions::Contiguous && key.major != 1 => self.gaps += 1,
+            _ => {}
         }
         self.last_key = Some(key);
     }
@@ -1625,6 +1706,11 @@ fn label(arm: Arm) -> String {
         .map_or_else(|| format!("{arm:?}"), |value| value.get_name().to_owned())
 }
 
+fn load_label(load: Load) -> String {
+    load.to_possible_value()
+        .map_or_else(|| format!("{load:?}"), |value| value.get_name().to_owned())
+}
+
 fn wake_label(wake: Wake) -> String {
     wake.to_possible_value()
         .map_or_else(|| format!("{wake:?}"), |value| value.get_name().to_owned())
@@ -1781,6 +1867,24 @@ mod tests {
         let pid = std::process::id();
 
         assert!(server_ticks(pid).is_some());
+    }
+
+    #[test]
+    fn rates_parse_with_their_labels() {
+        let rate = |per_second, load| super::Rate { per_second, load };
+
+        assert_eq!(super::parse_rate("0"), Ok(rate(0, super::Load::Closed)));
+        assert_eq!(super::parse_rate("250"), Ok(rate(250, super::Load::Fixed)));
+        assert_eq!(
+            super::parse_rate("20000:overload"),
+            Ok(rate(20000, super::Load::Overload))
+        );
+        assert_eq!(
+            super::parse_rate("3500:capacity"),
+            Ok(rate(3500, super::Load::Capacity))
+        );
+        assert!(super::parse_rate("1000:closed").is_err());
+        assert!(super::parse_rate("fast").is_err());
     }
 
     #[test]

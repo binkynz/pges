@@ -668,6 +668,8 @@ async fn gap_free_long_transaction_runs() {
     assert_eq!(report.records.len(), 3);
     for record in &report.records {
         assert_eq!(record["correct"], true, "{record}");
+        assert_eq!(record["sustained"], true, "{record}");
+        assert_eq!(record["load"], "fixed", "{record}");
         assert_eq!(number(record, "target_rate"), 1000.0, "{record}");
         assert!(
             record["visibility_during_hold"]["count"].as_u64().unwrap() > 0,
@@ -682,34 +684,68 @@ async fn gap_free_long_transaction_runs() {
 }
 
 /// The hidden arm reads by id with no horizon, so it skips commits that drew a lower id but committed later.
-/// The check must fail it: `correct=true` from the other arms means something only if a broken log fails.
+/// The check must fail it, at a fast poll and at the published 10 ms one: `correct=true` from the other arms
+/// means something only if a broken log fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn gap_free_fails_a_log_that_skips() {
+    for poll in ["1ms", "10ms"] {
+        let report = run(&[
+            "gap-free",
+            "--arms",
+            "unsafe-id-cursor",
+            "--wakes",
+            "poll",
+            "--poll-interval",
+            poll,
+            "--writers",
+            "16",
+            "--events-per-commit",
+            "1",
+            "--settle",
+            "0s",
+            "--duration",
+            "3s",
+            "--warmup",
+            "100ms",
+            "--catch-up-limit",
+            "2s",
+        ])
+        .await;
+
+        assert_eq!(report.records.len(), 1);
+        let record = &report.records[0];
+        assert_eq!(record["correct"], false, "{record}");
+        assert!(number(record, "missing") > 0.0, "{record}");
+    }
+}
+
+/// A rate far beyond what the arm appends is labelled overload, and reported as not sustained.
+#[tokio::test(flavor = "multi_thread")]
+async fn gap_free_marks_an_overload() {
     let report = run(&[
         "gap-free",
         "--arms",
-        "unsafe-id-cursor",
+        "frontier-lock",
         "--wakes",
         "poll",
-        "--poll-interval",
-        "1ms",
         "--writers",
-        "16",
+        "2",
         "--events-per-commit",
         "1",
+        "--rate",
+        "1000000:overload",
         "--settle",
         "0s",
         "--duration",
-        "2s",
+        "500ms",
         "--warmup",
         "100ms",
-        "--catch-up-limit",
-        "2s",
     ])
     .await;
 
     assert_eq!(report.records.len(), 1);
     let record = &report.records[0];
-    assert_eq!(record["correct"], false, "{record}");
-    assert!(number(record, "missing") > 0.0, "{record}");
+    assert_eq!(record["load"], "overload", "{record}");
+    assert_eq!(record["sustained"], false, "{record}");
+    assert_eq!(record["correct"], true, "{record}");
 }

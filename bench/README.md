@@ -45,6 +45,7 @@ matter. WAL counters are server-wide, so run on a server nothing else writes to.
 | `retention-load` | `Admin::apply_retention` dropping old leaves while writers, `load`s and a subscription run: each run's time, and append, load and lag p50/p99/max against a phase without retention. |
 | `server` | Not a measurement: starts or stops [a durable server](#a-durable-server) to benchmark. |
 | `report` | Not a measurement: writes the results of [a published run](#published-run) as `docs/benchmarks.md`. |
+| `cpu-class` | Not a measurement: prints the CPU's vendor and microarchitecture, as the results name it. |
 
 Notes on method:
 
@@ -60,7 +61,10 @@ Notes on method:
   Their readers read again `--poll-interval` after a read that was not full, or sooner on a NOTIFY.
 - `gap-free` without `--rate` is a closed loop: each arm runs at its own maximum, which gives throughput.
   Compare latencies from `--rate` runs (`bench/run.sh`'s `gap-free-paced` and `gap-free-long` steps), where
-  every arm carries the same load and a stall delays the appends due behind it.
+  every arm carries the same load and a stall delays the appends due behind it. `gap-free-paced` adds a
+  `capacity` rate, 70% of the slowest reader arm's closed-loop maximum in the run's `gap-free` step, and an
+  `overload` rate. A row is `sustained` only if it appended at least 97% of its target and its reader caught
+  up within a second; the page marks the latencies of any other row as not steady-state.
 - `gap-free` runs each case `--repeats` times, rotating the arm order, after a CHECKPOINT and `--settle`;
   each record is the median. `server_cpu_cores` is the PostgreSQL process tree's, read from `/proc`; it is
   null when the server is elsewhere or in a container.
@@ -146,8 +150,9 @@ connect as the `postgres` user over the Unix socket.
 
 For `sync-replica`, a second cluster on the same machine is the synchronous standby; it is removed
 afterwards. Each command's JSON lines, exact command and log go to `bench/results/<commit>/`.
-`machine.txt` and `machine.json` describe the machine and the server. Last, `pges-bench report` writes
-`docs/benchmarks.md`.
+`machine.txt` and `machine.json` describe the machine and the server. They name the CPU by vendor and
+microarchitecture (`pges-bench cpu-class`), never by model, because a provider's custom parts name it.
+Last, `pges-bench report` writes `docs/benchmarks.md`.
 
 - A step whose results exist is skipped, so after a failure run it again. `--force` reruns everything.
 - `--quick` is a dry run at tiny sizes into `bench/results/<commit>-quick/`; it leaves `docs/` alone.

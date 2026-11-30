@@ -125,7 +125,7 @@ fn setup(page: &mut String, machine: &Value) {
             format!(
                 "{} CPUs ({}), {} GiB RAM",
                 text(machine, &["machine", "cpus"]),
-                text(machine, &["machine", "cpu_model"]),
+                text(machine, &["machine", "cpu_class"]),
                 text(machine, &["machine", "memory_gib"]),
             ),
         ),
@@ -304,6 +304,7 @@ const OTHER_RESULTS: &[&str] = &[
     "gaps",
     "real_time_violations",
     "correct",
+    "sustained",
     "server_cpu_cores",
     "client_cpu_cores",
     "total_cpu_cores",
@@ -338,6 +339,11 @@ fn rows(record: &Value) -> Vec<[String; 7]> {
         );
 
     let other = other_results(fields);
+    // A run that fell behind its target measured a growing queue: its latencies are not steady-state.
+    let measure_suffix = match fields.get("sustained") {
+        Some(Value::Bool(false)) => " (not sustained: not steady-state)",
+        _ => "",
+    };
 
     let mut latencies: Vec<[String; 7]> = fields
         .iter()
@@ -345,7 +351,7 @@ fn rows(record: &Value) -> Vec<[String; 7]> {
         .map(|(name, latency)| {
             [
                 case.clone(),
-                name.replace('_', " "),
+                format!("{}{measure_suffix}", name.replace('_', " ")),
                 throughput.clone(),
                 millis(&latency["p50_us"]),
                 millis(&latency["p99_us"]),
@@ -581,6 +587,25 @@ mod tests {
     }
 
     #[test]
+    fn an_unsustained_record_marks_its_latencies() {
+        let record = json!({
+            "bench": "gap-free",
+            "arm": "frontier-lock",
+            "load": "overload",
+            "events_per_s": 900.0,
+            "append_latency": { "count": 10, "p50_us": 1000, "p99_us": 2000, "p999_us": 3000, "max_us": 4000 },
+            "sustained": false,
+        });
+
+        let rows = rows(&record);
+        assert_eq!(
+            rows[0][1],
+            "append latency (not sustained: not steady-state)"
+        );
+        assert!(rows[0][6].contains("sustained=false"), "{:?}", rows[0]);
+    }
+
+    #[test]
     fn a_record_without_latency_gives_one_row() {
         let record = json!({ "bench": "scale", "what": "fill", "commits": 1500 });
 
@@ -608,7 +633,7 @@ mod tests {
                 "commit": "abc1234",
                 "date": "2026-01-01T00:00:00Z",
                 "quick": false,
-                "machine": { "cpus": 16, "cpu_model": "Some CPU", "memory_gib": 62, "disk": "nvme0n1 360G", "os": "Ubuntu 24.04", "kernel": "6.8" },
+                "machine": { "cpus": 16, "cpu_class": "AMD Zen 3", "memory_gib": 62, "disk": "nvme0n1 360G", "os": "Ubuntu 24.04", "kernel": "6.8" },
                 "postgres": { "version": "18.1", "settings": { "fsync": "on", "shared_buffers": "16GB" } },
                 "client": "same machine, Unix socket",
                 "standby": "same machine, only during sync-replica",
