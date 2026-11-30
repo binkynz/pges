@@ -31,10 +31,12 @@ pub const DEFAULT_CONCURRENCY: usize = 64;
 /// [`publish`](sink::Sink::publish) fails with the first error of the batch, after every other stream has
 /// finished; a stream's messages after its failure are not sent.
 ///
-/// - [`sink::SinkError::Transient`]: a publish or ack timed out, the connection broke, or the server
-///   returned another error.
-/// - [`sink::SinkError::Fatal`]: no stream captures the subject, or a message is larger than the server or
-///   the stream accepts. A batch with both returns a fatal error.
+/// - [`sink::SinkError::Transient`]: a publish or ack timed out, the connection broke, no stream answered
+///   for the subject, or the server returned another error. JetStream does not answer for a stream while
+///   it elects a leader or recovers after a restart, so a missing stream is retried too, within the
+///   subscription's retry policy; check that the stream exists at startup with [`ensure_stream`].
+/// - [`sink::SinkError::Fatal`]: the subject is not a valid publish subject, or a message is larger than
+///   the server or the stream accepts. A batch with both returns a fatal error.
 pub struct NatsSink {
     run: Runner<jetstream::Context>,
 }
@@ -105,6 +107,9 @@ pub enum EnsureError {
 ///
 /// A relay that retries a batch republishes it; the server drops the copies whose ids it saw within the
 /// window. The window reduces duplicates; it does not remove them, so consumers still dedupe on the version.
+///
+/// Call it at startup: [`NatsSink`] treats a stream that does not answer as transient, so publishing to a
+/// stream that was never created fails only when the subscription runs out of retries.
 ///
 /// # Errors
 ///
@@ -258,10 +263,15 @@ fn classify(error: jetstream::context::PublishError) -> sink::SinkError {
     use jetstream::context::PublishErrorKind as Kind;
 
     let fatal = match error.kind() {
-        Kind::StreamNotFound | Kind::MaxPayloadExceeded => true,
+        Kind::MaxPayloadExceeded => true,
         // The sink sets no expected-last headers, so a retry gets the same answer.
         Kind::WrongLastMessageId | Kind::WrongLastSequence => true,
-        Kind::Other => has_code(&error, jetstream::ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM),
+        Kind::Other => {
+            is_subject_error(&error)
+                || has_code(&error, jetstream::ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM)
+        }
+        // No responders: also returned while a stream elects a leader or recovers after a restart.
+        Kind::StreamNotFound => false,
         _ => false,
     };
 
@@ -270,6 +280,13 @@ fn classify(error: jetstream::context::PublishError) -> sink::SinkError {
     } else {
         sink::SinkError::Transient(Box::new(error))
     }
+}
+
+/// Whether async-nats rejected the subject before sending.
+fn is_subject_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .source()
+        .is_some_and(|source| source.is::<async_nats::SubjectError>())
 }
 
 /// Whether the JetStream API error behind `error` has `code`.
@@ -462,15 +479,16 @@ mod tests {
         use jetstream::context::{PublishError, PublishErrorKind as Kind};
 
         let fatal = [
-            Kind::StreamNotFound,
             Kind::MaxPayloadExceeded,
             Kind::WrongLastMessageId,
+            Kind::WrongLastSequence,
         ];
         for kind in fatal {
             let class = classify(PublishError::new(kind));
             assert!(matches!(class, sink::SinkError::Fatal(_)), "{kind:?}");
         }
         let transient = [
+            Kind::StreamNotFound,
             Kind::TimedOut,
             Kind::BrokenPipe,
             Kind::MaxAckPending,
