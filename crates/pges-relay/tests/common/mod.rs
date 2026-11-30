@@ -1,0 +1,6 @@
+//! Fixtures shared by the integration tests.
+
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[cfg(feature = "nats")]
+pub mod nats;
