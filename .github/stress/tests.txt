@@ -45,3 +45,6 @@ pges-subscribe   shard        instances_share_the_shards_and_deliver_every_event
 pges-subscribe   shard        the_shards_of_a_dead_instance_move_to_the_others
 pges-subscribe   shard        interleavings_deliver_every_event_once_and_each_stream_in_order
 pges-subscribe   merge        concurrent_sequencer_batches_never_skip_an_event
+
+# relay: per-stream order through sink failures and killed instances
+pges-relay       crash        relay_survives_kill_and_retry
