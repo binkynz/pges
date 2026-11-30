@@ -106,6 +106,9 @@ const TRANSACTIONAL_ID: &str = "transactional.id";
 /// - [`sink::SinkError::Fatal`]: the topic does not exist (with topic auto-creation off) or its name is
 ///   invalid, a message is larger than the producer or the broker accepts, or the client is not
 ///   authenticated or not authorized. A batch with both returns a fatal error.
+/// - [`sink::SinkError::Fatal`], with nothing of the batch sent: a header name is not valid
+///   ([`is_valid_header_name`](crate::wire::is_valid_header_name)). Kafka could send it, but NATS could not,
+///   and both sinks take the same messages.
 pub struct KafkaSink {
     producer: Producer,
     topic: Topic,
@@ -172,6 +175,7 @@ impl sink::Sink for KafkaSink {
         &mut self,
         messages: &[message::OutboundMessage],
     ) -> Result<(), sink::SinkError> {
+        sink::check_header_names(messages)?;
         // Topics first: the closure need not be `Sync` when only the producer is held across awaits.
         let topics: Vec<_> = messages.iter().map(|m| self.topic.of(m)).collect();
         self.producer

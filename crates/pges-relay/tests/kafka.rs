@@ -440,6 +440,26 @@ async fn kafka_oversized_message_is_fatal() -> Result<()> {
 }
 
 #[tokio::test]
+async fn kafka_invalid_header_names_are_fatal_and_send_nothing() -> Result<()> {
+    let topic = TestTopic::new().await?;
+    let (_, sent) = interleaved(1, 2);
+    let mut sink = topic.sink()?;
+
+    for name in ["", "x:y", "caf\u{e9}"] {
+        let mut bad = sent[1].clone();
+        bad.headers.push((name.to_owned().into(), "v".into()));
+        let error = sink.publish(&[sent[0].clone(), bad]).await.unwrap_err();
+        assert!(
+            matches!(error, sink::SinkError::Fatal(_)),
+            "{name:?}: {error:?}"
+        );
+    }
+    topic.read(0)?;
+
+    topic.delete().await
+}
+
+#[tokio::test]
 async fn kafka_unreachable_broker_times_out_transient() -> Result<()> {
     let (_, sent) = interleaved(1, 2);
     let mut sink = kafka::KafkaSink::new(producer_config("127.0.0.1:1"), "nowhere")?

@@ -207,6 +207,26 @@ async fn nats_publishes_deletion_with_id_and_empty_payload() -> Result<()> {
 }
 
 #[tokio::test]
+async fn nats_invalid_header_names_are_fatal_and_send_nothing() -> Result<()> {
+    let target = common::nats::TestStream::new(WINDOW).await?;
+    let (_, _, sent) = two_streams();
+    let mut sink = nats::NatsSink::new(target.js.clone(), target.prefix.clone());
+
+    for name in ["", "x:y", "x y", "x\ny", "caf\u{e9}"] {
+        let mut bad = sent[1].clone();
+        bad.headers.push((name.to_owned().into(), "v".into()));
+        let error = sink.publish(&[sent[0].clone(), bad]).await.unwrap_err();
+        assert!(
+            matches!(error, sink::SinkError::Fatal(_)),
+            "{name:?}: {error:?}"
+        );
+    }
+    assert!(target.messages().await?.is_empty());
+
+    target.delete().await
+}
+
+#[tokio::test]
 async fn nats_oversized_messages_are_fatal() -> Result<()> {
     let target = common::nats::TestStream::new(WINDOW).await?;
     let (_, _, sent) = two_streams();

@@ -7,7 +7,7 @@
 
 use std::{collections::HashMap, fmt, future::Future, num::NonZeroUsize, time::Duration};
 
-use async_nats::{HeaderMap, jetstream};
+use async_nats::{HeaderMap, HeaderName, jetstream};
 use futures_util::StreamExt as _;
 
 use pges_core::{interval, stream};
@@ -41,6 +41,8 @@ pub const DEFAULT_CONCURRENCY: NonZeroUsize = match NonZeroUsize::new(64) {
 ///   subscription's retry policy; check that the stream exists at startup with [`ensure_stream`].
 /// - [`sink::SinkError::Fatal`]: the subject is not a valid publish subject, or a message is larger than
 ///   the server or the stream accepts. A batch with both returns a fatal error.
+/// - [`sink::SinkError::Fatal`], with nothing of the batch sent: a header name is not valid
+///   ([`is_valid_header_name`](crate::wire::is_valid_header_name)).
 pub struct NatsSink {
     run: Runner<jetstream::Context>,
 }
@@ -82,6 +84,7 @@ impl sink::Sink for NatsSink {
         &mut self,
         messages: &[message::OutboundMessage],
     ) -> Result<(), sink::SinkError> {
+        sink::check_header_names(messages)?;
         self.run.publish(messages).await
     }
 }
@@ -287,7 +290,11 @@ impl Publisher for jetstream::Context {
     ) -> Result<(), sink::SinkError> {
         let mut headers = HeaderMap::new();
         for (name, value) in &message.headers {
-            headers.insert(name.as_ref(), value.as_str());
+            // `insert` with a `&str` name panics on an invalid one; parsing fails instead.
+            let name: HeaderName = name.parse().map_err(|_| {
+                sink::SinkError::Fatal(Box::new(sink::InvalidHeaderName(name.to_string())))
+            })?;
+            headers.insert(name, value.as_str());
         }
         let publish = jetstream::message::PublishMessage::build()
             .payload(message.payload.clone())
