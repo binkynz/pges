@@ -5,7 +5,7 @@
 -- order.
 CREATE TABLE bench_watermark_event (
   commit_id uuid NOT NULL,
-  tx        int8 NOT NULL DEFAULT pg_current_xact_id()::text::int8,
+  tx        int8 NOT NULL,
   id        int8 GENERATED ALWAYS AS IDENTITY,
   payload   bytea NOT NULL,
   PRIMARY KEY (tx, id)

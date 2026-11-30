@@ -138,7 +138,7 @@ async fn append(conn: &mut PgConnection, table: gap_free::Table, events: usize) 
         gap_free::Table::FrontierLock => {
             <statement::frontier_append::Query as typed::Query>::fixed()
         }
-        gap_free::Table::Watermark => {
+        gap_free::Table::Watermark | gap_free::Table::UnsafeIdCursor => {
             typed::Rendered::variant::<statement::watermark_append::Query>(&template::Values::new())
         }
     };
