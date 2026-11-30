@@ -236,13 +236,70 @@ async fn nats_server_dedupes_republished_batch() -> Result<()> {
 }
 
 #[tokio::test]
-async fn nats_missing_stream_and_oversized_messages_are_fatal() -> Result<()> {
+async fn nats_missing_stream_is_transient() -> Result<()> {
+    let js = jetstream().await?;
+    let (_, _, sent) = two_streams();
+
+    let mut nowhere = nats::NatsSink::new(js, "pges_no_stream_here");
+    let error = nowhere.publish(&sent[..1]).await.unwrap_err();
+    assert!(matches!(error, sink::SinkError::Transient(_)), "{error:?}");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn nats_invalid_subject_is_fatal() -> Result<()> {
     let target = TestStream::new(WINDOW).await?;
     let (_, _, sent) = two_streams();
 
-    let mut nowhere = nats::NatsSink::new(target.js.clone(), "pges_no_stream_here");
-    let error = nowhere.publish(&sent[..1]).await.unwrap_err();
+    let mut bad_prefix = nats::NatsSink::new(target.js.clone(), "bad prefix");
+    let error = bad_prefix.publish(&sent[..1]).await.unwrap_err();
     assert!(matches!(error, sink::SinkError::Fatal(_)), "{error:?}");
+
+    let prefix = target.prefix.clone();
+    let mut spaced = nats::NatsSink::new(target.js.clone(), "unused")
+        .subject(move |_| format!("{prefix}.has space"));
+    let error = spaced.publish(&sent[..1]).await.unwrap_err();
+    assert!(matches!(error, sink::SinkError::Fatal(_)), "{error:?}");
+    assert!(target.messages().await?.is_empty());
+
+    target.delete().await
+}
+
+#[tokio::test]
+async fn nats_publishes_deletion_with_id_and_empty_payload() -> Result<()> {
+    let target = TestStream::new(WINDOW).await?;
+    let a = stream::StreamId::new_v7();
+    let records = vec![
+        record(1, a, 1),
+        batch::RawRecorded::System(batch::SystemEvent::StreamDeleted {
+            position: position::Position::new(2).unwrap(),
+            stream_id: a,
+            category: JOBS,
+        }),
+    ];
+    let batch = batch::Batch::for_tests(records, event::OnUnknown::Fail);
+    let sent = map::Raw::new().messages(&batch)?;
+    let mut sink = nats::NatsSink::new(target.js.clone(), target.prefix.clone());
+
+    sink.publish(&sent).await?;
+
+    let stored = target.messages().await?;
+    assert_eq!(stored.len(), 2);
+    let deletion = &stored[1];
+    assert_eq!(header(deletion, "Nats-Msg-Id"), format!("{a}:deleted:2"));
+    assert_eq!(header(deletion, "pges-type"), "$stream-deleted");
+    assert_eq!(header(deletion, "pges-stream"), a.to_string());
+    assert!(deletion.payload.is_empty());
+    assert_eq!(deletion.subject.as_str(), format!("{}.jobs", target.prefix));
+
+    target.delete().await
+}
+
+#[tokio::test]
+async fn nats_oversized_messages_are_fatal() -> Result<()> {
+    let target = TestStream::new(WINDOW).await?;
+    let (_, _, sent) = two_streams();
 
     let mut oversized = sent[0].clone();
     oversized.payload = Bytes::from(vec![b'x'; 2 * 1024 * 1024]);
