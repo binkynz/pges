@@ -8,7 +8,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 
 ### Added
 
-- `pges-relay`, a new crate: a subscription handler that publishes log events to Kafka (`KafkaSink`, feature `kafka`) or NATS JetStream (`NatsSink`, feature `nats`), with raw and typed mappers, per-stream order, at-least-once delivery, `consume::decode` and `Dedupe` for consumers, and `MemorySink` for tests.
+- `pges-relay`, a new crate: a subscription handler that publishes log events to Kafka (`KafkaSink`, feature `kafka`) or NATS JetStream (`NatsSink`, feature `nats`), with raw and typed mappers, per-stream order, at-least-once delivery, and `consume::decode` and `Dedupe` for consumers.
 - `pges` features `relay`, `relay-kafka` and `relay-nats` add `pges::relay`.
 - The `outbox` example: an order row and its event in one unit of work, relayed to NATS and applied once by a consumer.
 - `docs/relay.md`: the relay's wire contract, guarantees, broker setup, republishing and retention.

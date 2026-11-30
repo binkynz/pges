@@ -1,8 +1,8 @@
-//! A sink that keeps its messages in memory, for tests.
+//! A sink that keeps its messages in memory, so a handler and a mapper are tested without a broker.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::{message, sink};
+use pges_relay::{message, sink};
 
 #[derive(Debug, Default)]
 struct State {
