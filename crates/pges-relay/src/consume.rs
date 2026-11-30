@@ -2,7 +2,8 @@
 //!
 //! [`decode`] takes a message's headers, through [`Headers`], and its payload, and returns the event as the
 //! consumer's own event type. It reads the headers [`wire`] defines and decodes the payload with
-//! [`Event::decode`], so a payload written under an older schema version is upcast like a stored one.
+//! [`Event::decode`](event::Event::decode), so a payload written under an older schema version is upcast like
+//! a stored one.
 
 use std::{collections::HashMap, str::FromStr, time::SystemTime};
 
