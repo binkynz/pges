@@ -5,7 +5,7 @@
 //! window. [`ensure_stream`] checks that the destination stream exists and that its window is long enough;
 //! the relay does not create streams.
 
-use std::{collections::HashMap, future::Future, time::Duration};
+use std::{collections::HashMap, future::Future, num::NonZeroUsize, time::Duration};
 
 use async_nats::{HeaderMap, jetstream};
 use futures_util::StreamExt as _;
@@ -16,7 +16,10 @@ use crate::{message, sink};
 
 /// How many streams [`NatsSink`] publishes at once by default. Each in-flight stream waits on one ack, so
 /// this bounds the acks outstanding on the connection.
-pub const DEFAULT_CONCURRENCY: usize = 64;
+pub const DEFAULT_CONCURRENCY: NonZeroUsize = match NonZeroUsize::new(64) {
+    Some(streams) => streams,
+    None => NonZeroUsize::MIN,
+};
 
 /// Publishes to NATS JetStream, one stream's messages at a time.
 ///
@@ -65,10 +68,10 @@ impl NatsSink {
         self
     }
 
-    /// Publishes up to `streams` streams at once ([`DEFAULT_CONCURRENCY`] by default); 0 counts as 1. A
-    /// stream's own messages are always published one at a time.
-    pub fn concurrency(mut self, streams: usize) -> Self {
-        self.run.concurrency = streams.max(1);
+    /// Publishes up to `streams` streams at once ([`DEFAULT_CONCURRENCY`] by default). A stream's own
+    /// messages are always published one at a time.
+    pub fn concurrency(mut self, streams: NonZeroUsize) -> Self {
+        self.run.concurrency = streams;
         self
     }
 }
@@ -142,7 +145,7 @@ pub async fn ensure_stream(
 struct Runner<P> {
     publisher: P,
     subject: Subject,
-    concurrency: usize,
+    concurrency: NonZeroUsize,
 }
 
 enum Subject {
@@ -177,7 +180,7 @@ impl<P: Publisher> Runner<P> {
             .collect();
 
         let results: Vec<_> = futures_util::stream::iter(runs)
-            .buffer_unordered(self.concurrency)
+            .buffer_unordered(self.concurrency.get())
             .collect()
             .await;
 
@@ -466,7 +469,7 @@ mod tests {
     async fn concurrency_one_publishes_one_stream_at_a_time() {
         let (_, _, messages) = interleaved();
         let mut runner = runner(Fake::default());
-        runner.concurrency = 1;
+        runner.concurrency = NonZeroUsize::MIN;
 
         runner.publish(&messages).await.unwrap();
 
