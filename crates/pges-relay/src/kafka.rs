@@ -15,14 +15,22 @@
 //! When a batch fails or times out, the sink retires the producer before [`publish`](sink::Sink::publish)
 //! returns. It drops the messages not yet sent, waits up to the producer's `request.timeout.ms` for the
 //! requests in flight to be acknowledged or fail, and destroys it. A producer stopped by a fatal error is
-//! not waited for: the broker rejects its requests in flight, whose sequence numbers follow the failed
-//! message's. The next batch gets a new producer.
+//! not waited for: it may never resolve its requests in flight, so they are purged. The next batch gets a
+//! new producer. If `publish` is dropped while it waits, the retirement
+//! goes on, and the next `publish` waits for it, up to the delivery timeout, before creating a producer.
 //! Each producer writes a stream's messages in order without a gap, and a retry starts again from the
 //! checkpoint, so a consumer may see a run of versions repeated but never a version skipped.
 //!
-//! One window remains: a request the broker appends after the client gave up on it, because the wait ran
-//! out or the connection broke with the request on the wire. Its messages can land after the retry's, so
-//! an older version can follow a newer one. Consumers dedupe on the version, which drops it. With
+//! One window remains: a request the broker appends after the client gave up on it. That happens three
+//! ways:
+//!
+//! - the wait for requests in flight ran out;
+//! - the connection broke with the request on the wire;
+//! - a fatal producer's requests in flight were purged. The broker rejects them when the failed message was
+//!   not stored, as their sequence numbers follow it. When it may have been stored (its answer was lost, or
+//!   the broker no longer knew the producer id), the broker can append them.
+//!
+//! Such a request's messages can land after the retry's, so an older version can follow a newer one. Consumers dedupe on the version, which drops it. With
 //! [`tombstones`](KafkaSink::tombstones) on a compacted topic, such a late message can follow the tombstone
 //! and bring a deleted stream back; that use needs Kafka transactions, which are planned.
 
@@ -34,6 +42,7 @@ use rdkafka::{
     message::{Header, OwnedHeaders},
     producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer as _, PurgeConfig},
 };
+use tokio::task::JoinHandle;
 
 use pges_core::interval;
 
@@ -88,8 +97,8 @@ const TRANSACTIONAL_ID: &str = "transactional.id";
 ///
 /// - [`sink::SinkError::Transient`]: the batch took longer than the delivery timeout, a broker could not
 ///   be reached, a partition had no leader, the producer hit a fatal error (librdkafka's idempotence or
-///   gapless guarantee), a new producer could not be created, or the broker returned another retriable
-///   error.
+///   gapless guarantee), a new producer could not be created, the previous producer was still being
+///   retired after the delivery timeout, or the broker returned another retriable error.
 /// - [`sink::SinkError::Fatal`]: the topic does not exist (with topic auto-creation off) or its name is
 ///   invalid, a message is larger than the producer or the broker accepts, or the client is not
 ///   authenticated or not authorized. A batch with both returns a fatal error.
@@ -161,6 +170,10 @@ impl sink::Sink for KafkaSink {
     ) -> Result<(), sink::SinkError> {
         // Topics first: the closure need not be `Sync` when only the producer is held across awaits.
         let topics: Vec<_> = messages.iter().map(|m| self.topic.of(m)).collect();
+        self.producer
+            .retired(self.delivery_timeout.get())
+            .await
+            .map_err(|error| sink::SinkError::Transient(Box::new(error)))?;
         let producer = self
             .producer
             .current()
@@ -287,6 +300,9 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 struct Producer {
     config: ClientConfig,
     current: Option<FutureProducer>,
+    /// The previous producer's retirement, kept until it finished: a `publish` dropped while awaiting it
+    /// leaves it running, and the next producer must not start before it ends.
+    retiring: Option<JoinHandle<()>>,
 }
 
 impl Producer {
@@ -297,7 +313,23 @@ impl Producer {
         Ok(Self {
             config,
             current: Some(current),
+            retiring: None,
         })
+    }
+
+    /// Waits up to `limit` for the previous producer's retirement to finish.
+    async fn retired(&mut self, limit: Duration) -> Result<(), StillRetiring> {
+        let Some(retiring) = &mut self.retiring else {
+            return Ok(());
+        };
+
+        // A join error is a panic inside librdkafka's drop; the producer is gone either way.
+        let _ = tokio::time::timeout(limit, retiring)
+            .await
+            .map_err(|_| StillRetiring(limit))?;
+        self.retiring = None;
+
+        Ok(())
     }
 
     fn current(&mut self) -> Result<&FutureProducer, NotCreated> {
@@ -315,16 +347,17 @@ impl Producer {
 
     /// Drops the messages not yet sent, waits for the requests in flight, and destroys the producer, so it
     /// writes nothing after the next producer starts. Purging and flushing block, hence the blocking thread.
+    /// If this future is dropped, the retirement goes on, and [`Producer::retired`] waits for it.
     async fn retire(&mut self) {
         let Some(old) = self.current.take() else {
             return;
         };
         let wait = self.request_timeout();
 
-        let retired = tokio::task::spawn_blocking(move || {
+        self.retiring = Some(tokio::task::spawn_blocking(move || {
             if old.client().fatal_error().is_some() {
-                // A fatal producer sends nothing more and may never resolve its requests in flight; the
-                // broker rejects them, as their sequence numbers follow the failed message's.
+                // A fatal producer may never resolve its requests in flight, so waiting cannot bound the
+                // window; purging puts them in it (see the module docs).
                 old.purge(PurgeConfig::default().queue().inflight());
             } else {
                 old.purge(PurgeConfig::default().queue());
@@ -332,9 +365,12 @@ impl Producer {
                 let _ = old.flush(wait);
             }
             drop(old);
-        });
-        // Only a panic inside librdkafka's drop fails the task; the producer is gone either way.
-        let _ = retired.await;
+        }));
+        if let Some(retiring) = &mut self.retiring {
+            // A join error is a panic inside librdkafka's drop; the producer is gone either way.
+            let _ = retiring.await;
+            self.retiring = None;
+        }
     }
 
     fn request_timeout(&self) -> Duration {
@@ -344,6 +380,10 @@ impl Producer {
             .map_or(DEFAULT_REQUEST_TIMEOUT, Duration::from_millis)
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("the previous Kafka producer was still being retired after {0:?}")]
+struct StillRetiring(Duration);
 
 #[derive(Debug, thiserror::Error)]
 #[error("could not create a new Kafka producer")]
