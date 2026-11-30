@@ -357,7 +357,9 @@ fn event_message(
     payload: Bytes,
     content_type: &str,
 ) -> message::OutboundMessage {
+    let id = wire::event_id(&raw.stream_id, raw.version);
     let mut headers = vec![
+        (wire::ID, id.clone()),
         (wire::STREAM, raw.stream_id.to_string()),
         (wire::CATEGORY, raw.category.to_string()),
         (wire::VERSION, raw.version.to_string()),
@@ -381,7 +383,7 @@ fn event_message(
     message::OutboundMessage {
         kind: message::Kind::Event,
         key: raw.stream_id,
-        id: wire::event_id(&raw.stream_id, raw.version),
+        id,
         category: destination,
         position: raw.position,
         headers,
@@ -395,13 +397,16 @@ fn deletion_message(
     source: category::CategoryName,
     destination: category::CategoryName,
 ) -> message::OutboundMessage {
+    let id = wire::deletion_id(&stream_id, position);
+
     message::OutboundMessage {
         kind: message::Kind::Deleted,
         key: stream_id,
-        id: wire::deletion_id(&stream_id, position),
+        id: id.clone(),
         category: destination,
         position,
         headers: vec![
+            (wire::ID, id),
             (wire::STREAM, stream_id.to_string()),
             (wire::CATEGORY, source.to_string()),
             (wire::POSITION, position.to_string()),

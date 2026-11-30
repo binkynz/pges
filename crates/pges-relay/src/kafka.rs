@@ -1,7 +1,7 @@
 //! A sink publishing to Kafka (feature `kafka`).
 //!
 //! [`KafkaSink`] publishes each message to `{prefix}.{category}`, keyed by the stream id as text, with the
-//! [`wire`](crate::wire) headers and the message id as [`ID_HEADER`]. The default partitioner hashes the
+//! [`wire`](crate::wire) headers, the message id among them. The default partitioner hashes the
 //! key, so a stream's messages share a partition and keep their order while the topic's partition count
 //! stays the same. The relay does not create topics.
 //!
@@ -28,10 +28,6 @@ use rdkafka::{
 use pges_core::interval;
 
 use crate::{message, sink};
-
-/// The header carrying the message id, [`wire::event_id`](crate::wire::event_id) or
-/// [`wire::deletion_id`](crate::wire::deletion_id).
-pub const ID_HEADER: &str = "pges-id";
 
 /// How long a batch may take, from the first send to the last acknowledgement, by default. Above
 /// librdkafka's default `topic.metadata.propagation.max.ms` (30 s), so a missing topic fails as a missing
@@ -66,6 +62,10 @@ const TRANSACTIONAL_ID: &str = "transactional.id";
 ///
 /// [`publish`](sink::Sink::publish) queues every message of the batch in order, then waits for every
 /// acknowledgement. When librdkafka's queue is full, it first waits for the messages already queued.
+///
+/// Within a batch that fails, no-gap rests on librdkafka's `enable.gapless.guarantee`, which librdkafka
+/// marks experimental: it stops the producer when a message fails, so no later message is written. Delivery
+/// is at least once. Exactly-once delivery into Kafka is planned, through Kafka transactions.
 ///
 /// # Errors
 ///
@@ -367,10 +367,7 @@ fn worst(a: sink::SinkError, b: sink::SinkError) -> sink::SinkError {
 }
 
 fn headers(message: &message::OutboundMessage) -> OwnedHeaders {
-    let mut headers = OwnedHeaders::new_with_capacity(message.headers.len() + 1).insert(Header {
-        key: ID_HEADER,
-        value: Some(message.id.as_str()),
-    });
+    let mut headers = OwnedHeaders::new_with_capacity(message.headers.len());
     for (name, value) in &message.headers {
         headers = headers.insert(Header {
             key: name,

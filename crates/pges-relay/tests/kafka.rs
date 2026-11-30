@@ -307,7 +307,7 @@ async fn kafka_publishes_keyed_messages_in_order() -> Result<()> {
     for message in &sent {
         let copy = stored
             .iter()
-            .find(|m| m.header(kafka::ID_HEADER) == message.id)
+            .find(|m| m.header("pges-id") == message.id)
             .unwrap_or_else(|| panic!("{} not stored", message.id));
         assert_eq!(copy.payload.as_deref(), Some(&message.payload[..]));
         for (name, value) in &message.headers {
@@ -345,7 +345,7 @@ async fn kafka_deletion_has_empty_payload_by_default() -> Result<()> {
     let stored = topic.read(2)?;
     let of = of_stream(&stored, a);
     let deleted = of[1];
-    assert_eq!(deleted.header(kafka::ID_HEADER), format!("{a}:deleted:2"));
+    assert_eq!(deleted.header("pges-id"), format!("{a}:deleted:2"));
     assert_eq!(deleted.header("pges-type"), "$stream-deleted");
     assert_eq!(deleted.key.as_deref(), Some(a.to_string().as_bytes()));
     assert_eq!(deleted.payload.as_deref(), Some(&[][..]));
