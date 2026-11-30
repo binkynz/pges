@@ -8,9 +8,12 @@
 //!   payload.
 //! - [`sink::Sink`] publishes messages; [`memory::MemorySink`] keeps them in memory for tests.
 //! - [`relay::Relay`] is the subscription handler tying a mapper to a sink.
+//! - `kafka::KafkaSink` publishes to Kafka (feature `kafka`).
 //! - `nats::NatsSink` publishes to NATS JetStream (feature `nats`).
 //! - [`wire`] is the message contract: header names, message ids and value formats.
 
+#[cfg(feature = "kafka")]
+pub mod kafka;
 pub mod map;
 pub mod memory;
 pub mod message;

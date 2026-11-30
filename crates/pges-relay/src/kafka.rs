@@ -1,0 +1,602 @@
+//! A sink publishing to Kafka (feature `kafka`).
+//!
+//! [`KafkaSink`] publishes each message to `{prefix}.{category}`, keyed by the stream id as text, with the
+//! [`wire`](crate::wire) headers and the message id as [`ID_HEADER`]. The default partitioner hashes the
+//! key, so a stream's messages share a partition and keep their order while the topic's partition count
+//! stays the same. The relay does not create topics.
+//!
+//! # No gaps
+//!
+//! The producer is idempotent and keeps librdkafka's gapless guarantee, so a failed message stops the
+//! producer instead of letting later messages through. librdkafka's own message timeout is the exception:
+//! a message that times out is skipped and later ones are still written. The sink turns that timeout off
+//! and bounds each batch with its own [`delivery_timeout`](KafkaSink::delivery_timeout) instead. When a
+//! batch fails or times out, the sink discards the producer, with whatever it still had queued, and
+//! creates a new one for the retry. Each producer writes a stream's messages in order without a gap, and a
+//! retry starts again from the checkpoint, so a consumer may see a run of versions repeated but never a
+//! version skipped.
+
+use std::time::Duration;
+
+use rdkafka::{
+    ClientConfig,
+    error::{KafkaError, RDKafkaErrorCode},
+    message::{Header, OwnedHeaders},
+    producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer as _},
+};
+
+use pges_core::interval;
+
+use crate::{message, sink};
+
+/// The header carrying the message id, [`wire::event_id`](crate::wire::event_id) or
+/// [`wire::deletion_id`](crate::wire::deletion_id).
+pub const ID_HEADER: &str = "pges-id";
+
+/// How long a batch may take, from the first send to the last acknowledgement, by default. Above
+/// librdkafka's default `topic.metadata.propagation.max.ms` (30 s), so a missing topic fails as a missing
+/// topic rather than as a timeout.
+pub const DEFAULT_DELIVERY_TIMEOUT: interval::Interval = pges_core::interval!(60 s);
+
+/// The most produce requests in flight per broker connection: the highest that keeps an idempotent
+/// producer's order.
+pub const MAX_IN_FLIGHT: u32 = 5;
+
+/// The producer settings the sink owns: each setting's names (aliases of one another) and the value the
+/// sink sets. A conflicting value in the caller's configuration is refused.
+const FIXED: &[(&[&str], &str)] = &[
+    (&["enable.idempotence"], "true"),
+    (&["enable.gapless.guarantee"], "true"),
+    (&["acks", "request.required.acks"], "all"),
+    // librdkafka skips a timed-out message and still writes the later ones: a gap. The sink's own
+    // delivery timeout replaces it; 0 turns librdkafka's off.
+    (&["message.timeout.ms", "delivery.timeout.ms"], "0"),
+];
+
+/// Values librdkafka reads as `all` for `acks`.
+const ACKS_ALL: &[&str] = &["all", "-1"];
+
+/// The names of the in-flight request limit.
+const IN_FLIGHT: &[&str] = &["max.in.flight.requests.per.connection", "max.in.flight"];
+
+/// Enables transactions, which the sink does not use.
+const TRANSACTIONAL_ID: &str = "transactional.id";
+
+/// Publishes to Kafka through an idempotent, gapless producer.
+///
+/// [`publish`](sink::Sink::publish) queues every message of the batch in order, then waits for every
+/// acknowledgement. When librdkafka's queue is full, it first waits for the messages already queued.
+///
+/// # Errors
+///
+/// [`publish`](sink::Sink::publish) fails with the worst error of the batch; messages after a message that
+/// could not be queued are not sent. After a delivery failure or a timeout, the sink replaces its producer
+/// with a new one built from the same configuration.
+///
+/// - [`sink::SinkError::Transient`]: the batch took longer than the delivery timeout, a broker could not
+///   be reached, a partition had no leader, the producer hit a fatal error (librdkafka's idempotence or
+///   gapless guarantee), or the broker returned another retriable error.
+/// - [`sink::SinkError::Fatal`]: the topic does not exist (with topic auto-creation off) or its name is
+///   invalid, a message is larger than the producer or the broker accepts, or the client is not
+///   authenticated or not authorized. A batch with both returns a fatal error.
+pub struct KafkaSink {
+    producer: Producer,
+    topic: Topic,
+    deletions: Deletions,
+    delivery_timeout: interval::Interval,
+}
+
+impl KafkaSink {
+    /// A sink publishing to `{prefix}.{category}`, where the category is the message's destination
+    /// category, through a producer built from `config`.
+    ///
+    /// The sink sets `enable.idempotence=true`, `enable.gapless.guarantee=true`, `acks=all` and
+    /// `message.timeout.ms=0` (no librdkafka timeout; see [`KafkaSink::delivery_timeout`]), and
+    /// `max.in.flight.requests.per.connection` to [`MAX_IN_FLIGHT`] unless `config` sets it lower.
+    ///
+    /// # Errors
+    ///
+    /// - [`ConfigError::Conflict`]: `config` sets one of those to another value, or sets more than
+    ///   [`MAX_IN_FLIGHT`] requests in flight.
+    /// - [`ConfigError::Transactional`]: `config` sets `transactional.id`.
+    /// - [`ConfigError::Producer`]: librdkafka rejected the configuration.
+    pub fn new(mut config: ClientConfig, prefix: impl Into<String>) -> Result<Self, ConfigError> {
+        fix(&mut config)?;
+        let producer = Producer::new(config)?;
+
+        Ok(Self {
+            producer,
+            topic: Topic::Prefix(prefix.into()),
+            deletions: Deletions::Message,
+            delivery_timeout: DEFAULT_DELIVERY_TIMEOUT,
+        })
+    }
+
+    /// Chooses each message's topic with `topic` in place of `{prefix}.{category}`. A stream's messages
+    /// keep their order only within one topic, so all of a stream's messages should go to the same one.
+    pub fn topic(
+        mut self,
+        topic: impl Fn(&message::OutboundMessage) -> String + Send + 'static,
+    ) -> Self {
+        self.topic = Topic::Custom(Box::new(topic));
+        self
+    }
+
+    /// Sends stream deletions as tombstones, with a null value, so a compacted topic drops the stream's
+    /// messages. By default a deletion is a message with an empty value.
+    pub fn tombstones(mut self) -> Self {
+        self.deletions = Deletions::Tombstone;
+        self
+    }
+
+    /// Fails a batch that is not fully acknowledged within `timeout` ([`DEFAULT_DELIVERY_TIMEOUT`] by
+    /// default), and replaces the producer.
+    pub fn delivery_timeout(mut self, timeout: interval::Interval) -> Self {
+        self.delivery_timeout = timeout;
+        self
+    }
+
+    /// The current producer. The sink replaces it after a failed batch, so do not keep it.
+    pub fn producer(&self) -> &FutureProducer {
+        &self.producer.current
+    }
+}
+
+impl sink::Sink for KafkaSink {
+    async fn publish(
+        &mut self,
+        messages: &[message::OutboundMessage],
+    ) -> Result<(), sink::SinkError> {
+        // Topics first: the closure need not be `Sync` when only the producer is held across awaits.
+        let topics: Vec<_> = messages.iter().map(|m| self.topic.of(m)).collect();
+        let send = send(&self.producer.current, self.deletions, messages, &topics);
+        let sent = tokio::time::timeout(self.delivery_timeout.get(), send).await;
+
+        let failure = match sent {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(failure)) => failure,
+            Err(_) => Failure {
+                error: sink::SinkError::Transient(Box::new(TimedOut(self.delivery_timeout.get()))),
+                replace: Replace::Producer,
+            },
+        };
+        if failure.replace == Replace::Producer || self.producer.is_fatal() {
+            self.producer.replace();
+        }
+
+        Err(failure.error)
+    }
+}
+
+/// Why [`KafkaSink::new`] rejected a configuration.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// The configuration sets a producer setting the sink needs to another value.
+    #[error("the sink needs {key}={required}, the configuration sets {value}")]
+    Conflict {
+        /// The setting.
+        key: String,
+        /// The value in the configuration.
+        value: String,
+        /// The value the sink needs.
+        required: String,
+    },
+    /// The configuration sets `transactional.id`; the sink does not use transactions.
+    #[error("the sink does not use transactions; remove transactional.id")]
+    Transactional,
+    /// librdkafka could not create the producer.
+    #[error("could not create the Kafka producer")]
+    Producer(#[source] KafkaError),
+}
+
+/// Queues `messages` in order, then waits for every acknowledgement.
+async fn send(
+    producer: &FutureProducer,
+    deletions: Deletions,
+    messages: &[message::OutboundMessage],
+    topics: &[String],
+) -> Result<(), Failure> {
+    let mut queued = Vec::with_capacity(messages.len());
+    let mut not_queued = None;
+    for (message, topic) in messages.iter().zip(topics) {
+        match queue(producer, deletions, topic, message, &mut queued).await {
+            Ok(delivery) => queued.push(delivery),
+            Err(Queue::Failed(failure)) => return Err(failure),
+            Err(Queue::Refused(error)) => {
+                not_queued = Some(error);
+                break;
+            }
+        }
+    }
+
+    let delivered = acknowledged(queued).await;
+
+    match (delivered, not_queued) {
+        (Ok(()), None) => Ok(()),
+        (Ok(()), Some(error)) => Err(Failure {
+            error: classify(error),
+            replace: Replace::Keep,
+        }),
+        (Err(delivery), None) => Err(delivery),
+        (Err(delivery), Some(error)) => Err(Failure {
+            error: worst(delivery.error, classify(error)),
+            replace: Replace::Producer,
+        }),
+    }
+}
+
+/// Queues one message. A full queue waits for the messages already queued, which empties it, then tries
+/// again.
+async fn queue(
+    producer: &FutureProducer,
+    deletions: Deletions,
+    topic: &str,
+    message: &message::OutboundMessage,
+    queued: &mut Vec<DeliveryFuture>,
+) -> Result<DeliveryFuture, Queue> {
+    let key = message.key.to_string();
+    let tombstone = message.kind == message::Kind::Deleted && deletions == Deletions::Tombstone;
+    loop {
+        let mut record = FutureRecord::<str, [u8]>::to(topic)
+            .key(key.as_str())
+            .headers(headers(message));
+        if !tombstone {
+            record = record.payload(&message.payload[..]);
+        }
+
+        match producer.send_result(record) {
+            Ok(delivery) => return Ok(delivery),
+            Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), _))
+                if !queued.is_empty() =>
+            {
+                acknowledged(std::mem::take(queued))
+                    .await
+                    .map_err(Queue::Failed)?;
+            }
+            Err((error, _)) => return Err(Queue::Refused(error)),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the batch was not acknowledged within {0:?}")]
+struct TimedOut(Duration);
+
+/// The current producer and the configuration to build its replacement from.
+struct Producer {
+    config: ClientConfig,
+    current: FutureProducer,
+}
+
+impl Producer {
+    fn new(config: ClientConfig) -> Result<Self, ConfigError> {
+        let current = config.create().map_err(ConfigError::Producer)?;
+
+        Ok(Self { config, current })
+    }
+
+    fn is_fatal(&self) -> bool {
+        self.current.client().fatal_error().is_some()
+    }
+
+    /// Swaps in a new producer. The old one is dropped on a blocking thread: dropping purges its queue and
+    /// waits for its threads. If a new one cannot be created, the old one stays and the next failure tries
+    /// again.
+    fn replace(&mut self) {
+        let Ok(new) = self.config.create::<FutureProducer>() else {
+            return;
+        };
+        let old = std::mem::replace(&mut self.current, new);
+        drop(tokio::task::spawn_blocking(move || drop(old)));
+    }
+}
+
+enum Topic {
+    Prefix(String),
+    Custom(Box<dyn Fn(&message::OutboundMessage) -> String + Send>),
+}
+
+impl Topic {
+    fn of(&self, message: &message::OutboundMessage) -> String {
+        match self {
+            Self::Prefix(prefix) => format!("{prefix}.{}", message.category),
+            Self::Custom(topic) => topic(message),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Deletions {
+    /// A message with an empty value.
+    Message,
+    /// A null value.
+    Tombstone,
+}
+
+/// A failed batch and whether its producer may be reused.
+struct Failure {
+    error: sink::SinkError,
+    replace: Replace,
+}
+
+/// Whether to discard the producer after a failure. A message that could not be queued leaves the producer
+/// as it was; a failed delivery or a timeout does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Replace {
+    Keep,
+    Producer,
+}
+
+enum Queue {
+    /// librdkafka did not accept the message.
+    Refused(KafkaError),
+    /// Waiting for room in the queue, an earlier message failed.
+    Failed(Failure),
+}
+
+/// Waits for every delivery; the worst error, if any failed.
+async fn acknowledged(queued: Vec<DeliveryFuture>) -> Result<(), Failure> {
+    let mut error: Option<sink::SinkError> = None;
+    for delivery in queued {
+        let failed = match delivery.await {
+            Ok(Ok(_)) => continue,
+            Ok(Err((failed, _))) => classify(failed),
+            Err(canceled) => sink::SinkError::Transient(Box::new(canceled)),
+        };
+        error = Some(match error {
+            None => failed,
+            Some(earlier) => worst(earlier, failed),
+        });
+    }
+
+    match error {
+        None => Ok(()),
+        Some(error) => Err(Failure {
+            error,
+            replace: Replace::Producer,
+        }),
+    }
+}
+
+fn worst(a: sink::SinkError, b: sink::SinkError) -> sink::SinkError {
+    match (&a, &b) {
+        (sink::SinkError::Transient(_), sink::SinkError::Fatal(_)) => b,
+        _ => a,
+    }
+}
+
+fn headers(message: &message::OutboundMessage) -> OwnedHeaders {
+    let mut headers = OwnedHeaders::new_with_capacity(message.headers.len() + 1).insert(Header {
+        key: ID_HEADER,
+        value: Some(message.id.as_str()),
+    });
+    for (name, value) in &message.headers {
+        headers = headers.insert(Header {
+            key: name,
+            value: Some(value.as_str()),
+        });
+    }
+
+    headers
+}
+
+fn classify(error: KafkaError) -> sink::SinkError {
+    let fatal = error.rdkafka_error_code().is_some_and(is_permanent);
+
+    if fatal {
+        sink::SinkError::Fatal(Box::new(error))
+    } else {
+        sink::SinkError::Transient(Box::new(error))
+    }
+}
+
+/// Errors a retry gets again: the topic, the message or the client's credentials are wrong. Everything
+/// else (timeouts, unreachable brokers, leader changes, a fatal producer, which the sink replaces) is
+/// worth retrying.
+fn is_permanent(code: RDKafkaErrorCode) -> bool {
+    use RDKafkaErrorCode as Code;
+
+    matches!(
+        code,
+        Code::UnknownTopic
+            | Code::UnknownTopicOrPartition
+            | Code::UnknownPartition
+            | Code::InvalidTopic
+            | Code::TopicAuthorizationFailed
+            | Code::ClusterAuthorizationFailed
+            | Code::TransactionalIdAuthorizationFailed
+            | Code::Authentication
+            | Code::SaslAuthenticationFailed
+            | Code::UnsupportedSASLMechanism
+            | Code::IllegalSASLState
+            | Code::MessageSizeTooLarge
+            | Code::InvalidMessageSize
+            | Code::MessageBatchTooLarge
+            | Code::InvalidRecord
+            | Code::InvalidRequiredAcks
+            | Code::UnsupportedForMessageFormat
+            | Code::PolicyViolation
+            | Code::InvalidArgument
+    )
+}
+
+/// Sets the producer settings the sink owns, refusing conflicting ones.
+fn fix(config: &mut ClientConfig) -> Result<(), ConfigError> {
+    if config.get(TRANSACTIONAL_ID).is_some() {
+        return Err(ConfigError::Transactional);
+    }
+
+    for (names, required) in FIXED {
+        let mut set = false;
+        for name in *names {
+            if let Some(value) = config.get(name) {
+                if !same_value(value, required) {
+                    return Err(conflict(name, value, required));
+                }
+                set = true;
+            }
+        }
+        if !set {
+            config.set(names[0], *required);
+        }
+    }
+
+    let mut set = false;
+    for name in IN_FLIGHT {
+        if let Some(value) = config.get(name) {
+            if !matches!(value.trim().parse::<u32>(), Ok(1..=MAX_IN_FLIGHT)) {
+                return Err(conflict(name, value, &format!("1 to {MAX_IN_FLIGHT}")));
+            }
+            set = true;
+        }
+    }
+    if !set {
+        config.set(IN_FLIGHT[0], MAX_IN_FLIGHT.to_string());
+    }
+
+    Ok(())
+}
+
+fn same_value(value: &str, required: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    if required == "all" {
+        return ACKS_ALL.contains(&value.as_str());
+    }
+
+    value == required
+}
+
+fn conflict(name: &str, value: &str, required: &str) -> ConfigError {
+    ConfigError::Conflict {
+        key: name.to_owned(),
+        value: value.to_owned(),
+        required: required.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(settings: &[(&str, &str)]) -> ClientConfig {
+        let mut config = ClientConfig::new();
+        for (key, value) in settings {
+            config.set(*key, *value);
+        }
+
+        config
+    }
+
+    #[test]
+    fn fix_sets_the_owned_settings() {
+        let mut config = config(&[("bootstrap.servers", "localhost:9092")]);
+
+        fix(&mut config).unwrap();
+
+        assert_eq!(config.get("enable.idempotence"), Some("true"));
+        assert_eq!(config.get("enable.gapless.guarantee"), Some("true"));
+        assert_eq!(config.get("acks"), Some("all"));
+        assert_eq!(config.get("message.timeout.ms"), Some("0"));
+        assert_eq!(
+            config.get("max.in.flight.requests.per.connection"),
+            Some("5")
+        );
+        assert_eq!(config.get("request.required.acks"), None);
+        assert_eq!(config.get("delivery.timeout.ms"), None);
+    }
+
+    #[test]
+    fn fix_keeps_equal_values_and_lower_in_flight() {
+        let mut config = config(&[
+            ("enable.idempotence", "True"),
+            ("request.required.acks", "-1"),
+            ("delivery.timeout.ms", "0"),
+            ("max.in.flight", "2"),
+        ]);
+
+        fix(&mut config).unwrap();
+
+        assert_eq!(config.get("request.required.acks"), Some("-1"));
+        assert_eq!(config.get("acks"), None);
+        assert_eq!(config.get("delivery.timeout.ms"), Some("0"));
+        assert_eq!(config.get("message.timeout.ms"), None);
+        assert_eq!(config.get("max.in.flight"), Some("2"));
+        assert_eq!(config.get("max.in.flight.requests.per.connection"), None);
+        KafkaSink::new(config, "t").unwrap();
+    }
+
+    #[test]
+    fn fix_refuses_overrides() {
+        let refused = [
+            ("enable.idempotence", "false"),
+            ("enable.gapless.guarantee", "false"),
+            ("acks", "1"),
+            ("request.required.acks", "0"),
+            ("message.timeout.ms", "30000"),
+            ("delivery.timeout.ms", "300000"),
+            ("max.in.flight.requests.per.connection", "6"),
+            ("max.in.flight", "0"),
+            ("max.in.flight", "many"),
+        ];
+        for (key, value) in refused {
+            let error = fix(&mut config(&[(key, value)])).unwrap_err();
+            assert!(
+                matches!(&error, ConfigError::Conflict { key: k, value: v, .. } if k == key && v == value),
+                "{key}={value}: {error:?}"
+            );
+        }
+
+        let error = fix(&mut config(&[("transactional.id", "relay")])).unwrap_err();
+        assert!(matches!(error, ConfigError::Transactional), "{error:?}");
+    }
+
+    #[test]
+    fn new_rejects_an_invalid_config() {
+        let error = KafkaSink::new(config(&[("no.such.setting", "1")]), "t")
+            .err()
+            .unwrap();
+
+        assert!(matches!(error, ConfigError::Producer(_)), "{error:?}");
+    }
+
+    #[test]
+    fn classify_errors() {
+        use RDKafkaErrorCode as Code;
+
+        let fatal = [
+            Code::UnknownTopic,
+            Code::UnknownTopicOrPartition,
+            Code::MessageSizeTooLarge,
+            Code::TopicAuthorizationFailed,
+            Code::SaslAuthenticationFailed,
+            Code::Authentication,
+            Code::InvalidTopic,
+        ];
+        for code in fatal {
+            let class = classify(KafkaError::MessageProduction(code));
+            assert!(matches!(class, sink::SinkError::Fatal(_)), "{code:?}");
+        }
+        let transient = [
+            Code::QueueFull,
+            Code::MessageTimedOut,
+            Code::BrokerTransportFailure,
+            Code::AllBrokersDown,
+            Code::NotLeaderForPartition,
+            Code::LeaderNotAvailable,
+            Code::RequestTimedOut,
+            Code::NotEnoughReplicas,
+            Code::Fatal,
+            Code::GaplessGuarantee,
+            Code::OutOfOrderSequenceNumber,
+            Code::PurgeQueue,
+            Code::PurgeInflight,
+        ];
+        for code in transient {
+            let class = classify(KafkaError::MessageProduction(code));
+            assert!(matches!(class, sink::SinkError::Transient(_)), "{code:?}");
+        }
+        let canceled = classify(KafkaError::Canceled);
+        assert!(matches!(canceled, sink::SinkError::Transient(_)));
+    }
+}
