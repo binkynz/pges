@@ -27,7 +27,7 @@ use tokio::{
 use common::{nats, recovery};
 use pges_core::{event, interval, stream, version};
 use pges_postgres::{admin, store};
-use pges_relay::{consume, dedupe, map, message, relay, sink};
+use pges_relay::{consume, dedupe, map, message, sink, wire};
 use pges_sequencer::{outbox, sequencer};
 use pges_subscribe::{
     subscription::{self, StoreExt as _},
@@ -111,7 +111,7 @@ impl<S: sink::Sink> sink::Sink for Flaky<S> {
     async fn publish(
         &mut self,
         messages: &[message::OutboundMessage],
-    ) -> Result<(), sink::SinkError> {
+    ) -> Result<(), sink::PublishError> {
         let plan = {
             let mut schedule = self.schedule.lock().unwrap();
             schedule.publishes += 1;
@@ -141,7 +141,7 @@ impl<S: sink::Sink> sink::Sink for Flaky<S> {
         }
         match plan {
             Plan::All => Ok(()),
-            Plan::Fail(_) => Err(sink::SinkError::Transient("injected failure".into())),
+            Plan::Fail(_) => Err(sink::PublishError::Transient("injected failure".into())),
             Plan::Crash(_) => {
                 let _ = self.schedule.lock().unwrap().crashed.send(());
                 std::future::pending().await
@@ -182,7 +182,7 @@ impl Instance {
                 NonZeroU32::new(10).unwrap(),
             ))
             .waker(recheck::Recheck::every(pges_core::interval!(50 ms)))
-            .run(relay::Relay::new(sink, map::Raw::new()));
+            .run(pges_relay::Relay::new(map::Raw::new(), sink));
         let errors = recovery::track(subscription.status(), |status| match &status.state {
             subscription::State::Recovering(error) => Some(recovery::report(&**error)),
             _ => None,
@@ -257,9 +257,14 @@ impl Consumer {
     }
 
     fn receive(&mut self, message: &async_nats::jetstream::message::StreamMessage) -> Result<()> {
-        let envelope = consume::decode::<JobEvent>(&message.headers, &message.payload)?;
-        let version = envelope.version.context("an event without a version")?;
-        let consume::Body::Event(JobEvent::Noted { n }) = envelope.body else {
+        let envelope =
+            consume::decode::<JobEvent>(wire::Binding::Nats, &message.headers, &message.payload)?;
+        let consume::Body::Event {
+            version,
+            event: JobEvent::Noted { n },
+            ..
+        } = envelope.body
+        else {
             bail!("not a job.noted event: {:?}", envelope.body);
         };
         ensure!(
@@ -277,14 +282,19 @@ impl Consumer {
         );
         *highest = (*highest).max(version.get());
 
-        if self.dedupe.should_apply(&envelope.stream_id, version) {
-            self.applied
-                .entry(envelope.stream_id)
-                .or_default()
-                .push(version.get());
-            self.dedupe.applied(envelope.stream_id, version);
-        } else {
-            self.repeats += 1;
+        match self.dedupe.check(&envelope) {
+            dedupe::Verdict::Apply => {
+                self.applied
+                    .entry(envelope.stream_id)
+                    .or_default()
+                    .push(version.get());
+                self.dedupe.record(&envelope);
+            }
+            dedupe::Verdict::Repeat => self.repeats += 1,
+            verdict => bail!(
+                "stream {} was never deleted: {verdict:?}",
+                envelope.stream_id
+            ),
         }
 
         Ok(())

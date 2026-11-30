@@ -1,6 +1,6 @@
 //! The Kafka sink against a real broker (Redpanda) and librdkafka's mock cluster: keys, partitions and order,
-//! headers, deletions and tombstones, error classes, a full producer queue, and what reaches the broker when
-//! a batch fails or times out and is retried.
+//! CloudEvents headers, deletions and tombstones, error classes, a full producer queue, and what reaches the
+//! broker when a batch fails or times out and is retried.
 
 #![cfg(feature = "kafka")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -30,12 +30,27 @@ use uuid::Uuid;
 
 use pges_core::{category, commit, event, metadata, position, stream, version};
 use pges_relay::{
-    kafka,
+    consume, kafka,
     map::{self, Mapper as _},
     message,
     sink::{self, Sink as _},
+    wire,
 };
 use pges_subscribe::batch;
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, pges_derive::Event)]
+#[event(category = "jobs")]
+enum JobEvent {
+    #[event(name = "job.noted")]
+    Noted { n: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, pges_derive::Event)]
+#[event(category = "public_jobs")]
+enum PublicJob {
+    #[event(name = "public.job_noted")]
+    Noted { n: u64 },
+}
 
 const IMAGE: &str = "redpandadata/redpanda";
 const TAG: &str = "v25.1.9";
@@ -106,7 +121,7 @@ fn producer_config(servers: &str) -> ClientConfig {
 /// A topic of the test's own, `{prefix}.jobs`, with [`PARTITIONS`] partitions.
 struct TestTopic {
     servers: &'static str,
-    prefix: String,
+    prefix: kafka::TopicPrefix,
     name: String,
 }
 
@@ -118,8 +133,8 @@ impl TestTopic {
     /// A topic with the given topic settings.
     async fn with_config(settings: &[(&str, &str)]) -> Result<Self> {
         let servers = broker().await?;
-        let prefix = format!("t{}", Uuid::now_v7().simple());
-        let name = format!("{prefix}.{JOBS}");
+        let prefix = kafka::TopicPrefix::parse(format!("t{}", Uuid::now_v7().simple()))?;
+        let name = prefix.topic(JOBS).to_string();
         let admin: AdminClient<DefaultClientContext> = producer_config(servers).create()?;
         let mut topic = NewTopic::new(&name, PARTITIONS, TopicReplication::Fixed(1));
         for (key, value) in settings {
@@ -193,6 +208,8 @@ struct Stored {
     key: Option<Vec<u8>>,
     payload: Option<Vec<u8>>,
     headers: HashMap<String, String>,
+    /// The headers as the consumer received them, for `consume::decode`.
+    owned: Option<rdkafka::message::OwnedHeaders>,
 }
 
 impl From<&BorrowedMessage<'_>> for Stored {
@@ -216,6 +233,9 @@ impl From<&BorrowedMessage<'_>> for Stored {
             key: message.key().map(<[u8]>::to_vec),
             payload: message.payload().map(<[u8]>::to_vec),
             headers,
+            owned: message
+                .headers()
+                .map(rdkafka::message::BorrowedHeaders::detach),
         }
     }
 }
@@ -225,6 +245,21 @@ impl Stored {
         self.headers
             .get(name)
             .unwrap_or_else(|| panic!("header {name} missing in {self:?}"))
+    }
+
+    fn decode<T: pges_core::event::Event>(&self) -> consume::Envelope<T> {
+        let headers = self.owned.as_ref().expect("no headers");
+
+        consume::decode(
+            wire::Binding::Kafka,
+            headers,
+            self.payload.as_deref().unwrap_or_default(),
+        )
+        .unwrap()
+    }
+
+    fn version(&self) -> u64 {
+        self.header("ce_pgesversion").parse().unwrap()
     }
 }
 
@@ -278,7 +313,7 @@ fn of_stream(stored: &[Stored], stream_id: stream::StreamId) -> Vec<&Stored> {
     let key = stream_id.to_string();
     let mut of: Vec<_> = stored
         .iter()
-        .filter(|m| m.header("pges-stream") == key)
+        .filter(|m| m.header("ce_subject") == key)
         .collect();
     of.sort_by_key(|m| m.offset);
     let partitions: Vec<_> = of.iter().map(|m| m.partition).collect();
@@ -291,9 +326,16 @@ fn of_stream(stored: &[Stored], stream_id: stream::StreamId) -> Vec<&Stored> {
 }
 
 fn versions(of: &[&Stored]) -> Vec<u64> {
-    of.iter()
-        .map(|m| m.header("pges-version").parse().unwrap())
-        .collect()
+    of.iter().map(|m| m.version()).collect()
+}
+
+fn with_payload(message: &message::OutboundMessage, size: usize) -> message::OutboundMessage {
+    let mut message = message.clone();
+    if let message::Body::Event { payload, .. } = &mut message.body {
+        *payload = Bytes::from(vec![b'x'; size]);
+    }
+
+    message
 }
 
 #[tokio::test]
@@ -315,26 +357,38 @@ async fn kafka_publishes_keyed_messages_in_order() -> Result<()> {
     let partitions: std::collections::HashSet<_> = stored.iter().map(|m| m.partition).collect();
     assert!(partitions.len() > 1, "all streams on one partition");
     for message in &sent {
+        let id = message.id();
         let copy = stored
             .iter()
-            .find(|m| m.header("pges-id") == message.id)
-            .unwrap_or_else(|| panic!("{} not stored", message.id));
-        assert_eq!(copy.payload.as_deref(), Some(&message.payload[..]));
-        for (name, value) in &message.headers {
+            .find(|m| m.header("ce_id") == id.as_str())
+            .unwrap_or_else(|| panic!("{id} not stored"));
+        assert_eq!(copy.payload.as_deref(), Some(message.payload()));
+        let headers = message.headers(wire::Binding::Kafka);
+        assert_eq!(copy.headers.len(), headers.len());
+        for (name, value) in &headers {
             assert_eq!(copy.header(name), value, "header {name}");
         }
+        assert_eq!(copy.header("ce_specversion"), "1.0");
+        assert_eq!(copy.header("content-type"), "application/json");
+        let envelope = copy.decode::<JobEvent>();
+        assert_eq!(envelope.stream_id, message.stream_id);
+        assert_eq!(envelope.position, message.position);
+        assert!(matches!(envelope.body, consume::Body::Event { .. }));
     }
 
     topic.delete().await
 }
 
 #[tokio::test]
-async fn kafka_topic_closure_overrides_prefix() -> Result<()> {
+async fn kafka_topic_route_overrides_prefix() -> Result<()> {
     let topic = TestTopic::new().await?;
     let (_, sent) = interleaved(2, 2);
-    let name = topic.name.clone();
-    let mut sink = kafka::KafkaSink::new(producer_config(topic.servers), "unused")?
-        .topic(move |_| name.clone());
+    let route = kafka::Topic::parse(topic.name.clone())?;
+    let mut sink = kafka::KafkaSink::new(
+        producer_config(topic.servers),
+        pges_relay::topic_prefix!("unused"),
+    )?
+    .topic(move |_| route.clone());
 
     sink.publish(&sent).await?;
 
@@ -355,10 +409,12 @@ async fn kafka_deletion_has_empty_payload_by_default() -> Result<()> {
     let stored = topic.read(2)?;
     let of = of_stream(&stored, a);
     let deleted = of[1];
-    assert_eq!(deleted.header("pges-id"), format!("{a}:deleted:2"));
-    assert_eq!(deleted.header("pges-type"), "$stream-deleted");
+    assert_eq!(deleted.header("ce_id"), format!("jobs:{a}:deleted:2"));
+    assert_eq!(deleted.header("ce_type"), "$stream-deleted");
+    assert!(!deleted.headers.contains_key("content-type"));
     assert_eq!(deleted.key.as_deref(), Some(a.to_string().as_bytes()));
     assert_eq!(deleted.payload.as_deref(), Some(&[][..]));
+    assert_eq!(deleted.decode::<JobEvent>().body, consume::Body::Deleted);
 
     topic.delete().await
 }
@@ -368,7 +424,7 @@ async fn kafka_tombstone_opt_in() -> Result<()> {
     let topic = TestTopic::new().await?;
     let a = stream::StreamId::new_v7();
     let sent = messages(vec![record(1, a, 1), deletion(2, a)]);
-    let mut sink = topic.sink()?.tombstones();
+    let mut sink = topic.sink()?.deletions(kafka::Deletions::Tombstone);
 
     sink.publish(&sent).await?;
 
@@ -378,7 +434,8 @@ async fn kafka_tombstone_opt_in() -> Result<()> {
     let tombstone = of[1];
     assert_eq!(tombstone.payload, None);
     assert_eq!(tombstone.key.as_deref(), Some(a.to_string().as_bytes()));
-    assert_eq!(tombstone.header("pges-type"), "$stream-deleted");
+    assert_eq!(tombstone.header("ce_type"), "$stream-deleted");
+    assert_eq!(tombstone.decode::<JobEvent>().body, consume::Body::Deleted);
 
     topic.delete().await
 }
@@ -410,11 +467,12 @@ async fn kafka_unknown_topic_is_fatal() -> Result<()> {
     let (_, sent) = interleaved(1, 2);
     let mut config = producer_config(servers);
     config.set("topic.metadata.propagation.max.ms", "1000");
-    let mut sink = kafka::KafkaSink::new(config, format!("t{}", Uuid::now_v7().simple()))?;
+    let prefix = kafka::TopicPrefix::parse(format!("t{}", Uuid::now_v7().simple()))?;
+    let mut sink = kafka::KafkaSink::new(config, prefix)?;
 
     let error = sink.publish(&sent).await.unwrap_err();
 
-    assert!(matches!(error, sink::SinkError::Fatal(_)), "{error:?}");
+    assert!(matches!(error, sink::PublishError::Fatal(_)), "{error:?}");
 
     Ok(())
 }
@@ -423,8 +481,7 @@ async fn kafka_unknown_topic_is_fatal() -> Result<()> {
 async fn kafka_oversized_message_is_fatal() -> Result<()> {
     let topic = TestTopic::new().await?;
     let (_, sent) = interleaved(1, 2);
-    let mut oversized = sent[0].clone();
-    oversized.payload = Bytes::from(vec![b'x'; 2 * 1024 * 1024]);
+    let oversized = with_payload(&sent[0], 2 * 1024 * 1024);
     let mut sink = topic.sink()?;
 
     let error = sink
@@ -432,29 +489,52 @@ async fn kafka_oversized_message_is_fatal() -> Result<()> {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, sink::SinkError::Fatal(_)), "{error:?}");
+    assert!(matches!(error, sink::PublishError::Fatal(_)), "{error:?}");
     // The message after the failed one is not sent.
     topic.read(0)?;
 
     topic.delete().await
 }
 
+/// A raw and a typed message of one event, and an extension a custom mapper added: the ids differ by
+/// destination, values go as UTF-8 as they are, and the consumer decodes both.
 #[tokio::test]
-async fn kafka_invalid_header_names_are_fatal_and_send_nothing() -> Result<()> {
+async fn kafka_carries_extensions_and_ids_per_destination() -> Result<()> {
     let topic = TestTopic::new().await?;
-    let (_, sent) = interleaved(1, 2);
-    let mut sink = topic.sink()?;
+    let a = stream::StreamId::new_v7();
+    let batch = batch::Batch::for_tests(vec![record(1, a, 1)], event::OnUnknown::Fail);
+    let mut raw = map::Raw::new().messages(&batch)?.remove(0);
+    let region = pges_relay::extension_name!("region");
+    raw.extensions
+        .push(pges_relay::wire::Extension::new(region, "S\u{e3}o Paulo")?);
+    let typed = map::Typed::new()
+        .map::<JobEvent, PublicJob>(|e| {
+            let JobEvent::Noted { n } = e.event;
+            Some(PublicJob::Noted { n })
+        })?
+        .messages(&batch)?
+        .remove(0);
+    // Both to the test's one topic, so they can be read back together.
+    let route = kafka::Topic::parse(topic.name.clone())?;
+    let mut sink = topic.sink()?.topic(move |_| route.clone());
 
-    for name in ["", "x:y", "caf\u{e9}"] {
-        let mut bad = sent[1].clone();
-        bad.headers.push((name.to_owned().into(), "v".into()));
-        let error = sink.publish(&[sent[0].clone(), bad]).await.unwrap_err();
-        assert!(
-            matches!(error, sink::SinkError::Fatal(_)),
-            "{name:?}: {error:?}"
-        );
-    }
-    topic.read(0)?;
+    sink.publish(&[raw.clone(), typed.clone()]).await?;
+
+    let stored = topic.read(2)?;
+    let of = of_stream(&stored, a);
+    assert_eq!(of[0].header("ce_id"), format!("jobs:{a}:1"));
+    assert_eq!(of[1].header("ce_id"), format!("public_jobs:{a}:1"));
+    assert_eq!(of[0].header("ce_source"), "pges:jobs");
+    assert_eq!(of[1].header("ce_source"), "pges:jobs");
+    assert_eq!(of[0].header("ce_region"), "S\u{e3}o Paulo");
+    assert_eq!(of[1].header("ce_type"), "public.job_noted");
+    assert!(matches!(
+        of[1].decode::<PublicJob>().body,
+        consume::Body::Event {
+            event: PublicJob::Noted { n: 1 },
+            ..
+        }
+    ));
 
     topic.delete().await
 }
@@ -462,13 +542,19 @@ async fn kafka_invalid_header_names_are_fatal_and_send_nothing() -> Result<()> {
 #[tokio::test]
 async fn kafka_unreachable_broker_times_out_transient() -> Result<()> {
     let (_, sent) = interleaved(1, 2);
-    let mut sink = kafka::KafkaSink::new(producer_config("127.0.0.1:1"), "nowhere")?
-        .delivery_timeout(pges_core::interval!(500 ms));
+    let mut sink = kafka::KafkaSink::new(
+        producer_config("127.0.0.1:1"),
+        pges_relay::topic_prefix!("nowhere"),
+    )?
+    .delivery_timeout(pges_core::interval!(500 ms));
 
     let started = std::time::Instant::now();
     let error = sink.publish(&sent).await.unwrap_err();
 
-    assert!(matches!(error, sink::SinkError::Transient(_)), "{error:?}");
+    assert!(
+        matches!(error, sink::PublishError::Transient(_)),
+        "{error:?}"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "{:?}",
@@ -504,7 +590,10 @@ impl Mock {
             .set("batch.num.messages", "1")
             .set("max.in.flight", "1");
 
-        Ok(kafka::KafkaSink::new(config, "mock")?)
+        Ok(kafka::KafkaSink::new(
+            config,
+            pges_relay::topic_prefix!("mock"),
+        )?)
     }
 
     /// Fails the Produce requests in turn with `errors`; `NO_ERROR` lets one through.
@@ -512,7 +601,7 @@ impl Mock {
         self.cluster.request_errors(RDKafkaApiKey::Produce, errors);
     }
 
-    /// The `pges-version` of every stored message, in log order: whatever arrives until the topic is quiet.
+    /// The version of every stored message, in log order: whatever arrives until the topic is quiet.
     fn versions(&self) -> Result<Vec<u64>> {
         let consumer: BaseConsumer = producer_config(&self.cluster.bootstrap_servers())
             .set("group.id", format!("g{}", Uuid::now_v7().simple()))
@@ -524,7 +613,7 @@ impl Mock {
 
         let mut versions = Vec::new();
         while let Some(message) = consumer.poll(QUIET) {
-            versions.push(Stored::from(&message?).header("pges-version").parse()?);
+            versions.push(Stored::from(&message?).version());
         }
 
         Ok(versions)
@@ -542,7 +631,7 @@ fn is_run_from_one(versions: &[u64]) -> bool {
         .all(|(version, expected)| *version == expected)
 }
 
-fn source_code(error: &sink::SinkError) -> Option<RDKafkaErrorCode> {
+fn source_code(error: &sink::PublishError) -> Option<RDKafkaErrorCode> {
     std::error::Error::source(error)
         .and_then(|source| source.downcast_ref::<KafkaError>())
         .and_then(KafkaError::rdkafka_error_code)
@@ -575,7 +664,7 @@ async fn kafka_fatal_producer_is_recreated() -> Result<()> {
     sink.publish(&sent).await?;
 
     assert!(
-        matches!(failed, sink::SinkError::Transient(_)),
+        matches!(failed, sink::PublishError::Transient(_)),
         "{failed:?}"
     );
     assert_eq!(
@@ -595,7 +684,7 @@ async fn kafka_broker_error_mid_batch_leaves_a_prefix() -> Result<()> {
     let topic = TestTopic::with_config(&[("max.message.bytes", "1024")]).await?;
     let (ids, mut sent) = interleaved(1, 6);
     // Under the producer's limit, over the topic's: the broker refuses v2's request.
-    sent[1].payload = Bytes::from(vec![b'x'; 4096]);
+    sent[1] = with_payload(&sent[1], 4096);
     let mut config = producer_config(topic.servers);
     config
         .set("linger.ms", "0")
@@ -605,7 +694,7 @@ async fn kafka_broker_error_mid_batch_leaves_a_prefix() -> Result<()> {
 
     let failed = sink.publish(&sent).await.unwrap_err();
 
-    assert!(matches!(failed, sink::SinkError::Fatal(_)), "{failed:?}");
+    assert!(matches!(failed, sink::PublishError::Fatal(_)), "{failed:?}");
     assert_eq!(
         source_code(&failed),
         Some(RDKafkaErrorCode::MessageSizeTooLarge)
@@ -633,7 +722,7 @@ async fn kafka_timed_out_batch_lands_nothing_after_the_retry() -> Result<()> {
     sink.publish(&sent).await?;
 
     assert!(
-        matches!(failed, sink::SinkError::Transient(_)),
+        matches!(failed, sink::PublishError::Transient(_)),
         "{failed:?}"
     );
     let versions = mock.versions()?;
@@ -668,7 +757,7 @@ async fn kafka_publish_dropped_mid_retirement_makes_the_next_one_wait() -> Resul
     sink.publish(&sent).await?;
 
     assert!(
-        matches!(&still_retiring, sink::SinkError::Transient(source)
+        matches!(&still_retiring, sink::PublishError::Transient(source)
             if source.to_string().contains("still being retired")),
         "{still_retiring:?}"
     );
