@@ -116,37 +116,6 @@ pub enum ConsumeError {
     Codec(#[from] event::CodecError),
 }
 
-fn required<'a>(
-    headers: &'a (impl Headers + ?Sized),
-    name: &'static str,
-) -> Result<&'a str, ConsumeError> {
-    headers.get(name).ok_or(ConsumeError::MissingHeader(name))
-}
-
-fn parse<V: FromStr>(
-    headers: &(impl Headers + ?Sized),
-    name: &'static str,
-) -> Result<V, ConsumeError> {
-    required(headers, name)?
-        .parse()
-        .map_err(|_| ConsumeError::BadHeader(name))
-}
-
-fn optional<V: FromStr>(
-    headers: &(impl Headers + ?Sized),
-    name: &'static str,
-) -> Result<Option<V>, ConsumeError> {
-    headers
-        .get(name)
-        .map(|value| value.parse().map_err(|_| ConsumeError::BadHeader(name)))
-        .transpose()
-}
-
-fn schema_version(headers: &(impl Headers + ?Sized)) -> Result<event::SchemaVersion, ConsumeError> {
-    let raw: u16 = parse(headers, wire::SCHEMA_VERSION)?;
-    event::SchemaVersion::new(raw).ok_or(ConsumeError::BadHeader(wire::SCHEMA_VERSION))
-}
-
 /// Decodes a relayed message into an [`Envelope`] of the consumer's event type `T`.
 ///
 /// - A message with [`wire::STREAM_DELETED_TYPE`] as its type is [`Body::Deleted`]; the payload is ignored.
@@ -206,4 +175,35 @@ pub fn decode<T: event::Event>(
         causation_id,
         body,
     })
+}
+
+fn required<'a>(
+    headers: &'a (impl Headers + ?Sized),
+    name: &'static str,
+) -> Result<&'a str, ConsumeError> {
+    headers.get(name).ok_or(ConsumeError::MissingHeader(name))
+}
+
+fn parse<V: FromStr>(
+    headers: &(impl Headers + ?Sized),
+    name: &'static str,
+) -> Result<V, ConsumeError> {
+    required(headers, name)?
+        .parse()
+        .map_err(|_| ConsumeError::BadHeader(name))
+}
+
+fn optional<V: FromStr>(
+    headers: &(impl Headers + ?Sized),
+    name: &'static str,
+) -> Result<Option<V>, ConsumeError> {
+    headers
+        .get(name)
+        .map(|value| value.parse().map_err(|_| ConsumeError::BadHeader(name)))
+        .transpose()
+}
+
+fn schema_version(headers: &(impl Headers + ?Sized)) -> Result<event::SchemaVersion, ConsumeError> {
+    let raw: u16 = parse(headers, wire::SCHEMA_VERSION)?;
+    event::SchemaVersion::new(raw).ok_or(ConsumeError::BadHeader(wire::SCHEMA_VERSION))
 }

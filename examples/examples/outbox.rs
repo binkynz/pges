@@ -10,13 +10,12 @@
 //! it with `cargo run -p pges-examples --example outbox`.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use async_nats::jetstream::message::StreamMessage;
 use sqlx::Executor as _;
 
-use pges::core::{stream, version};
+use pges::core::{interval, stream, version};
 use pges::relay::{consume, dedupe, map, nats, relay};
 use pges::subscribe::subscription::StoreExt as _;
 use pges_examples::{harness, nats as server, shop, wait};
@@ -37,7 +36,7 @@ pub enum PublicOrder {
 }
 
 /// The shortest duplicate window the example accepts of the JetStream stream.
-const MIN_DUPLICATE_WINDOW: Duration = Duration::from_secs(60);
+const MIN_DUPLICATE_WINDOW: interval::Interval = pges::core::interval!(60 s);
 
 #[tokio::main]
 async fn main() -> Result<()> {

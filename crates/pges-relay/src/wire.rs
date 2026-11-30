@@ -62,6 +62,7 @@ pub fn deletion_id(stream_id: &stream::StreamId, position: position::Position) -
 /// 48-bit timestamp reaches past it (year 10889), so later times are clamped to keep the width fixed.
 const MAX_RECORDED_AT_MILLIS: u64 = 253_402_300_799_999;
 
+/// Milliseconds in a UTC day: [`RECORDED_AT`] ignores leap seconds, as Unix time does.
 const MILLIS_PER_DAY: u64 = 86_400_000;
 
 /// [`RECORDED_AT`]'s value, `YYYY-MM-DDTHH:MM:SS.mmmZ`. A time before the Unix epoch, which a commit id

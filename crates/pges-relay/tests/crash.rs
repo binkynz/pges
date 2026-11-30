@@ -20,11 +20,11 @@ use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, oneshot},
     task::JoinHandle,
 };
 
-use common::nats;
+use common::{nats, recovery};
 use pges_core::{event, interval, stream, version};
 use pges_postgres::{admin, store};
 use pges_relay::{consume, dedupe, map, message, relay, sink};
@@ -183,8 +183,8 @@ impl Instance {
             ))
             .waker(recheck::Recheck::every(pges_core::interval!(50 ms)))
             .run(relay::Relay::new(sink, map::Raw::new()));
-        let errors = track(subscription.status(), |status| match &status.state {
-            subscription::State::Recovering(error) => Some(report(&**error)),
+        let errors = recovery::track(subscription.status(), |status| match &status.state {
+            subscription::State::Recovering(error) => Some(recovery::report(&**error)),
             _ => None,
         });
 
@@ -213,40 +213,6 @@ impl Instance {
 
         self.errors.lock().unwrap().clone()
     }
-}
-
-/// Records what `recovering` finds in each status `status` takes.
-fn track<T: Send + Sync + 'static>(
-    mut status: watch::Receiver<T>,
-    recovering: impl Fn(&T) -> Option<String> + Send + 'static,
-) -> Arc<Mutex<Vec<String>>> {
-    let errors = Arc::new(Mutex::new(Vec::new()));
-    let seen = errors.clone();
-    tokio::spawn(async move {
-        loop {
-            if let Some(error) = recovering(&status.borrow_and_update()) {
-                seen.lock().unwrap().push(error);
-            }
-            if status.changed().await.is_err() {
-                return;
-            }
-        }
-    });
-
-    errors
-}
-
-/// An error and its sources, `: `-separated.
-fn report(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
-        source = cause.source();
-    }
-
-    text
 }
 
 /// What the consumer has read: the messages of the JetStream stream after `next`, decoded and applied once
@@ -402,8 +368,8 @@ async fn survive_kill_and_retry(seed: u64) -> Result<()> {
         outbox::OutboxSource::new(sequencer_pool.clone(), outbox::OutboxConfig::default()),
         config,
     );
-    let sequencer_errors = track(sequencer.watch().status(), |status| match status {
-        sequencer::Status::Recovering(error) => Some(report(&**error)),
+    let sequencer_errors = recovery::track(sequencer.watch().status(), |status| match status {
+        sequencer::Status::Recovering(error) => Some(recovery::report(&**error)),
         _ => None,
     });
     let (stop_sequencer, sequencer_stopped) = oneshot::channel::<()>();

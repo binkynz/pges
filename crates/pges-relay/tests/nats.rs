@@ -12,12 +12,11 @@ use anyhow::Result;
 use async_nats::jetstream;
 use bytes::Bytes;
 
-use common::nats::{TestStream, jetstream};
 use pges_core::{category, commit, event, metadata, position, stream, version};
 use pges_relay::{
-    map::{self, Mapper},
+    map::{self, Mapper as _},
     message, nats,
-    sink::{self, Sink},
+    sink::{self, Sink as _},
 };
 use pges_subscribe::batch;
 
@@ -81,7 +80,7 @@ fn versions(
 
 #[tokio::test]
 async fn nats_publishes_with_headers_and_msg_id() -> Result<()> {
-    let target = TestStream::new(WINDOW).await?;
+    let target = common::nats::TestStream::new(WINDOW).await?;
     let (a, b, sent) = two_streams();
     let mut sink = nats::NatsSink::new(target.js.clone(), target.prefix.clone());
 
@@ -109,7 +108,7 @@ async fn nats_publishes_with_headers_and_msg_id() -> Result<()> {
 
 #[tokio::test]
 async fn nats_subject_closure_overrides_prefix() -> Result<()> {
-    let target = TestStream::new(WINDOW).await?;
+    let target = common::nats::TestStream::new(WINDOW).await?;
     let (_, _, sent) = two_streams();
     let prefix = target.prefix.clone();
     let mut sink = nats::NatsSink::new(target.js.clone(), "unused")
@@ -131,7 +130,7 @@ async fn nats_subject_closure_overrides_prefix() -> Result<()> {
 
 #[tokio::test]
 async fn nats_server_dedupes_republished_batch() -> Result<()> {
-    let target = TestStream::new(WINDOW).await?;
+    let target = common::nats::TestStream::new(WINDOW).await?;
     let (a, b, sent) = two_streams();
     let mut sink = nats::NatsSink::new(target.js.clone(), target.prefix.clone());
 
@@ -148,7 +147,7 @@ async fn nats_server_dedupes_republished_batch() -> Result<()> {
 
 #[tokio::test]
 async fn nats_missing_stream_is_transient() -> Result<()> {
-    let js = jetstream().await?;
+    let js = common::nats::jetstream().await?;
     let (_, _, sent) = two_streams();
 
     let mut nowhere = nats::NatsSink::new(js, "pges_no_stream_here");
@@ -160,7 +159,7 @@ async fn nats_missing_stream_is_transient() -> Result<()> {
 
 #[tokio::test]
 async fn nats_invalid_subject_is_fatal() -> Result<()> {
-    let target = TestStream::new(WINDOW).await?;
+    let target = common::nats::TestStream::new(WINDOW).await?;
     let (_, _, sent) = two_streams();
 
     let mut bad_prefix = nats::NatsSink::new(target.js.clone(), "bad prefix");
@@ -179,7 +178,7 @@ async fn nats_invalid_subject_is_fatal() -> Result<()> {
 
 #[tokio::test]
 async fn nats_publishes_deletion_with_id_and_empty_payload() -> Result<()> {
-    let target = TestStream::new(WINDOW).await?;
+    let target = common::nats::TestStream::new(WINDOW).await?;
     let a = stream::StreamId::new_v7();
     let records = vec![
         record(1, a, 1),
@@ -209,7 +208,7 @@ async fn nats_publishes_deletion_with_id_and_empty_payload() -> Result<()> {
 
 #[tokio::test]
 async fn nats_oversized_messages_are_fatal() -> Result<()> {
-    let target = TestStream::new(WINDOW).await?;
+    let target = common::nats::TestStream::new(WINDOW).await?;
     let (_, _, sent) = two_streams();
 
     let mut oversized = sent[0].clone();
@@ -242,19 +241,19 @@ async fn nats_oversized_messages_are_fatal() -> Result<()> {
 
 #[tokio::test]
 async fn ensure_stream_rejects_short_window() -> Result<()> {
-    let short = Duration::from_secs(30);
-    let target = TestStream::new(short).await?;
+    let (short, long) = (pges_core::interval!(30 s), pges_core::interval!(60 s));
+    let target = common::nats::TestStream::new(short.get()).await?;
     let subjects = format!("{}.>", target.prefix);
 
     nats::ensure_stream(&target.js, &target.name, &subjects, short).await?;
-    let error = nats::ensure_stream(&target.js, &target.name, &subjects, short * 2)
+    let error = nats::ensure_stream(&target.js, &target.name, &subjects, long)
         .await
         .unwrap_err();
     assert!(
         matches!(
             error,
             nats::EnsureError::WindowTooShort { actual, required }
-                if actual == short && required == short * 2
+                if actual == short.get() && required == long
         ),
         "{error:?}"
     );
@@ -268,8 +267,8 @@ async fn ensure_stream_rejects_short_window() -> Result<()> {
 
 #[tokio::test]
 async fn ensure_stream_rejects_uncaptured_subjects() -> Result<()> {
-    let short = Duration::from_secs(30);
-    let target = TestStream::new(short).await?;
+    let short = pges_core::interval!(30 s);
+    let target = common::nats::TestStream::new(short.get()).await?;
 
     let one_category = format!("{}.orders", target.prefix);
     nats::ensure_stream(&target.js, &target.name, &one_category, short).await?;
