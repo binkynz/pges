@@ -478,7 +478,7 @@ fn headers(message: &message::OutboundMessage) -> OwnedHeaders {
     let mut headers = OwnedHeaders::new_with_capacity(message.headers.len());
     for (name, value) in &message.headers {
         headers = headers.insert(Header {
-            key: name,
+            key: name.as_ref(),
             value: Some(value.as_str()),
         });
     }

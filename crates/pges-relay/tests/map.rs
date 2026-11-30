@@ -202,7 +202,12 @@ fn raw_forwards_bytes_and_headers() {
         ("pges-causation", causation.to_string()),
         ("traceparent", traceparent.into()),
     ];
-    assert_eq!(message.headers, expected);
+    let headers: Vec<(&str, String)> = message
+        .headers
+        .iter()
+        .map(|(name, value)| (name.as_ref(), value.clone()))
+        .collect();
+    assert_eq!(headers, expected);
 
     let custom = map::Raw::new()
         .content_type("application/x-protobuf")
@@ -553,7 +558,10 @@ fn outbound_message_new_sets_every_field() {
         "id".into(),
         ORDERS,
         position,
-        vec![("pges-type", "$stream-deleted".into())],
+        vec![
+            ("pges-type".into(), "$stream-deleted".into()),
+            (format!("x-{}", "tenant").into(), "tenant-7".into()),
+        ],
         Bytes::new(),
     );
 
@@ -563,5 +571,6 @@ fn outbound_message_new_sets_every_field() {
     assert_eq!(message.category, ORDERS);
     assert_eq!(message.position, position);
     assert_eq!(header(&message, "pges-type"), Some("$stream-deleted"));
+    assert_eq!(header(&message, "x-tenant"), Some("tenant-7"));
     assert!(message.payload.is_empty());
 }

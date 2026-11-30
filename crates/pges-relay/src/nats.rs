@@ -245,7 +245,7 @@ impl Publisher for jetstream::Context {
     ) -> Result<(), sink::SinkError> {
         let mut headers = HeaderMap::new();
         for (name, value) in &message.headers {
-            headers.insert(*name, value.as_str());
+            headers.insert(name.as_ref(), value.as_str());
         }
         let publish = jetstream::message::PublishMessage::build()
             .payload(message.payload.clone())
