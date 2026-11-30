@@ -625,3 +625,36 @@ async fn kafka_timed_out_batch_lands_nothing_after_the_retry() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn kafka_publish_dropped_mid_retirement_makes_the_next_one_wait() -> Result<()> {
+    let mock = Mock::new()?;
+    let mut sink = mock.sink()?.delivery_timeout(pges_core::interval!(2 s));
+    let (_, warm_up) = interleaved(1, 1);
+    sink.publish(&warm_up).await?;
+    let (_, sent) = interleaved(1, 6);
+    // The in-flight request's answer takes 6 s: the batch times out at 2 s, and retiring the producer waits
+    // for that answer until about 6 s.
+    mock.cluster
+        .broker_round_trip_time(Mock::BROKER, Duration::from_secs(6))?;
+
+    let dropped = tokio::time::timeout(Duration::from_millis(2500), sink.publish(&sent)).await;
+    assert!(dropped.is_err(), "publish finished before it was dropped");
+    let still_retiring = sink.publish(&sent).await.unwrap_err();
+    mock.cluster
+        .broker_round_trip_time(Mock::BROKER, Duration::ZERO)?;
+    sink.publish(&sent).await?;
+
+    assert!(
+        matches!(&still_retiring, sink::SinkError::Transient(source)
+            if source.to_string().contains("still being retired")),
+        "{still_retiring:?}"
+    );
+    let versions = mock.versions()?;
+    let (warmed, versions) = versions.split_at(1);
+    assert_eq!(warmed, [1]);
+    let retry_starts = versions.len() - 6;
+    assert_prefix_then_retry(&versions[..retry_starts], versions);
+
+    Ok(())
+}
