@@ -43,6 +43,14 @@
     not(feature = "replication"),
     doc = " | `replication` | `pges-replication` | the minimal logical replication client the sequencer's logical source uses |"
 )]
+#![cfg_attr(
+    feature = "relay",
+    doc = " | [`relay`] | `pges-relay` | publishes log events to Kafka or NATS JetStream as an at-least-once subscription handler; consumer decode and dedupe |"
+)]
+#![cfg_attr(
+    not(feature = "relay"),
+    doc = " | `relay` | `pges-relay` | publishes log events to Kafka or NATS JetStream as an at-least-once subscription handler; consumer decode and dedupe |"
+)]
 //!
 //! Each module is the crate itself, so its documentation is the crate's, and a path such as
 //! `pges::postgres::store::Store` names the same type as `pges_postgres::store::Store`.
@@ -323,6 +331,9 @@ pub use pges_derive as derive;
 pub use pges_derive::Event;
 #[doc(inline)]
 pub use pges_postgres as postgres;
+#[cfg(feature = "relay")]
+#[doc(inline)]
+pub use pges_relay as relay;
 #[cfg(feature = "replication")]
 #[doc(inline)]
 pub use pges_replication as replication;

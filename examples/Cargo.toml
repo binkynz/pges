@@ -12,12 +12,14 @@ workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
+async-nats = { version = "0.53", default-features = false, features = ["jetstream", "ring"] }
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
-pges = { path = "../crates/pges", features = ["derive", "subscribe", "wake-inproc", "wake-grpc", "sequencer", "watch-grpc", "otel"] }
+pges = { path = "../crates/pges", features = ["derive", "subscribe", "wake-inproc", "wake-grpc", "sequencer", "watch-grpc", "relay-nats", "otel"] }
 pges-testing = { path = "../crates/pges-testing" }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid"] }
+testcontainers = "0.27"
 tokio = { version = "1.44", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1.41"
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
