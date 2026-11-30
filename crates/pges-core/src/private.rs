@@ -15,6 +15,19 @@ pub const fn category(name: &'static str) -> category::CategoryName {
     }
 }
 
+/// The media type behind [`content_type!`](crate::content_type!). It panics on an invalid one, which
+/// in the macro's `const` is a compile error: matching on [`event::ContentType::new`] there cannot compile,
+/// as the `Result` holds a type with a destructor.
+pub const fn content_type(media_type: &'static str) -> event::ContentType {
+    match event::validate_content_type(media_type.as_bytes()) {
+        Ok(()) => event::ContentType::borrowed(media_type),
+        #[allow(clippy::panic)]
+        Err(_) => panic!(
+            "invalid content type: it must be type/subtype with optional ; name=value parameters"
+        ),
+    }
+}
+
 /// A schema version the derive already checked is not 0 while expanding.
 pub const fn schema_version(version: u16) -> event::SchemaVersion {
     match event::SchemaVersion::new(version) {

@@ -7,6 +7,9 @@ pub mod json {
 
     use crate::event;
 
+    /// The media type this codec writes: [`event::ContentType::JSON`].
+    pub const CONTENT_TYPE: event::ContentType = event::ContentType::JSON;
+
     /// Turns the JSON of one schema version of an event into the JSON of the next version.
     ///
     /// An error makes decoding fail with [`event::CodecError::Decode`], naming the stored schema version.
