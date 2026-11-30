@@ -146,7 +146,7 @@ impl Typed {
         self
     }
 
-    /// Drops stream deletions instead of publishing them (the default).
+    /// Drops stream deletions instead of publishing them. By default they are published.
     pub fn drop_deletions(mut self) -> Self {
         self.deletions = Deletions::Drop;
         self
@@ -318,7 +318,9 @@ fn decode<E: event::Event>(
                 event,
             ),
         ))),
-        event::Decoded::Unknown { .. } if on_unknown == event::OnUnknown::Skip => Ok(None),
+        // A `Decoded` variant added later is treated like `Unknown`: skipped or failed, following
+        // `on_unknown`, never dropped silently.
+        _ if on_unknown == event::OnUnknown::Skip => Ok(None),
         event::Decoded::Unknown {
             type_name,
             schema_version,
@@ -327,7 +329,11 @@ fn decode<E: event::Event>(
             type_name,
             schema_version,
         })),
-        _ => Ok(None),
+        _ => Err(MapError::Decode(batch::DecodeError::UnknownEvent {
+            position: raw.position,
+            type_name: raw.type_name.to_string(),
+            schema_version: raw.schema_version,
+        })),
     }
 }
 

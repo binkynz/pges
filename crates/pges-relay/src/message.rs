@@ -16,6 +16,7 @@ pub enum Kind {
 
 /// One message to publish, following the [`wire`](crate::wire) contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OutboundMessage {
     /// What the message carries.
     pub kind: Kind,
@@ -33,4 +34,28 @@ pub struct OutboundMessage {
     pub headers: Vec<(&'static str, String)>,
     /// The encoded event; empty for [`Kind::Deleted`].
     pub payload: Bytes,
+}
+
+impl OutboundMessage {
+    /// A message with the given fields, for a custom [`Mapper`](crate::map::Mapper) or a sink's tests. The
+    /// caller follows the [`wire`](crate::wire) contract for `id` and `headers`.
+    pub fn new(
+        kind: Kind,
+        key: stream::StreamId,
+        id: String,
+        category: category::CategoryName,
+        position: position::Position,
+        headers: Vec<(&'static str, String)>,
+        payload: Bytes,
+    ) -> Self {
+        Self {
+            kind,
+            key,
+            id,
+            category,
+            position,
+            headers,
+            payload,
+        }
+    }
 }
