@@ -5,7 +5,7 @@
 //! window. [`ensure_stream`] checks that the destination stream exists and that its window is long enough;
 //! the relay does not create streams.
 
-use std::{collections::HashMap, future::Future, num::NonZeroUsize, time::Duration};
+use std::{collections::HashMap, fmt, future::Future, num::NonZeroUsize, time::Duration};
 
 use async_nats::{HeaderMap, jetstream};
 use futures_util::StreamExt as _;
@@ -85,6 +85,15 @@ impl sink::Sink for NatsSink {
     }
 }
 
+impl fmt::Debug for NatsSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NatsSink")
+            .field("subject", &self.run.subject)
+            .field("concurrency", &self.run.concurrency)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Why [`ensure_stream`] rejected a stream.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -151,6 +160,15 @@ struct Runner<P> {
 enum Subject {
     Prefix(String),
     Custom(Box<dyn Fn(&message::OutboundMessage) -> String + Send>),
+}
+
+impl fmt::Debug for Subject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Prefix(prefix) => f.debug_tuple("Prefix").field(prefix).finish(),
+            Self::Custom(_) => f.write_str("Custom"),
+        }
+    }
 }
 
 /// One message published and acknowledged.
@@ -475,6 +493,18 @@ mod tests {
 
         assert_eq!(runner.publisher.published.lock().unwrap().len(), 7);
         assert_eq!(*runner.publisher.max_in_flight.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn debug_shows_the_subject_rule() {
+        fn debug<T: fmt::Debug>(_: &T) {}
+        let _ = debug::<crate::relay::Relay<NatsSink, crate::map::Typed>>;
+
+        let prefix = format!("{:?}", Subject::Prefix("shop".into()));
+        let custom = format!("{:?}", Subject::Custom(Box::new(|_| String::new())));
+
+        assert_eq!(prefix, r#"Prefix("shop")"#);
+        assert_eq!(custom, "Custom");
     }
 
     #[test]
