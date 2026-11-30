@@ -180,12 +180,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "deranged"
-version = "0.5.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
-
-[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -656,12 +650,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "num-conv"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
-
-[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -731,9 +719,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pges"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6195ed130057ad1d6727b82b1f45bec2e527d1265245b5d0d825c01a2ebfc2d5"
+checksum = "423bf39e84bb8a8f91d7dbdcbbdcbf0c15548ab537a23a7c98fcdd425f43d24a"
 dependencies = [
  "pges-core",
  "pges-derive",
@@ -744,23 +732,22 @@ dependencies = [
 
 [[package]]
 name = "pges-core"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efb193bad0b25b60730980bdeacb1a888ca06f9229e5bee70765169dc1cbb1db"
+checksum = "2fb21b22dcbacc968e9a8c0e5fbaf3b442fd2a19e01e861f182b538cd7a52aaa"
 dependencies = [
  "prost",
  "serde",
  "serde_json",
  "thiserror",
- "time",
  "uuid",
 ]
 
 [[package]]
 name = "pges-derive"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "782ff60a970488aeeb9f2f739f23a8931ab1a183776250f3b012083abe12b1bd"
+checksum = "f28f631ede52aeb5b52bd9b65431e7bffaccadf7eb388c66bd4c5d564e26da0a"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -770,9 +757,9 @@ dependencies = [
 
 [[package]]
 name = "pges-postgres"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dae2485db56701668767e21efdfb8332dd9f6b51fc3b421489e95f9404e5ea81"
+checksum = "9fe373ea7ac1391bf21f8adb504f4581b358c261461f5a3d4a4cdbcae8a2273b"
 dependencies = [
  "futures-util",
  "pges-core",
@@ -788,9 +775,9 @@ dependencies = [
 
 [[package]]
 name = "pges-sequencer"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e607de157443bfffe049ebaa71d8e17592212cb515b40eca817cd875bdca2018"
+checksum = "dcac05375f159d511ce7101f237c66d8214a56dd0af44480e9872d03a885ad13"
 dependencies = [
  "futures-util",
  "pges-core",
@@ -804,16 +791,16 @@ dependencies = [
 
 [[package]]
 name = "pges-subscribe"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7974ad60b054240b144af9786f7ba7f461347033375c4ca420055690b94f2a4c"
+checksum = "90d904ad5b2f1cb1933299a76a5c6562cd1190d56ba726bfe80f6af9030482c0"
 dependencies = [
+ "bytes",
  "futures-util",
  "pges-core",
  "pges-postgres",
  "sqlx",
  "thiserror",
- "time",
  "tokio",
  "tracing",
  "uuid",
@@ -849,12 +836,6 @@ checksum = "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661"
 dependencies = [
  "zerovec",
 ]
-
-[[package]]
-name = "powerfmt"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
 name = "proc-macro-crate"
@@ -1332,25 +1313,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "time"
-version = "0.3.55"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
-dependencies = [
- "deranged",
- "num-conv",
- "powerfmt",
- "serde_core",
- "time-core",
-]
-
-[[package]]
-name = "time-core"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
-
-[[package]]
 name = "tinystr"
 version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1533,6 +1495,7 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom",
  "js-sys",
+ "serde_core",
  "sha1_smol",
  "wasm-bindgen",
 ]

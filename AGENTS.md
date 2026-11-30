@@ -316,8 +316,7 @@ Releasing (maintainers):
    environment; no token is stored. If it stops partway (an error, or crates.io's limit on new crates), re-run
    it on the same tag: it skips the crates already on crates.io.
 5. Pin the new release in `ci/upgrade/Cargo.toml` and `ci/upgrade/Cargo.lock` (adapting `ci/upgrade` to its
-   API), so the upgrade job starts from it. Until 0.2.0 is pinned, `ci/upgrade.sh` skips the job, and
-   fails it once the workspace is past 0.2.0.
+   API), so the upgrade job starts from it.
 
 ## Writing
 
