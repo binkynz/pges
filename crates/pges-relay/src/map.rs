@@ -122,7 +122,10 @@ impl Typed {
             };
 
             let mut data = Vec::new();
-            out.encode(&mut data).map_err(MapError::Encode)?;
+            out.encode(&mut data).map_err(|source| MapError::Encode {
+                position: raw.position,
+                source,
+            })?;
             Ok(Some(Mapped {
                 type_name: out.type_name(),
                 schema_version: out.schema_version(),
@@ -256,9 +259,15 @@ pub enum MapError {
     /// [`OnUnknown::Fail`](event::OnUnknown::Fail), or a codec or upcaster error.
     #[error("could not decode an event for its mapping")]
     Decode(#[source] batch::DecodeError),
-    /// The mapped value could not be encoded.
-    #[error("could not encode a mapped event")]
-    Encode(#[source] event::CodecError),
+    /// The value mapped from the event at `position` could not be encoded.
+    #[error("could not encode the event mapped from position {position}")]
+    Encode {
+        /// The position of the event that was mapped.
+        position: position::Position,
+        /// The codec's error.
+        #[source]
+        source: event::CodecError,
+    },
 }
 
 impl From<MapError> for handler::HandlerError {

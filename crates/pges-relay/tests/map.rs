@@ -516,6 +516,40 @@ fn undecodable_data_is_a_decode_error() {
     );
 }
 
+/// A public type JSON cannot encode: its map keys are not strings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, pges_derive::Event)]
+#[event(category = "public_orders")]
+enum Unencodable {
+    #[event(name = "public.order_keyed")]
+    Keyed {
+        by: std::collections::BTreeMap<Vec<u8>, u32>,
+    },
+}
+
+#[test]
+fn unencodable_mapped_event_names_its_position() {
+    let batch = batch::Batch::for_tests(
+        vec![placed(5, stream::StreamId::new_v7(), 1, br#"{"total":9}"#)],
+        event::OnUnknown::Fail,
+    );
+    let mut mapper = map::Typed::new().map::<OrderEvent, Unencodable>(|_| {
+        Some(Unencodable::Keyed {
+            by: [(vec![1], 1)].into(),
+        })
+    });
+
+    let error = mapper.messages(&batch).unwrap_err();
+
+    assert!(
+        matches!(&error, map::MapError::Encode { position, .. } if position.get() == 5),
+        "{error:?}"
+    );
+    assert!(matches!(
+        handler::HandlerError::from(error),
+        handler::HandlerError::Fatal(_)
+    ));
+}
+
 #[test]
 fn recorded_at_is_fixed_width_utc_with_milliseconds() {
     let cases = [
