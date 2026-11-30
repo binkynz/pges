@@ -143,8 +143,8 @@ from a streaming replica, waiting until the replica has caught up with the batch
 ## Relay
 
 A **relay** publishes a store's events to a message broker, Kafka or NATS JetStream, so services outside the
-database can follow them. It is a `run` subscription whose handler maps each batch to messages, publishes
-them and returns after the broker acknowledged every one. Delivery is at least once, per stream in order, and
+database can follow them. It is a `run` subscription whose handler maps each batch to messages (CloudEvents,
+so any consumer can read them), publishes them and returns after the broker acknowledged every one. Delivery is at least once, per stream in order, and
 a consumer that dedupes on the stream's version applies each event once. Write your tables and your events in
 one unit of work, and the relay carries the events out: the transactional outbox. [relay.md](relay.md) has the
 wire contract, the guarantees and the broker setup.
