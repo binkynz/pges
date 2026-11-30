@@ -36,6 +36,7 @@ tokio = { version = "1.44", default-features = false, features = ["rt", "time"],
 [dev-dependencies]
 anyhow = "1.0.105"
 pges-postgres = { path = "../pges-postgres" }
+pges-sequencer = { path = "../pges-sequencer", default-features = false }
 pges-testing = { path = "../pges-testing" }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid"] }
 tokio = { version = "1.44", features = ["macros", "rt-multi-thread", "sync", "time"] }

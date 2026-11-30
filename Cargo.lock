@@ -2147,6 +2147,7 @@ dependencies = [
  "pges-core",
  "pges-derive",
  "pges-postgres",
+ "pges-sequencer",
  "pges-subscribe",
  "pges-testing",
  "rdkafka",
