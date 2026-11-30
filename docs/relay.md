@@ -128,6 +128,8 @@ tables keeps a deleted mark for the stream rather than deleting its row.
 | With sink failures part-way through batches and the relay killed twice, a consumer with `Dedupe` applies every stream's events once and in order. | `crates/pges-relay/tests/crash.rs`, `relay_survives_kill_and_retry` |
 | Repeated messages are dropped by version, a deletion and an unknown type are read as such, and an older schema version is upcast. | `crates/pges-relay/tests/consume.rs`, `dedupe_drops_a_repeated_run`, `decode_reads_deletion`, `decode_reports_an_unknown_type`, `decode_upcasts_old_schema_version` |
 | After a deletion, `Dedupe` applies no version of the stream, also one it has not seen. | `crates/pges-relay/tests/consume.rs`, `dedupe_ignores_versions_after_deletion` |
+| Over random interleavings, batch cuts and sink failures, each stream reaches the sink without a gap, and a consumer with `Dedupe` applies each version once. | `crates/pges-relay/tests/property.rs`, `relay_publishes_each_stream_in_order_without_gaps` |
+| Over random at-least-once deliveries, `Dedupe` applies a gap-free prefix of each stream's versions and nothing after its deletion. | `crates/pges-relay/tests/property.rs`, `dedupe_applies_a_gap_free_prefix_and_nothing_after_deletion` |
 | A republished NATS batch is stored once within the duplicate window. | `crates/pges-relay/tests/nats.rs`, `nats_server_dedupes_republished_batch` |
 
 Exactly-once delivery into Kafka is future work (phase 2): Kafka transactions, with the subscription's
