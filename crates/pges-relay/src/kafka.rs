@@ -10,11 +10,21 @@
 //! The producer is idempotent and keeps librdkafka's gapless guarantee, so a failed message stops the
 //! producer instead of letting later messages through. librdkafka's own message timeout is the exception:
 //! a message that times out is skipped and later ones are still written. The sink turns that timeout off
-//! and bounds each batch with its own [`delivery_timeout`](KafkaSink::delivery_timeout) instead. When a
-//! batch fails or times out, the sink discards the producer, with whatever it still had queued, and
-//! creates a new one for the retry. Each producer writes a stream's messages in order without a gap, and a
-//! retry starts again from the checkpoint, so a consumer may see a run of versions repeated but never a
-//! version skipped.
+//! and bounds each batch with its own [`delivery_timeout`](KafkaSink::delivery_timeout) instead.
+//!
+//! When a batch fails or times out, the sink retires the producer before [`publish`](sink::Sink::publish)
+//! returns. It drops the messages not yet sent, waits up to the producer's `request.timeout.ms` for the
+//! requests in flight to be acknowledged or fail, and destroys it. A producer stopped by a fatal error is
+//! not waited for: the broker rejects its requests in flight, whose sequence numbers follow the failed
+//! message's. The next batch gets a new producer.
+//! Each producer writes a stream's messages in order without a gap, and a retry starts again from the
+//! checkpoint, so a consumer may see a run of versions repeated but never a version skipped.
+//!
+//! One window remains: a request the broker appends after the client gave up on it, because the wait ran
+//! out or the connection broke with the request on the wire. Its messages can land after the retry's, so
+//! an older version can follow a newer one. Consumers dedupe on the version, which drops it. With
+//! [`tombstones`](KafkaSink::tombstones) on a compacted topic, such a late message can follow the tombstone
+//! and bring a deleted stream back; that use needs Kafka transactions, which are planned.
 
 use std::time::Duration;
 
@@ -22,7 +32,7 @@ use rdkafka::{
     ClientConfig,
     error::{KafkaError, RDKafkaErrorCode},
     message::{Header, OwnedHeaders},
-    producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer as _},
+    producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer as _, PurgeConfig},
 };
 
 use pges_core::interval;
@@ -67,15 +77,19 @@ const TRANSACTIONAL_ID: &str = "transactional.id";
 /// marks experimental: it stops the producer when a message fails, so no later message is written. Delivery
 /// is at least once. Exactly-once delivery into Kafka is planned, through Kafka transactions.
 ///
+/// [`publish`](sink::Sink::publish) needs a Tokio runtime with the time driver enabled, and panics outside
+/// one.
+///
 /// # Errors
 ///
 /// [`publish`](sink::Sink::publish) fails with the worst error of the batch; messages after a message that
-/// could not be queued are not sent. After a delivery failure or a timeout, the sink replaces its producer
-/// with a new one built from the same configuration.
+/// could not be queued are not sent. After a delivery failure or a timeout, the sink retires its producer
+/// (see [the module docs](self)) and builds a new one from the same configuration for the next batch.
 ///
 /// - [`sink::SinkError::Transient`]: the batch took longer than the delivery timeout, a broker could not
 ///   be reached, a partition had no leader, the producer hit a fatal error (librdkafka's idempotence or
-///   gapless guarantee), or the broker returned another retriable error.
+///   gapless guarantee), a new producer could not be created, or the broker returned another retriable
+///   error.
 /// - [`sink::SinkError::Fatal`]: the topic does not exist (with topic auto-creation off) or its name is
 ///   invalid, a message is larger than the producer or the broker accepts, or the client is not
 ///   authenticated or not authorized. A batch with both returns a fatal error.
@@ -124,21 +138,19 @@ impl KafkaSink {
 
     /// Sends stream deletions as tombstones, with a null value, so a compacted topic drops the stream's
     /// messages. By default a deletion is a message with an empty value.
+    ///
+    /// After a failed batch, a message the broker appends late can follow the tombstone and bring the
+    /// stream back in a compacted topic (see [the module docs](self)).
     pub fn tombstones(mut self) -> Self {
         self.deletions = Deletions::Tombstone;
         self
     }
 
     /// Fails a batch that is not fully acknowledged within `timeout` ([`DEFAULT_DELIVERY_TIMEOUT`] by
-    /// default), and replaces the producer.
+    /// default), and retires the producer.
     pub fn delivery_timeout(mut self, timeout: interval::Interval) -> Self {
         self.delivery_timeout = timeout;
         self
-    }
-
-    /// The current producer. The sink replaces it after a failed batch, so do not keep it.
-    pub fn producer(&self) -> &FutureProducer {
-        &self.producer.current
     }
 }
 
@@ -149,7 +161,11 @@ impl sink::Sink for KafkaSink {
     ) -> Result<(), sink::SinkError> {
         // Topics first: the closure need not be `Sync` when only the producer is held across awaits.
         let topics: Vec<_> = messages.iter().map(|m| self.topic.of(m)).collect();
-        let send = send(&self.producer.current, self.deletions, messages, &topics);
+        let producer = self
+            .producer
+            .current()
+            .map_err(|error| sink::SinkError::Transient(Box::new(error)))?;
+        let send = send(producer, self.deletions, messages, &topics);
         let sent = tokio::time::timeout(self.delivery_timeout.get(), send).await;
 
         let failure = match sent {
@@ -161,7 +177,7 @@ impl sink::Sink for KafkaSink {
             },
         };
         if failure.replace == Replace::Producer || self.producer.is_fatal() {
-            self.producer.replace();
+            self.producer.retire().await;
         }
 
         Err(failure.error)
@@ -210,7 +226,7 @@ async fn send(
         }
     }
 
-    let delivered = acknowledged(queued).await;
+    let delivered = acknowledged(producer, queued).await;
 
     match (delivered, not_queued) {
         (Ok(()), None) => Ok(()),
@@ -250,7 +266,7 @@ async fn queue(
             Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), _))
                 if !queued.is_empty() =>
             {
-                acknowledged(std::mem::take(queued))
+                acknowledged(producer, std::mem::take(queued))
                     .await
                     .map_err(Queue::Failed)?;
             }
@@ -263,34 +279,75 @@ async fn queue(
 #[error("the batch was not acknowledged within {0:?}")]
 struct TimedOut(Duration);
 
-/// The current producer and the configuration to build its replacement from.
+/// librdkafka's default `request.timeout.ms`: how long a retired producer waits for its requests in flight
+/// when the configuration does not set it.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The producer, created when a batch needs one, and the configuration to create it from.
 struct Producer {
     config: ClientConfig,
-    current: FutureProducer,
+    current: Option<FutureProducer>,
 }
 
 impl Producer {
+    /// Creates the first producer, so a configuration librdkafka rejects fails at once.
     fn new(config: ClientConfig) -> Result<Self, ConfigError> {
         let current = config.create().map_err(ConfigError::Producer)?;
 
-        Ok(Self { config, current })
+        Ok(Self {
+            config,
+            current: Some(current),
+        })
+    }
+
+    fn current(&mut self) -> Result<&FutureProducer, NotCreated> {
+        match &mut self.current {
+            Some(current) => Ok(current),
+            empty => Ok(empty.insert(self.config.create().map_err(NotCreated)?)),
+        }
     }
 
     fn is_fatal(&self) -> bool {
-        self.current.client().fatal_error().is_some()
+        self.current
+            .as_ref()
+            .is_some_and(|current| current.client().fatal_error().is_some())
     }
 
-    /// Swaps in a new producer. The old one is dropped on a blocking thread: dropping purges its queue and
-    /// waits for its threads. If a new one cannot be created, the old one stays and the next failure tries
-    /// again.
-    fn replace(&mut self) {
-        let Ok(new) = self.config.create::<FutureProducer>() else {
+    /// Drops the messages not yet sent, waits for the requests in flight, and destroys the producer, so it
+    /// writes nothing after the next producer starts. Purging and flushing block, hence the blocking thread.
+    async fn retire(&mut self) {
+        let Some(old) = self.current.take() else {
             return;
         };
-        let old = std::mem::replace(&mut self.current, new);
-        drop(tokio::task::spawn_blocking(move || drop(old)));
+        let wait = self.request_timeout();
+
+        let retired = tokio::task::spawn_blocking(move || {
+            if old.client().fatal_error().is_some() {
+                // A fatal producer sends nothing more and may never resolve its requests in flight; the
+                // broker rejects them, as their sequence numbers follow the failed message's.
+                old.purge(PurgeConfig::default().queue().inflight());
+            } else {
+                old.purge(PurgeConfig::default().queue());
+                // A flush that runs out leaves requests the broker may still append: the documented window.
+                let _ = old.flush(wait);
+            }
+            drop(old);
+        });
+        // Only a panic inside librdkafka's drop fails the task; the producer is gone either way.
+        let _ = retired.await;
+    }
+
+    fn request_timeout(&self) -> Duration {
+        self.config
+            .get("request.timeout.ms")
+            .and_then(|millis| millis.trim().parse().ok())
+            .map_or(DEFAULT_REQUEST_TIMEOUT, Duration::from_millis)
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("could not create a new Kafka producer")]
+struct NotCreated(#[source] KafkaError);
 
 enum Topic {
     Prefix(String),
@@ -335,10 +392,17 @@ enum Queue {
     Failed(Failure),
 }
 
-/// Waits for every delivery; the worst error, if any failed.
-async fn acknowledged(queued: Vec<DeliveryFuture>) -> Result<(), Failure> {
+/// Waits for every delivery, or until the producer turns fatal after one failed; the worst error, if any.
+async fn acknowledged(
+    producer: &FutureProducer,
+    queued: Vec<DeliveryFuture>,
+) -> Result<(), Failure> {
     let mut error: Option<sink::SinkError> = None;
     for delivery in queued {
+        // A fatal producer may never resolve the rest: the batch has failed, so stop waiting.
+        if error.is_some() && producer.client().fatal_error().is_some() {
+            break;
+        }
         let failed = match delivery.await {
             Ok(Ok(_)) => continue,
             Ok(Err((failed, _))) => classify(failed),

@@ -114,6 +114,11 @@ direction. `pges_testing::toxiproxy::ToxicProxy` runs [Toxiproxy](https://github
 latency, resets, cuts after N bytes and bandwidth limits. It needs Docker on Linux, whatever the test backend.
 `PGES_TEST_CPUSET` pins its container to given CPUs. Each crate's `tests/toxic.rs` uses it.
 
+**Brokers.** pges-relay's `tests/nats.rs` and `tests/kafka.rs` (features `nats`, `kafka`) start reused
+containers, `pges-test-nats` and `pges-test-redpanda`; `PGES_TEST_CPUSET` pins them too. Redpanda listens on
+the fixed host port 39092, as it must advertise its address before it starts, so the Kafka tests fail when
+another process holds that port.
+
 ## Mutation testing
 
 `cargo-mutants` runs by hand, never in CI. Run it on code whose tests need no database, with those tests:

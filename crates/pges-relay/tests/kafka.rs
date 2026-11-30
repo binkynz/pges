@@ -1,6 +1,6 @@
 //! The Kafka sink against a real broker (Redpanda) and librdkafka's mock cluster: keys, partitions and order,
-//! headers, deletions and tombstones, error classes, a full producer queue, and recreating a producer after
-//! a fatal error.
+//! headers, deletions and tombstones, error classes, a full producer queue, and what reaches the broker when
+//! a batch fails or times out and is retried.
 
 #![cfg(feature = "kafka")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -14,8 +14,10 @@ use rdkafka::{
     admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
     client::DefaultClientContext,
     consumer::{BaseConsumer, Consumer as _},
+    error::{KafkaError, RDKafkaErrorCode},
     message::{BorrowedMessage, Headers as _},
-    producer::Producer as _,
+    mocking::MockCluster,
+    producer::DefaultProducerContext,
     types::{RDKafkaApiKey, RDKafkaRespErr},
 };
 use testcontainers::{
@@ -110,11 +112,19 @@ struct TestTopic {
 
 impl TestTopic {
     async fn new() -> Result<Self> {
+        Self::with_config(&[]).await
+    }
+
+    /// A topic with the given topic settings.
+    async fn with_config(settings: &[(&str, &str)]) -> Result<Self> {
         let servers = broker().await?;
         let prefix = format!("t{}", Uuid::now_v7().simple());
         let name = format!("{prefix}.{JOBS}");
         let admin: AdminClient<DefaultClientContext> = producer_config(servers).create()?;
-        let topic = NewTopic::new(&name, PARTITIONS, TopicReplication::Fixed(1));
+        let mut topic = NewTopic::new(&name, PARTITIONS, TopicReplication::Fixed(1));
+        for (key, value) in settings {
+            topic = topic.set(key, value);
+        }
         for result in admin.create_topics([&topic], &AdminOptions::new()).await? {
             result.map_err(|(topic, code)| anyhow::anyhow!("creating {topic}: {code}"))?;
         }
@@ -448,27 +458,170 @@ async fn kafka_unreachable_broker_times_out_transient() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn kafka_fatal_producer_is_recreated() -> Result<()> {
-    let (_, sent) = interleaved(2, 3);
-    let mut config = ClientConfig::new();
-    config.set("test.mock.num.brokers", "1");
-    let mut sink = kafka::KafkaSink::new(config, "mock")?;
-    {
-        let mock = sink.producer().client().mock_cluster().unwrap();
-        mock.create_topic("mock.jobs", PARTITIONS, 1)?;
-        // Head-of-line: librdkafka cannot recover without risking a gap, so it raises a fatal error.
-        mock.request_errors(
-            RDKafkaApiKey::Produce,
-            &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_OUT_OF_ORDER_SEQUENCE_NUMBER],
-        );
+/// librdkafka's mock cluster: one broker and a one-partition `mock.jobs` topic. It outlives the sink's
+/// producers, so a test reads what every producer wrote.
+struct Mock {
+    cluster: MockCluster<'static, DefaultProducerContext>,
+}
+
+impl Mock {
+    const TOPIC: &str = "mock.jobs";
+    const BROKER: i32 = 1;
+
+    fn new() -> Result<Self> {
+        let cluster = MockCluster::new(1)?;
+        cluster.create_topic(Self::TOPIC, 1, 1)?;
+
+        Ok(Self { cluster })
     }
 
-    let error = sink.publish(&sent).await.unwrap_err();
+    /// A sink sending one message per request and one request at a time, so an injected error hits a known
+    /// message.
+    fn sink(&self) -> Result<kafka::KafkaSink> {
+        let mut config = producer_config(&self.cluster.bootstrap_servers());
+        config
+            .set("linger.ms", "0")
+            .set("batch.num.messages", "1")
+            .set("max.in.flight", "1");
 
-    assert!(matches!(error, sink::SinkError::Transient(_)), "{error:?}");
-    assert!(sink.producer().client().fatal_error().is_none());
+        Ok(kafka::KafkaSink::new(config, "mock")?)
+    }
+
+    /// Fails the Produce requests in turn with `errors`; `NO_ERROR` lets one through.
+    fn fail_produce(&self, errors: &[RDKafkaRespErr]) {
+        self.cluster.request_errors(RDKafkaApiKey::Produce, errors);
+    }
+
+    /// The `pges-version` of every stored message, in log order: whatever arrives until the topic is quiet.
+    fn versions(&self) -> Result<Vec<u64>> {
+        let consumer: BaseConsumer = producer_config(&self.cluster.bootstrap_servers())
+            .set("group.id", format!("g{}", Uuid::now_v7().simple()))
+            .set("enable.auto.commit", "false")
+            .create()?;
+        let mut assignment = TopicPartitionList::new();
+        assignment.add_partition_offset(Self::TOPIC, 0, Offset::Beginning)?;
+        consumer.assign(&assignment)?;
+
+        let mut versions = Vec::new();
+        while let Some(message) = consumer.poll(QUIET) {
+            versions.push(Stored::from(&message?).header("pges-version").parse()?);
+        }
+
+        Ok(versions)
+    }
+}
+
+/// How long [`Mock::versions`] waits for one more message before taking the topic as fully read.
+const QUIET: Duration = Duration::from_secs(2);
+
+/// Whether `versions` is a run of a stream from version 1 with no version skipped: 1, 2, .., k.
+fn is_run_from_one(versions: &[u64]) -> bool {
+    versions
+        .iter()
+        .zip(1..)
+        .all(|(version, expected)| *version == expected)
+}
+
+fn source_code(error: &sink::SinkError) -> Option<RDKafkaErrorCode> {
+    std::error::Error::source(error)
+        .and_then(|source| source.downcast_ref::<KafkaError>())
+        .and_then(KafkaError::rdkafka_error_code)
+}
+
+/// After the failed attempt, the topic holds v1..vk with k < 6; the retry appends a full run.
+fn assert_prefix_then_retry(after_failure: &[u64], after_retry: &[u64]) {
+    assert!(
+        is_run_from_one(after_failure) && after_failure.len() < 6,
+        "{after_failure:?}"
+    );
+    let (first, retried) = after_retry.split_at(after_failure.len());
+    assert_eq!(first, after_failure);
+    assert_eq!(retried, [1, 2, 3, 4, 5, 6], "{after_retry:?}");
+}
+
+#[tokio::test]
+async fn kafka_fatal_producer_is_recreated() -> Result<()> {
+    let mock = Mock::new()?;
+    let (_, sent) = interleaved(1, 6);
+    let mut sink = mock.sink()?;
+    // The second request, head-of-line in flight: librdkafka cannot recover without risking a gap, so it
+    // raises a fatal error and stops the producer.
+    mock.fail_produce(&[
+        RDKafkaRespErr::RD_KAFKA_RESP_ERR_NO_ERROR,
+        RDKafkaRespErr::RD_KAFKA_RESP_ERR_OUT_OF_ORDER_SEQUENCE_NUMBER,
+    ]);
+
+    let failed = sink.publish(&sent).await.unwrap_err();
     sink.publish(&sent).await?;
+
+    assert!(
+        matches!(failed, sink::SinkError::Transient(_)),
+        "{failed:?}"
+    );
+    assert_eq!(
+        source_code(&failed),
+        Some(RDKafkaErrorCode::OutOfOrderSequenceNumber)
+    );
+    // The mock checks sequence numbers only for transactional producers, so what the failed attempt left
+    // is not checked here; kafka_broker_error_mid_batch_leaves_a_prefix checks it on a real broker.
+    let versions = mock.versions()?;
+    assert!(versions.ends_with(&[1, 2, 3, 4, 5, 6]), "{versions:?}");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn kafka_broker_error_mid_batch_leaves_a_prefix() -> Result<()> {
+    let topic = TestTopic::with_config(&[("max.message.bytes", "1024")]).await?;
+    let (ids, mut sent) = interleaved(1, 6);
+    // Under the producer's limit, over the topic's: the broker refuses v2's request.
+    sent[1].payload = Bytes::from(vec![b'x'; 4096]);
+    let mut config = producer_config(topic.servers);
+    config
+        .set("linger.ms", "0")
+        .set("batch.num.messages", "1")
+        .set("max.in.flight", "1");
+    let mut sink = kafka::KafkaSink::new(config, topic.prefix.clone())?;
+
+    let failed = sink.publish(&sent).await.unwrap_err();
+
+    assert!(matches!(failed, sink::SinkError::Fatal(_)), "{failed:?}");
+    assert_eq!(
+        source_code(&failed),
+        Some(RDKafkaErrorCode::MessageSizeTooLarge)
+    );
+    let stored = topic.read(1)?;
+    assert_eq!(versions(&of_stream(&stored, ids[0])), [1]);
+
+    topic.delete().await
+}
+
+#[tokio::test]
+async fn kafka_timed_out_batch_lands_nothing_after_the_retry() -> Result<()> {
+    let mock = Mock::new()?;
+    let mut sink = mock.sink()?.delivery_timeout(pges_core::interval!(2 s));
+    // A warm producer, so the timed-out batch has a request in flight rather than a connection pending.
+    let (warm, warm_up) = interleaved(1, 1);
+    sink.publish(&warm_up).await?;
+    let (_, sent) = interleaved(1, 6);
+    mock.cluster
+        .broker_round_trip_time(Mock::BROKER, Duration::from_secs(4))?;
+
+    let failed = sink.publish(&sent).await.unwrap_err();
+    mock.cluster
+        .broker_round_trip_time(Mock::BROKER, Duration::ZERO)?;
+    sink.publish(&sent).await?;
+
+    assert!(
+        matches!(failed, sink::SinkError::Transient(_)),
+        "{failed:?}"
+    );
+    let versions = mock.versions()?;
+    let (warmed, versions) = versions.split_at(1);
+    assert_eq!(warmed, [1], "{warm:?}");
+    let retry_starts = versions.len() - 6;
+    assert!(retry_starts > 0, "nothing was in flight: {versions:?}");
+    assert_prefix_then_retry(&versions[..retry_starts], versions);
 
     Ok(())
 }
