@@ -11,7 +11,12 @@
 //!   `pgesschemaversion`.
 //! - Every message has the extension `pgesposition`, the event's position in the store's log.
 //! - An event whose commit has them has `pgescorrelation`, `pgescausation`, and the [distributed tracing]
-//!   extension's `traceparent` and `tracestate`.
+//!   extension's `traceparent` and `tracestate`. A trace value that is empty or holds a control character is
+//!   left out, so every message decodes.
+//!
+//! Besides the attributes, an event with a trace carries it as the plain W3C `traceparent` and `tracestate`
+//! headers, unencoded, when they are visible ASCII and spaces: tracing instrumentations of Kafka and NATS read
+//! those. On NATS the `Nats-Msg-Id` is [`nats_msg_id`].
 //!
 //! A custom mapper adds extension attributes of its own ([`Extension`]); their names are checked by
 //! [`ExtensionName`], which keeps them clear of the relay's.
@@ -327,18 +332,22 @@ impl Extension {
 /// cannot.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the value of extension {name} holds a control character or a Unicode noncharacter")]
+#[non_exhaustive]
 pub struct ExtensionValueError {
     /// The extension the value was for.
     pub name: ExtensionName,
 }
 
-/// A message id, the `id` attribute: unique per `source` and destination, and the same for every copy of a
-/// message, so a broker or consumer that dedupes on ids drops a republished copy.
+/// A message id, the `id` attribute: unique per `source` and destination category, and the same for every copy
+/// of a message, so a broker or consumer that dedupes on ids drops a republished copy.
 ///
 /// It is `{destination}:{stream_id}:{version}` for an event and `{destination}:{stream_id}:deleted:{position}`
 /// for a deletion, where the destination is the category a message is published under (the mapped type's in
-/// typed mode). Two relays that publish the same event to different destinations, a raw one and a typed one
-/// say, so give it different ids, and one JetStream stream capturing both keeps both.
+/// typed mode). Two relays that publish the same event under different categories, a raw one and a typed one
+/// say, so give it different ids. Two relays that publish under one category to different topics or subjects
+/// give it the same id: a consumer of both dedupes per topic or subject. On NATS the `Nats-Msg-Id` is
+/// `{subject}|{id}` ([`nats_msg_id`]), so one JetStream stream capturing several routes keeps each route's
+/// copy.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MessageId(String);
 
@@ -467,6 +476,93 @@ pub(crate) fn percent_decode(value: &str) -> Option<Cow<'_, str>> {
     }
 
     String::from_utf8(decoded).ok().map(Cow::Owned)
+}
+
+/// The `Nats-Msg-Id` of the message `id` published to `subject`: `{subject}|{id}`. A republished copy goes to
+/// the same subject with the same id, so JetStream drops it; two routes of one event never share it. A subject
+/// is visible ASCII, possibly with `|`, but an id has no `|`, so the last `|` splits the two.
+pub fn nats_msg_id(subject: &str, id: &MessageId) -> String {
+    format!("{subject}|{id}")
+}
+
+/// An event's `type` attribute: a type name an application event can have. Not empty, not starting with `$`
+/// (the store's system types, such as [`STREAM_DELETED_TYPE`], which a consumer reads as a deletion), and a
+/// CloudEvents `String` (no control characters, no Unicode noncharacters).
+///
+/// The relay's mappers take it from the stored event or the mapped type, which the store already checks; a
+/// custom mapper that builds a [`Body::Event`](crate::message::Body::Event) itself parses one with
+/// [`TypeName::parse`].
+///
+/// ```
+/// use pges_relay::wire;
+///
+/// assert_eq!(wire::TypeName::parse("order.placed")?.as_str(), "order.placed");
+/// assert_eq!(wire::TypeName::parse("$stream-deleted"), Err(wire::TypeNameError::Reserved));
+/// # Ok::<(), wire::TypeNameError>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TypeName(Cow<'static, str>);
+
+impl TypeName {
+    /// Validates a type name.
+    pub fn parse(name: impl Into<Cow<'static, str>>) -> Result<Self, TypeNameError> {
+        let name = name.into();
+        if name.is_empty() {
+            return Err(TypeNameError::Empty);
+        }
+        if event::is_system_type(&name) {
+            return Err(TypeNameError::Reserved);
+        }
+        if !is_valid_string(&name) {
+            return Err(TypeNameError::InvalidCharacter);
+        }
+
+        Ok(Self(name))
+    }
+
+    /// The type name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// A type name the store or an event type already checked: an application type name, not empty and not
+    /// a system name.
+    pub(crate) fn trusted(name: impl Into<Cow<'static, str>>) -> Self {
+        Self(name.into())
+    }
+}
+
+impl fmt::Display for TypeName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for TypeName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Why a string is not a [`TypeName`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum TypeNameError {
+    /// The name is empty.
+    #[error("a type name cannot be empty")]
+    Empty,
+    /// The name starts with `$`, the store's system types.
+    #[error("a type name starting with $ is a system type")]
+    Reserved,
+    /// The name holds a control character or a Unicode noncharacter.
+    #[error("a type name holds a control character or a Unicode noncharacter")]
+    InvalidCharacter,
+}
+
+/// Whether `value` can be sent as a plain header on every binding: non-empty, visible ASCII and spaces. The
+/// plain `traceparent` and `tracestate` headers are sent only when they are.
+pub(crate) fn is_plain_header_value(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
 }
 
 /// Whether `value` is a CloudEvents `String`: no control characters and no Unicode noncharacters.

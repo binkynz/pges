@@ -120,11 +120,12 @@ async fn nats_publishes_cloudevents_with_msg_id() -> Result<()> {
     assert_eq!(stored.len(), sent.len());
     for message in &sent {
         let id = message.id();
+        let subject = format!("{}.jobs", target.prefix);
         let copy = stored
             .iter()
-            .find(|m| header(m, "Nats-Msg-Id") == id.as_str())
+            .find(|m| header(m, "Nats-Msg-Id") == format!("{subject}|{id}"))
             .unwrap_or_else(|| panic!("{id} not stored"));
-        assert_eq!(copy.subject.as_str(), format!("{}.jobs", target.prefix));
+        assert_eq!(copy.subject.as_str(), subject);
         assert_eq!(header(copy, "ce-id"), id.as_str());
         assert_eq!(header(copy, "ce-specversion"), "1.0");
         assert_eq!(copy.payload, message.payload());
@@ -162,9 +163,7 @@ async fn nats_percent_encodes_values_and_carries_extensions() -> Result<()> {
     );
     let mut message = message::OutboundMessage::stored(&raw, event::ContentType::JSON);
     let region = pges_relay::extension_name!("region");
-    message
-        .extensions
-        .push(wire::Extension::new(region, "S\u{e3}o Paulo").unwrap());
+    message.add_extension(wire::Extension::new(region, "S\u{e3}o Paulo").unwrap());
     let mut sink = nats::NatsSink::new(target.js.clone(), target.prefix.clone());
 
     sink.publish(std::slice::from_ref(&message)).await?;
@@ -292,7 +291,7 @@ async fn nats_publishes_deletion_with_id_and_empty_payload() -> Result<()> {
     let deleted = &stored[1];
     assert_eq!(
         header(deleted, "Nats-Msg-Id"),
-        format!("jobs:{a}:deleted:2")
+        format!("{}.jobs|jobs:{a}:deleted:2", target.prefix)
     );
     assert_eq!(header(deleted, "ce-id"), format!("jobs:{a}:deleted:2"));
     assert_eq!(header(deleted, "ce-type"), "$stream-deleted");
@@ -405,6 +404,83 @@ async fn ensure_stream_rejects_uncaptured_subjects() -> Result<()> {
     );
     let error = custom.ensure_stream(&target.name, short).await.unwrap_err();
     assert!(matches!(error, nats::EnsureError::CustomRoute), "{error:?}");
+
+    target.delete().await
+}
+
+/// Two relays publishing the same events under one category to two prefixes, both captured by one JetStream
+/// stream: the CloudEvents ids are equal, but the `Nats-Msg-Id`s carry the subject, so the server keeps each
+/// route's messages and still drops each route's republished copies.
+#[tokio::test]
+async fn nats_keeps_one_event_relayed_to_two_prefixes() -> Result<()> {
+    let target = common::nats::TestStream::new(WINDOW).await?;
+    let (_, _, sent) = two_streams();
+    let first = nats::SubjectPrefix::parse(format!("{}.first", target.prefix))?;
+    let second = nats::SubjectPrefix::parse(format!("{}.second", target.prefix))?;
+    let mut sinks = [
+        nats::NatsSink::new(target.js.clone(), first.clone()),
+        nats::NatsSink::new(target.js.clone(), second.clone()),
+    ];
+
+    for _ in 0..2 {
+        for sink in &mut sinks {
+            sink.publish(&sent).await?;
+        }
+    }
+
+    let stored = target.messages().await?;
+    assert_eq!(stored.len(), 2 * sent.len());
+    for prefix in [&first, &second] {
+        let subject = prefix.subject(JOBS);
+        let ids: Vec<&str> = stored
+            .iter()
+            .filter(|m| m.subject.as_str() == subject.as_str())
+            .map(|m| header(m, "ce-id"))
+            .collect();
+        let expected: Vec<String> = sent.iter().map(|m| m.id().to_string()).collect();
+        assert_eq!(ids, expected, "{subject}");
+    }
+
+    target.delete().await
+}
+
+/// The commit's trace goes as the CloudEvents attributes and as the plain W3C headers, unencoded.
+#[tokio::test]
+async fn nats_sends_plain_trace_headers() -> Result<()> {
+    let target = common::nats::TestStream::new(WINDOW).await?;
+    let mut trace =
+        metadata::TraceContext::new("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01");
+    trace.tracestate = Some("rojo=00f067aa0ba902b7, congo=t61rcWkgMzE".into());
+    let mut meta = metadata::Metadata::default();
+    meta.trace = Some(trace.clone());
+    let raw = batch::RawEvent::for_tests(
+        position::Position::new(1).unwrap(),
+        stream::StreamId::new_v7(),
+        JOBS,
+        category::CategoryId::new(1),
+        version::Version::new(1).unwrap(),
+        commit::CommitId::generate(),
+        meta,
+        "job.noted",
+        event::SchemaVersion::new(1).unwrap(),
+        Bytes::from_static(br#"{"n":1}"#),
+    );
+    let message = message::OutboundMessage::stored(&raw, event::ContentType::JSON);
+    let mut sink = nats::NatsSink::new(target.js.clone(), target.prefix.clone());
+
+    sink.publish(std::slice::from_ref(&message)).await?;
+
+    let stored = target.messages().await?;
+    assert_eq!(header(&stored[0], "traceparent"), trace.traceparent);
+    assert_eq!(
+        header(&stored[0], "tracestate"),
+        "rojo=00f067aa0ba902b7, congo=t61rcWkgMzE"
+    );
+    assert_eq!(
+        header(&stored[0], "ce-tracestate"),
+        "rojo=00f067aa0ba902b7,%20congo=t61rcWkgMzE"
+    );
+    assert_eq!(decode::<JobEvent>(&stored[0]).trace, Some(trace));
 
     target.delete().await
 }

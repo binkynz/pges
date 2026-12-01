@@ -505,8 +505,7 @@ async fn kafka_carries_extensions_and_ids_per_destination() -> Result<()> {
     let batch = batch::Batch::for_tests(vec![record(1, a, 1)], event::OnUnknown::Fail);
     let mut raw = map::Raw::new().messages(&batch)?.remove(0);
     let region = pges_relay::extension_name!("region");
-    raw.extensions
-        .push(pges_relay::wire::Extension::new(region, "S\u{e3}o Paulo")?);
+    raw.add_extension(pges_relay::wire::Extension::new(region, "S\u{e3}o Paulo")?);
     let typed = map::Typed::new()
         .map::<JobEvent, PublicJob>(|e| {
             let JobEvent::Noted { n } = e.event;
@@ -768,4 +767,48 @@ async fn kafka_publish_dropped_mid_retirement_makes_the_next_one_wait() -> Resul
     assert_prefix_then_retry(&versions[..retry_starts], versions);
 
     Ok(())
+}
+
+/// The commit's trace goes as the CloudEvents attributes and as the plain W3C headers.
+#[tokio::test]
+async fn kafka_sends_plain_trace_headers() -> Result<()> {
+    let topic = TestTopic::new().await?;
+    let a = stream::StreamId::new_v7();
+    let mut trace = pges_core::metadata::TraceContext::new(
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+    );
+    trace.tracestate = Some("rojo=00f067aa0ba902b7, congo=t61rcWkgMzE".into());
+    let mut meta = metadata::Metadata::default();
+    meta.trace = Some(trace.clone());
+    let raw = batch::RawEvent::for_tests(
+        position::Position::new(1).unwrap(),
+        a,
+        JOBS,
+        category::CategoryId::new(1),
+        version::Version::new(1).unwrap(),
+        commit::CommitId::generate(),
+        meta,
+        "job.noted",
+        event::SchemaVersion::new(1).unwrap(),
+        Bytes::from_static(br#"{"n":1}"#),
+    );
+    let message = message::OutboundMessage::stored(&raw, pges_core::event::ContentType::JSON);
+    let mut sink = topic.sink()?;
+
+    sink.publish(std::slice::from_ref(&message)).await?;
+
+    let stored = topic.read(1)?;
+    for name in ["traceparent", "ce_traceparent"] {
+        assert_eq!(stored[0].header(name), trace.traceparent, "{name}");
+    }
+    for name in ["tracestate", "ce_tracestate"] {
+        assert_eq!(
+            stored[0].header(name),
+            "rojo=00f067aa0ba902b7, congo=t61rcWkgMzE",
+            "{name}"
+        );
+    }
+    assert_eq!(stored[0].decode::<JobEvent>().trace, Some(trace));
+
+    topic.delete().await
 }

@@ -214,7 +214,7 @@ fn raw_forwards_bytes_and_attributes() {
         message::Body::Event {
             version: version::Version::new(3).unwrap(),
             commit_id,
-            type_name: "order.placed".into(),
+            type_name: wire::TypeName::parse("order.placed").unwrap(),
             schema_version: event::SchemaVersion::new(2).unwrap(),
             content_type: event::ContentType::JSON,
             payload: Bytes::from_static(br#"{"total":9}"#),
@@ -265,6 +265,7 @@ fn raw_forwards_bytes_and_attributes() {
             };
             (header, value.clone())
         })
+        .chain(plain_trace(traceparent))
         .collect();
     assert_eq!(kafka, expected_kafka);
 
@@ -283,8 +284,89 @@ fn raw_forwards_bytes_and_attributes() {
             };
             (format!("ce-{name}"), value)
         })
+        .chain(plain_trace(traceparent))
         .collect();
     assert_eq!(nats, expected_nats);
+}
+
+/// The plain W3C trace headers after the attributes, unencoded on both bindings.
+fn plain_trace(traceparent: &str) -> [(String, String); 2] {
+    [
+        ("traceparent".into(), traceparent.into()),
+        (
+            "tracestate".into(),
+            "rojo=00f067aa0ba902b7, congo=t61rcWkgMzE".into(),
+        ),
+    ]
+}
+
+fn with_trace(trace: metadata::TraceContext) -> message::OutboundMessage {
+    let mut meta = metadata::Metadata::default();
+    meta.trace = Some(trace);
+    let record = Raw {
+        position: 1,
+        stream: stream::StreamId::new_v7(),
+        category: ORDERS,
+        version: 1,
+        type_name: "order.placed",
+        schema_version: 1,
+        data: b"{}",
+    }
+    .event_with(commit::CommitId::generate(), meta);
+    let batch = batch::Batch::for_tests(vec![record], event::OnUnknown::Fail);
+
+    map::Raw::new().messages(&batch).unwrap().remove(0)
+}
+
+fn names(headers: &[(Cow<'_, str>, Cow<'_, str>)]) -> Vec<String> {
+    headers.iter().map(|(name, _)| name.to_string()).collect()
+}
+
+/// A trace the wire cannot carry is left out: an empty or control-character `traceparent` drops the whole
+/// trace, a bad `tracestate` only itself, and the plain headers also need visible ASCII.
+#[test]
+fn invalid_trace_values_are_left_out() {
+    let valid = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    let trace = |parent: &str, state: Option<&str>| {
+        let mut trace = metadata::TraceContext::new(parent);
+        trace.tracestate = state.map(str::to_owned);
+        trace
+    };
+    let trace_names = |message: &message::OutboundMessage, binding| {
+        names(&message.headers(binding))
+            .into_iter()
+            .filter(|name| name.contains("trace"))
+            .collect::<Vec<_>>()
+    };
+
+    for parent in ["", "00-a\r\nX-Evil: 1", "00-\u{7f}"] {
+        let message = with_trace(trace(parent, Some("a=b")));
+        assert_eq!(attribute(&message, "traceparent"), None, "{parent:?}");
+        assert_eq!(attribute(&message, "tracestate"), None, "{parent:?}");
+        for binding in [wire::Binding::Kafka, wire::Binding::Nats] {
+            assert!(trace_names(&message, binding).is_empty(), "{parent:?}");
+        }
+    }
+
+    let bad_state = with_trace(trace(valid, Some("a=b\nc=d")));
+    assert_eq!(attribute(&bad_state, "traceparent").as_deref(), Some(valid));
+    assert_eq!(attribute(&bad_state, "tracestate"), None);
+    assert_eq!(
+        trace_names(&bad_state, wire::Binding::Kafka),
+        ["ce_traceparent", "traceparent"]
+    );
+
+    // A CloudEvents string, but not a plain header value: an attribute, percent-encoded on NATS, and no
+    // plain header.
+    let accented = with_trace(trace(valid, Some("caf\u{e9}=1")));
+    assert_eq!(
+        attribute(&accented, "tracestate").as_deref(),
+        Some("caf\u{e9}=1")
+    );
+    assert_eq!(
+        trace_names(&accented, wire::Binding::Nats),
+        ["ce-traceparent", "ce-tracestate", "traceparent"]
+    );
 }
 
 #[test]
@@ -302,7 +384,9 @@ fn raw_content_type_is_configured_per_category() {
     let default = map::Raw::new().messages(&batch).unwrap();
     let configured = map::Raw::new()
         .content_type(protobuf.clone())
+        .unwrap()
         .category_content_type(INVOICES, avro.clone())
+        .unwrap()
         .messages(&batch)
         .unwrap();
 
@@ -510,7 +594,9 @@ fn unmapped_raw_forwards_the_rest() {
     );
     let avro = pges_core::content_type!("application/avro");
     let mut mapper = typed_orders().unmapped(map::Unmapped::Raw(
-        map::Raw::new().category_content_type(PAYMENTS, avro.clone()),
+        map::Raw::new()
+            .category_content_type(PAYMENTS, avro.clone())
+            .unwrap(),
     ));
 
     let messages = mapper.messages(&batch).unwrap();
@@ -544,7 +630,7 @@ fn a_second_mapping_for_a_category_is_refused() {
         .map::<OrderEvent, PublicInvoice>(|_| None)
         .unwrap_err();
 
-    assert_eq!(error, map::DuplicateMapping(ORDERS));
+    assert_eq!(error, map::ConfigError::DuplicateMapping(ORDERS));
     assert!(error.to_string().contains("orders"), "{error}");
 }
 
@@ -823,25 +909,122 @@ fn outbound_message_constructors_and_extensions() {
     assert_eq!(deletion.destination, ORDERS);
     assert_eq!(deletion.body, message::Body::Deleted);
     let tenant = pges_relay::extension_name!("tenant");
+    deletion.add_extension(wire::Extension::new(tenant.clone(), "first").unwrap());
     deletion
-        .extensions
-        .push(wire::Extension::new(tenant, "Caf\u{e9} 7").unwrap());
+        .add_extension(wire::Extension::new(pges_relay::extension_name!("region"), "eu").unwrap());
+    // A second extension of one name replaces the first, in its place: a name appears once.
+    deletion.add_extension(wire::Extension::new(tenant, "Caf\u{e9} 7").unwrap());
+    assert_eq!(deletion.extensions().len(), 2);
+    let kafka = names(&deletion.headers(wire::Binding::Kafka));
+    assert_eq!(kafka.iter().filter(|name| *name == "ce_tenant").count(), 1);
 
+    let attributes: Vec<(&str, String)> = deletion
+        .attributes()
+        .into_iter()
+        .map(|(n, v)| (n, v.into_owned()))
+        .collect();
     assert_eq!(
-        deletion
-            .attributes()
-            .last()
-            .map(|(n, v)| (*n, v.to_string())),
-        Some(("tenant", "Caf\u{e9} 7".to_owned()))
+        attributes[attributes.len() - 2..],
+        [
+            ("tenant", "Caf\u{e9} 7".to_owned()),
+            ("region", "eu".to_owned())
+        ]
     );
     let kafka = deletion.headers(wire::Binding::Kafka);
     assert_eq!(
         kafka.last().map(|(n, v)| (n.as_ref(), v.as_ref())),
-        Some(("ce_tenant", "Caf\u{e9} 7"))
+        Some(("ce_region", "eu"))
     );
+    assert!(kafka.contains(&("ce_tenant".into(), "Caf\u{e9} 7".into())));
     let nats = deletion.headers(wire::Binding::Nats);
+    assert!(nats.contains(&("ce-tenant".into(), "Caf%C3%A9%207".into())));
+}
+
+#[test]
+fn type_names_exclude_system_and_empty_names() {
     assert_eq!(
-        nats.last().map(|(n, v)| (n.as_ref(), v.as_ref())),
-        Some(("ce-tenant", "Caf%C3%A9%207"))
+        wire::TypeName::parse("order.placed").unwrap().as_str(),
+        "order.placed"
+    );
+    assert_eq!(wire::TypeName::parse(""), Err(wire::TypeNameError::Empty));
+    for system in ["$stream-deleted", "$future"] {
+        assert_eq!(
+            wire::TypeName::parse(system),
+            Err(wire::TypeNameError::Reserved)
+        );
+    }
+    assert_eq!(
+        wire::TypeName::parse("order\nplaced"),
+        Err(wire::TypeNameError::InvalidCharacter)
+    );
+}
+
+/// An `application/cloudevents` media type would make receivers read the message as a structured
+/// CloudEvent: refused for raw categories and for a mapped type.
+#[test]
+fn structured_content_types_are_refused() {
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    enum Structured {}
+
+    impl event::Event for Structured {
+        const CATEGORY: category::CategoryName = pges_core::category!("structured");
+        const TYPES: &'static [&'static str] = &[];
+        const CONTENT_TYPE: event::ContentType =
+            pges_core::content_type!("application/cloudevents+json");
+
+        fn type_name(&self) -> &'static str {
+            match *self {}
+        }
+        fn schema_version(&self) -> event::SchemaVersion {
+            match *self {}
+        }
+        fn encode(&self, _: &mut Vec<u8>) -> Result<(), event::CodecError> {
+            match *self {}
+        }
+        fn decode(
+            type_name: &str,
+            schema_version: event::SchemaVersion,
+            _: &[u8],
+        ) -> Result<event::Decoded<Self>, event::CodecError> {
+            Ok(event::Decoded::Unknown {
+                type_name: type_name.to_owned(),
+                schema_version,
+            })
+        }
+    }
+
+    for media_type in [
+        "application/cloudevents",
+        "application/cloudevents+json",
+        "Application/CloudEvents-Batch+json",
+        "application/cloudevents; charset=utf-8",
+    ] {
+        let content_type = event::ContentType::parse(media_type).unwrap();
+        let raw = map::Raw::new().content_type(content_type.clone());
+        let per_category = map::Raw::new().category_content_type(ORDERS, content_type.clone());
+        assert!(
+            matches!(raw, Err(map::ConfigError::StructuredContentType(ref refused)) if *refused == content_type),
+            "{media_type}"
+        );
+        assert!(per_category.is_err(), "{media_type}");
+    }
+    for media_type in [
+        "application/json",
+        "application/cloudevent",
+        "text/cloudevents",
+    ] {
+        let content_type = event::ContentType::parse(media_type).unwrap();
+        assert!(
+            map::Raw::new().content_type(content_type).is_ok(),
+            "{media_type}"
+        );
+    }
+
+    let error = map::Typed::new()
+        .map::<OrderEvent, Structured>(|_| None)
+        .unwrap_err();
+    assert!(
+        matches!(error, map::ConfigError::StructuredContentType(_)),
+        "{error:?}"
     );
 }
