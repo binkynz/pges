@@ -145,8 +145,7 @@ as above.
 - `msrv`: `cargo check` of the workspace on Rust 1.94.
 - `deny`: `cargo deny check`.
 - `semver`: `cargo-semver-checks` against each crate's newest release. A breaking change fails it unless
-  the workspace version has the next minor version. It skips `pges-relay` until the crate's first release,
-  as crates.io has no baseline for it.
+  the workspace version has the next minor version.
 - `upgrade`: builds a database with the previous release from crates.io, then runs
   `crates/pges/tests/upgrade.rs` on it. The test migrates, reads, appends, and resumes the sequencer and a
   subscription. `ci/upgrade.sh` refuses a pin older than 0.2.0, since 0.1.x has no upgrade path.

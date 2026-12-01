@@ -14,6 +14,6 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.105"
-pges = { version = "=0.2.0", default-features = false, features = ["derive", "subscribe", "wake-inproc", "sequencer-outbox"] }
+pges = { version = "=0.2.1", default-features = false, features = ["derive", "subscribe", "wake-inproc", "sequencer-outbox"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "uuid"] }
 tokio = { version = "1.44", features = ["macros", "rt-multi-thread", "sync", "time"] }

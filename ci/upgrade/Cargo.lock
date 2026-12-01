@@ -719,9 +719,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pges"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "423bf39e84bb8a8f91d7dbdcbbdcbf0c15548ab537a23a7c98fcdd425f43d24a"
+checksum = "cbddf29b7146e32785ddff65ff06507c82b613201c9df8e40f1829f0867d907a"
 dependencies = [
  "pges-core",
  "pges-derive",
@@ -732,9 +732,9 @@ dependencies = [
 
 [[package]]
 name = "pges-core"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2fb21b22dcbacc968e9a8c0e5fbaf3b442fd2a19e01e861f182b538cd7a52aaa"
+checksum = "8e4ab154be41b50b444123aea8614381391eeb45bc0dc4f9d4c0e35ee52e422e"
 dependencies = [
  "prost",
  "serde",
@@ -745,9 +745,9 @@ dependencies = [
 
 [[package]]
 name = "pges-derive"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f28f631ede52aeb5b52bd9b65431e7bffaccadf7eb388c66bd4c5d564e26da0a"
+checksum = "e246793e442a7bf82bb55e8c212234c0ff04aa6a568ce8cd56d16166a11552da"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -757,9 +757,9 @@ dependencies = [
 
 [[package]]
 name = "pges-postgres"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fe373ea7ac1391bf21f8adb504f4581b358c261461f5a3d4a4cdbcae8a2273b"
+checksum = "2b03108b12b35c15a074c82a4164c302c92c8b75fb6d65f8bf03518c9b8bf8c1"
 dependencies = [
  "futures-util",
  "pges-core",
@@ -775,9 +775,9 @@ dependencies = [
 
 [[package]]
 name = "pges-sequencer"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcac05375f159d511ce7101f237c66d8214a56dd0af44480e9872d03a885ad13"
+checksum = "ec91fba5a3ea489cb50d160a90fd9bc622bd8361ff9e60a7eb271ab3bbfa73f4"
 dependencies = [
  "futures-util",
  "pges-core",
@@ -791,9 +791,9 @@ dependencies = [
 
 [[package]]
 name = "pges-subscribe"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90d904ad5b2f1cb1933299a76a5c6562cd1190d56ba726bfe80f6af9030482c0"
+checksum = "025d9a86ea2b218497838f88f136e467b58112e1b5f264d0d901817b4b7d0ed0"
 dependencies = [
  "bytes",
  "futures-util",
