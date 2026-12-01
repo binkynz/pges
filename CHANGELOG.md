@@ -10,7 +10,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 
 - `pges-relay`, a new crate: a subscription handler that publishes log events to Kafka (`KafkaSink`, feature `kafka`) or NATS JetStream (`NatsSink`, feature `nats`) as CloudEvents 1.0 in binary content mode, with raw and typed mappers, per-stream order, at-least-once delivery, and `consume::decode` and `Dedupe::check`/`record` for consumers. Feature `testing` adds `sink::Memory`. Its rdkafka and async-nats types are part of its API, so a new minor version of either is a breaking release of pges-relay.
 - `pges` features `relay`, `relay-kafka` and `relay-nats` add `pges::relay`.
-- `Event::CONTENT_TYPE`, the media type of an event type's encoded data, checked as `event::ContentType` (literal: `content_type!`). It defaults to `application/json`, and `#[derive(Event)]` sets it from the codec.
+- `Event::CONTENT_TYPE`, the media type of an event type's encoded data, checked as `event::ContentType` (literal: `content_type!`). It defaults to `application/json`, which is what `#[derive(Event)]`'s only codec writes; the derive does not set it.
 - `Batch::on_unknown` returns the subscription's policy for unknown event types, for handlers that decode events themselves.
 - The `outbox` example: an order row and its event in one unit of work, relayed to NATS and applied once by a consumer.
 - `docs/relay.md`: the relay's wire contract, guarantees, broker setup, republishing and retention; ADRs 0018 and 0019.
