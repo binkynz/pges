@@ -158,6 +158,39 @@ fn decode_round_trips_a_typed_message() {
     }
 }
 
+/// A commit whose trace the wire cannot carry (empty, or with a control character) is relayed without it, so
+/// the message still decodes, on both bindings, as having no trace; a bad `tracestate` alone drops only it.
+#[test]
+fn an_invalid_commit_trace_round_trips_as_none() {
+    let valid = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    let cases = [
+        ("", Some("a=b"), None),
+        ("00-a\r\nb", None, None),
+        ("00-\u{1}", Some("a=b"), None),
+        (valid, Some("a=\u{7}"), Some((valid, None))),
+        (valid, Some(""), Some((valid, None))),
+    ];
+    for (traceparent, tracestate, expected) in cases {
+        let mut trace = metadata::TraceContext::new(traceparent);
+        trace.tracestate = tracestate.map(str::to_owned);
+        let mut meta = metadata::Metadata::default();
+        meta.trace = Some(trace);
+        let (message, _, _) = typed_message(meta);
+        let expected = expected.map(|(parent, state): (&str, Option<&str>)| {
+            let mut trace = metadata::TraceContext::new(parent);
+            trace.tracestate = state.map(str::to_owned);
+            trace
+        });
+
+        for binding in BINDINGS {
+            let headers = headers_of(&message, binding);
+            let envelope =
+                consume::decode::<PublicOrder>(binding, &headers, message.payload()).unwrap();
+            assert_eq!(envelope.trace, expected, "{binding:?} {traceparent:?}");
+        }
+    }
+}
+
 #[test]
 fn decode_reads_deletion() {
     let stream_id = stream::StreamId::new_v7();
@@ -246,6 +279,7 @@ fn missing_attribute_is_named() {
     let (message, _, _) = typed_message(metadata::Metadata::default());
     let required = [
         wire::Attribute::SpecVersion,
+        wire::Attribute::Id,
         wire::Attribute::Source,
         wire::Attribute::Subject,
         wire::Attribute::Position,
@@ -273,6 +307,7 @@ fn malformed_attribute_carries_its_value() {
     let (message, _, _) = typed_message(metadata::Metadata::default());
     let malformed = [
         (wire::Attribute::SpecVersion, "0.3"),
+        (wire::Attribute::Id, ""),
         (wire::Attribute::Source, "orders"),
         (wire::Attribute::Source, "pges:Orders"),
         (wire::Attribute::Subject, "nope"),

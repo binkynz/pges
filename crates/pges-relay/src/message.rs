@@ -14,8 +14,8 @@ use crate::wire;
 /// The wire form is derived from them, never stored: [`OutboundMessage::id`] is the message id, and
 /// [`OutboundMessage::headers`] renders the [`wire`] contract for a binding, so a sink and a custom mapper
 /// cannot disagree on it. A custom mapper builds messages with [`OutboundMessage::mapped`],
-/// [`OutboundMessage::stored`] or [`OutboundMessage::deletion`], and adds only [`extensions`](Self::extensions)
-/// of its own.
+/// [`OutboundMessage::stored`] or [`OutboundMessage::deletion`], and adds only extension attributes of its own
+/// ([`add_extension`](Self::add_extension)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OutboundMessage {
@@ -34,12 +34,14 @@ pub struct OutboundMessage {
     pub correlation_id: Option<metadata::CorrelationId>,
     /// The commit's causation id, if it had one.
     pub causation_id: Option<metadata::CausationId>,
-    /// The W3C trace context the commit was appended in, if it carried one.
+    /// The W3C trace context the commit was appended in, if it carried one. It is sent only when it is valid
+    /// on the wire: an empty `traceparent`, or one with a control character, is left out, and so is a
+    /// `tracestate` with one, so a consumer never receives a trace it cannot decode.
     pub trace: Option<metadata::TraceContext>,
     /// What the message carries.
     pub body: Body,
-    /// Extension attributes a custom mapper adds. The relay's mappers add none.
-    pub extensions: Vec<wire::Extension>,
+    /// Extension attributes a custom mapper adds, one per name. The relay's mappers add none.
+    extensions: Vec<wire::Extension>,
 }
 
 /// What an [`OutboundMessage`] carries.
@@ -53,10 +55,13 @@ pub enum Body {
         /// The commit that wrote the event.
         commit_id: commit::CommitId,
         /// The type name: as stored, or the mapped type's.
-        type_name: Cow<'static, str>,
+        type_name: wire::TypeName,
         /// The payload's schema version.
         schema_version: event::SchemaVersion,
-        /// The payload's media type.
+        /// The payload's media type. A media type starting with `application/cloudevents` would make
+        /// receivers read the message as a structured CloudEvent; the relay's mappers refuse one
+        /// ([`map::ConfigError::StructuredContentType`](crate::map::ConfigError::StructuredContentType)), and a
+        /// custom mapper must not set one.
         content_type: event::ContentType,
         /// The encoded event.
         payload: Bytes,
@@ -72,7 +77,7 @@ impl OutboundMessage {
         let body = Body::Event {
             version: raw.version,
             commit_id: raw.commit_id,
-            type_name: Cow::Owned(raw.type_name.to_string()),
+            type_name: wire::TypeName::trusted(raw.type_name.to_string()),
             schema_version: raw.schema_version,
             content_type,
             payload: raw.data.clone(),
@@ -96,7 +101,7 @@ impl OutboundMessage {
         let body = Body::Event {
             version: raw.version,
             commit_id: raw.commit_id,
-            type_name: Cow::Borrowed(out.type_name()),
+            type_name: wire::TypeName::trusted(out.type_name()),
             schema_version: out.schema_version(),
             content_type: Out::CONTENT_TYPE,
             payload: Bytes::from(payload),
@@ -132,6 +137,24 @@ impl OutboundMessage {
         self
     }
 
+    /// Adds the extension attribute `extension`, replacing one of the same name: an attribute name appears
+    /// once in a CloudEvent.
+    pub fn add_extension(&mut self, extension: wire::Extension) {
+        match self
+            .extensions
+            .iter_mut()
+            .find(|present| present.name() == extension.name())
+        {
+            Some(present) => *present = extension,
+            None => self.extensions.push(extension),
+        }
+    }
+
+    /// The extension attributes, in the order they were first added.
+    pub fn extensions(&self) -> &[wire::Extension] {
+        &self.extensions
+    }
+
     /// The message id, the `id` attribute: [`wire::MessageId::event`] or [`wire::MessageId::deletion`].
     pub fn id(&self) -> wire::MessageId {
         match &self.body {
@@ -163,9 +186,12 @@ impl OutboundMessage {
     }
 
     /// The message's headers on `binding`: each attribute's header name and its encoded value, in the
-    /// order of [`attributes`](Self::attributes). The data is the [`payload`](Self::payload).
+    /// order of [`attributes`](Self::attributes), then the commit's trace as the plain W3C `traceparent` and
+    /// `tracestate` headers, which tracing instrumentations read. Those are sent as they are, unencoded on
+    /// NATS too, and only when they are visible ASCII and spaces. The data is the [`payload`](Self::payload).
     pub fn headers(&self, binding: wire::Binding) -> Vec<(Cow<'_, str>, Cow<'_, str>)> {
-        self.fields()
+        let mut headers: Vec<_> = self
+            .fields()
             .into_iter()
             .map(|(name, value)| {
                 let header = name.header(binding);
@@ -178,7 +204,15 @@ impl OutboundMessage {
                 };
                 (header, value)
             })
-            .collect()
+            .collect();
+        if let Some((traceparent, tracestate)) = self.plain_trace() {
+            headers.push((Cow::Borrowed(TRACEPARENT), Cow::Borrowed(traceparent)));
+            if let Some(tracestate) = tracestate {
+                headers.push((Cow::Borrowed(TRACESTATE), Cow::Borrowed(tracestate)));
+            }
+        }
+
+        headers
     }
 
     fn of(raw: &batch::RawEvent, destination: category::CategoryName, body: Body) -> Self {
@@ -274,16 +308,10 @@ impl OutboundMessage {
                 Cow::Owned(causation.to_string()),
             ));
         }
-        if let Some(trace) = &self.trace {
-            fields.push((
-                Name::Attribute(A::TraceParent),
-                Cow::Borrowed(trace.traceparent.as_str()),
-            ));
-            if let Some(state) = &trace.tracestate {
-                fields.push((
-                    Name::Attribute(A::TraceState),
-                    Cow::Borrowed(state.as_str()),
-                ));
+        if let Some((traceparent, tracestate)) = self.trace_attributes() {
+            fields.push((Name::Attribute(A::TraceParent), Cow::Borrowed(traceparent)));
+            if let Some(tracestate) = tracestate {
+                fields.push((Name::Attribute(A::TraceState), Cow::Borrowed(tracestate)));
             }
         }
         for extension in &self.extensions {
@@ -296,6 +324,38 @@ impl OutboundMessage {
         fields
     }
 }
+
+impl OutboundMessage {
+    /// The trace as CloudEvents attributes: `traceparent` when it is a non-empty CloudEvents string, and
+    /// `tracestate` beside it when it is one too.
+    fn trace_attributes(&self) -> Option<(&str, Option<&str>)> {
+        let trace = self.trace.as_ref()?;
+        let valid = |value: &str| !value.is_empty() && wire::is_valid_string(value);
+        if !valid(&trace.traceparent) {
+            return None;
+        }
+
+        let tracestate = trace.tracestate.as_deref().filter(|state| valid(state));
+        Some((&trace.traceparent, tracestate))
+    }
+
+    /// The trace as plain headers: only what is also an attribute, and only visible ASCII and spaces.
+    fn plain_trace(&self) -> Option<(&str, Option<&str>)> {
+        let (traceparent, tracestate) = self.trace_attributes()?;
+        if !wire::is_plain_header_value(traceparent) {
+            return None;
+        }
+
+        Some((
+            traceparent,
+            tracestate.filter(|state| wire::is_plain_header_value(state)),
+        ))
+    }
+}
+
+/// The plain W3C trace headers, beside the CloudEvents attributes.
+const TRACEPARENT: &str = "traceparent";
+const TRACESTATE: &str = "tracestate";
 
 /// An attribute's name: one of the relay's, or a mapper's extension.
 enum Name<'a> {

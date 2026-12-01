@@ -33,6 +33,12 @@ impl<K: AsRef<str>, V: AsRef<str>> Headers for [(K, V)] {
     }
 }
 
+impl<K: AsRef<str>, V: AsRef<str>> Headers for Vec<(K, V)> {
+    fn get(&self, name: &str) -> Option<&str> {
+        Headers::get(self.as_slice(), name)
+    }
+}
+
 impl<S: BuildHasher> Headers for HashMap<String, String, S> {
     fn get(&self, name: &str) -> Option<&str> {
         HashMap::get(self, name)
@@ -200,8 +206,9 @@ pub enum DecodeError {
 /// - Otherwise the payload is decoded with [`Event::decode`](event::Event::decode) from the message's type
 ///   name and schema version. A type or version `T` does not know is [`Body::Unknown`]; the caller decides
 ///   whether to skip it or stop.
-/// - A missing attribute is [`DecodeError::MissingHeader`]; an unparsable one, or a `specversion` other than
-///   [`wire::SPEC_VERSION`], is [`DecodeError::BadHeader`] with the value.
+/// - A missing attribute is [`DecodeError::MissingHeader`]; an unparsable one, an empty `id`, or a
+///   `specversion` other than [`wire::SPEC_VERSION`], is [`DecodeError::BadHeader`] with the value. The `id`
+///   is required, as CloudEvents requires it, but not parsed: dedupe on the version.
 pub fn decode<T: event::Event>(
     binding: wire::Binding,
     headers: &(impl Headers + ?Sized),
@@ -211,6 +218,10 @@ pub fn decode<T: event::Event>(
     let spec_version = read.required(wire::Attribute::SpecVersion)?;
     if spec_version != wire::SPEC_VERSION {
         return Err(bad(wire::Attribute::SpecVersion, &spec_version));
+    }
+    let id = read.required(wire::Attribute::Id)?;
+    if id.is_empty() {
+        return Err(bad(wire::Attribute::Id, &id));
     }
     let source = read.required(wire::Attribute::Source)?;
     let source =

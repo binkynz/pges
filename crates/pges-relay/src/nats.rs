@@ -2,8 +2,9 @@
 //!
 //! [`NatsSink`] publishes each message to `{prefix}.{category}`, as a CloudEvent in binary content mode on
 //! the NATS binding ([`wire::Binding::Nats`]): attributes in `ce-*` headers with percent-encoded values, the
-//! event's data as the payload. The message id is also `Nats-Msg-Id`, so the server drops a republished copy
-//! within the stream's duplicate window. [`NatsSink::ensure_stream`] checks that the destination stream
+//! event's data as the payload. The `Nats-Msg-Id` is the subject and the message id, `{subject}|{id}`
+//! ([`wire::nats_msg_id`]), so the server drops a republished copy within the stream's duplicate window, and
+//! two routes of one event captured by one stream never drop each other. [`NatsSink::ensure_stream`] checks that the destination stream
 //! exists, captures the sink's subjects and has a long enough window; the relay does not create streams.
 
 use std::{
@@ -558,7 +559,7 @@ impl Publisher for jetstream::Context {
         let publish = jetstream::message::PublishMessage::build()
             .payload(payload)
             .headers(headers)
-            .message_id(message.id().as_str());
+            .message_id(wire::nats_msg_id(subject.as_str(), &message.id()));
 
         let ack = self
             .send_publish(subject.as_str().to_owned(), publish)
@@ -713,24 +714,21 @@ mod tests {
     }
 
     fn message(position: u64, key: stream::StreamId, version: u64) -> message::OutboundMessage {
-        message::OutboundMessage {
-            stream_id: key,
-            source: JOBS,
-            destination: JOBS,
-            position: position::Position::new(position).unwrap(),
-            correlation_id: None,
-            causation_id: None,
-            trace: None,
-            body: message::Body::Event {
-                version: pges_core::version::Version::new(version).unwrap(),
-                commit_id: pges_core::commit::CommitId::generate(),
-                type_name: "job.noted".into(),
-                schema_version: pges_core::event::SchemaVersion::FIRST,
-                content_type: pges_core::event::ContentType::JSON,
-                payload: Bytes::new(),
-            },
-            extensions: Vec::new(),
-        }
+        let mut message = message::OutboundMessage::deletion(
+            position::Position::new(position).unwrap(),
+            key,
+            JOBS,
+        );
+        message.body = message::Body::Event {
+            version: pges_core::version::Version::new(version).unwrap(),
+            commit_id: pges_core::commit::CommitId::generate(),
+            type_name: wire::TypeName::trusted("job.noted"),
+            schema_version: pges_core::event::SchemaVersion::FIRST,
+            content_type: pges_core::event::ContentType::JSON,
+            payload: Bytes::new(),
+        };
+
+        message
     }
 
     /// A v1..v4 and B v1..v3, interleaved.

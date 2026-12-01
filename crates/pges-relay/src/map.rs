@@ -53,19 +53,27 @@ impl Raw {
     }
 
     /// The media type of events of categories without one of their own.
-    pub fn content_type(mut self, content_type: event::ContentType) -> Self {
-        self.content_type = content_type;
-        self
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::StructuredContentType`] for an `application/cloudevents` media type.
+    pub fn content_type(mut self, content_type: event::ContentType) -> Result<Self, ConfigError> {
+        self.content_type = binary(content_type)?;
+        Ok(self)
     }
 
     /// The media type of `category`'s events.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::StructuredContentType`] for an `application/cloudevents` media type.
     pub fn category_content_type(
         mut self,
         category: category::CategoryName,
         content_type: event::ContentType,
-    ) -> Self {
-        self.by_category.insert(category, content_type);
-        self
+    ) -> Result<Self, ConfigError> {
+        self.by_category.insert(category, binary(content_type)?);
+        Ok(self)
     }
 
     /// What to do with stream deletions; [`Deletions::Forward`] by default.
@@ -120,7 +128,8 @@ impl Mapper for Raw {
 pub enum Unmapped {
     /// Fail the batch with [`MapError::Unmapped`].
     Fail,
-    /// Forward it as stored, as the given [`Raw`] mapper does, with its media types.
+    /// Forward it as stored, as the given [`Raw`] mapper does, with its media types. Deletions follow
+    /// [`Typed::deletions`], not the `Raw` mapper's own setting.
     Raw(Raw),
 }
 
@@ -159,16 +168,20 @@ impl Typed {
     ///
     /// # Errors
     ///
-    /// [`DuplicateMapping`] when `E`'s category already has a mapping: one category has one mapping.
+    /// - [`ConfigError::DuplicateMapping`] when `E`'s category already has a mapping: one category has one
+    ///   mapping.
+    /// - [`ConfigError::StructuredContentType`] when `Out`'s content type is an `application/cloudevents`
+    ///   media type.
     pub fn map<E: event::Event, Out: event::Event>(
         mut self,
         mut f: impl FnMut(&position::LogEvent<E>) -> Option<Out> + Send + 'static,
-    ) -> Result<Self, DuplicateMapping> {
+    ) -> Result<Self, ConfigError> {
         let () = E::__CHECK;
         let () = Out::__CHECK;
         if self.mappings.contains_key(&E::CATEGORY) {
-            return Err(DuplicateMapping(E::CATEGORY));
+            return Err(ConfigError::DuplicateMapping(E::CATEGORY));
         }
+        binary(Out::CONTENT_TYPE)?;
 
         let map: MapFn = Box::new(move |raw, on_unknown| {
             let Some(event) = decode::<E>(raw, on_unknown)? else {
@@ -282,10 +295,35 @@ impl Mapper for Typed {
     }
 }
 
-/// [`Typed::map`] was given a second mapping for a category.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("category {0} already has a mapping")]
-pub struct DuplicateMapping(pub category::CategoryName);
+/// A mapper's configuration was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// [`Typed::map`] was given a second mapping for a category.
+    #[error("category {0} already has a mapping")]
+    DuplicateMapping(category::CategoryName),
+    /// The media type starts with `application/cloudevents`: receivers would read the binary-mode message
+    /// as a structured CloudEvent, its payload as the event's JSON envelope.
+    #[error("{0} is a CloudEvents structured-mode media type; the relay publishes in binary mode")]
+    StructuredContentType(event::ContentType),
+}
+
+/// `content_type`, unless it starts with `application/cloudevents` in any case: both bindings read such a
+/// `content-type` (with a `+format` suffix or not) as structured content mode, and a receiver matching on the
+/// prefix alone would also take `application/cloudevents-batch` and the like for it.
+fn binary(content_type: event::ContentType) -> Result<event::ContentType, ConfigError> {
+    const STRUCTURED: &str = "application/cloudevents";
+
+    let structured = content_type
+        .as_str()
+        .get(..STRUCTURED.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(STRUCTURED));
+    if structured {
+        return Err(ConfigError::StructuredContentType(content_type));
+    }
+
+    Ok(content_type)
+}
 
 /// A batch could not be mapped. Every variant stops the subscription ([`handler::HandlerError::Fatal`]):
 /// mapping the same events again gives the same result.
