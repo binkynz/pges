@@ -56,8 +56,9 @@ const IMAGE: &str = "redpandadata/redpanda";
 const TAG: &str = "v25.1.9";
 const CONTAINER_NAME: &str = "pges-test-redpanda";
 /// The Kafka port, the same inside the container and on the host: Redpanda advertises the address clients
-/// connect to, so the mapping must be known before it starts. An unusual one, to avoid clashes.
-const KAFKA_PORT: u16 = 39092;
+/// connect to, so the mapping must be known before it starts. An unusual one, to avoid clashes, and below
+/// Linux's ephemeral range (32768 and up), where an outgoing connection can hold it.
+const KAFKA_PORT: u16 = 29392;
 const JOBS: category::CategoryName = pges_core::category!("jobs");
 const PARTITIONS: i32 = 4;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);

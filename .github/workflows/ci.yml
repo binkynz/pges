@@ -60,7 +60,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Tests start postgres:18 with wal_level=logical themselves (testcontainers on the runner's Docker). The
       # pges-relay and examples tests also start nats:2.12.1-alpine, and pges-relay's Kafka tests start Redpanda
-      # on host port 39092. The runner has what the kafka feature needs to build librdkafka from source: a C
+      # on host port 29392. The runner has what the kafka feature needs to build librdkafka from source: a C
       # toolchain, make and zlib.
       - run: cargo test --workspace --all-features
       # The examples crate enables optional features (otel among them), and feature unification would

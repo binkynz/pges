@@ -259,7 +259,7 @@ cargo test -p pges-relay --all-features   # also starts the broker containers be
 
 The relay's broker tests (`pges-relay`, features `nats` and `kafka`) start two reused Docker containers, named
 `pges-test-nats` (`nats:2.12.1-alpine` with JetStream) and `pges-test-redpanda` (Redpanda, fixed host port
-39092). `PGES_TEST_CPUSET` pins them to CPUs. Remove them with `docker rm -f pges-test-nats pges-test-redpanda`.
+29392). `PGES_TEST_CPUSET` pins them to CPUs. Remove them with `docker rm -f pges-test-nats pges-test-redpanda`.
 The `outbox` example and the `pges-relay` crash test use the NATS one.
 
 Before opening a pull request, run what CI runs: `cargo fmt --all --check`, `bash ci/literals.sh`,
