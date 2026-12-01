@@ -528,7 +528,13 @@ impl TypeName {
     /// A type name the store or an event type already checked: an application type name, not empty and not
     /// a system name.
     pub(crate) fn trusted(name: impl Into<Cow<'static, str>>) -> Self {
-        Self(name.into())
+        let name = name.into();
+        debug_assert!(
+            Self::parse(name.clone()).is_ok(),
+            "an untrusted type name: {name}"
+        );
+
+        Self(name)
     }
 }
 

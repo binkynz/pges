@@ -4,8 +4,9 @@
 //! the NATS binding ([`wire::Binding::Nats`]): attributes in `ce-*` headers with percent-encoded values, the
 //! event's data as the payload. The `Nats-Msg-Id` is the subject and the message id, `{subject}|{id}`
 //! ([`wire::nats_msg_id`]), so the server drops a republished copy within the stream's duplicate window, and
-//! two routes of one event captured by one stream never drop each other. [`NatsSink::ensure_stream`] checks that the destination stream
-//! exists, captures the sink's subjects and has a long enough window; the relay does not create streams.
+//! two routes of one event captured by one stream never drop each other. [`NatsSink::ensure_stream`] checks
+//! that the destination stream exists, captures the sink's subjects and has a long enough window; the relay
+//! does not create streams.
 
 use std::{
     borrow::Cow, collections::HashMap, fmt, future::Future, num::NonZeroUsize, time::Duration,
@@ -547,8 +548,9 @@ impl Publisher for jetstream::Context {
         message: &message::OutboundMessage,
     ) -> Result<(), sink::PublishError> {
         let mut headers = HeaderMap::new();
-        // Every name is a wire attribute's or `ce-` and a checked extension name, and every value is
-        // percent-encoded visible ASCII, so neither `insert` panics nor a value is altered.
+        // Every name is a wire attribute's or `ce-` and a checked extension name. Every value is percent-encoded
+        // visible ASCII, except the plain trace headers, which are sent only when visible ASCII and spaces, so
+        // neither `insert` panics nor a value is altered.
         for (name, value) in message.headers(wire::Binding::Nats) {
             headers.insert(name.as_ref(), value.as_ref());
         }
