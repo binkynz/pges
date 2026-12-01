@@ -6,6 +6,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-01
+
 ### Added
 
 - `pges-relay`, a new crate: a subscription handler that publishes log events to Kafka (`KafkaSink`, feature `kafka`) or NATS JetStream (`NatsSink`, feature `nats`) as CloudEvents 1.0 in binary content mode, with raw and typed mappers, per-stream order, at-least-once delivery, and `consume::decode` and `Dedupe::check`/`record` for consumers. Feature `testing` adds `sink::Memory`. Its rdkafka and async-nats types are part of its API, so a new minor version of either is a breaking release of pges-relay.
@@ -134,6 +136,7 @@ Crates: `pges`, `pges-core`, `pges-derive`, `pges-postgres`, `pges-subscribe`, `
   in the API are listed in [the README](README.md#stability). Experimental: the gRPC watch and waker, the
   outbox source, sharded subscriptions, replica reads, backfills, `otel` and `pges-testing`.
 
-[Unreleased]: https://github.com/binkynz/pges/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/binkynz/pges/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/binkynz/pges/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/binkynz/pges/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/binkynz/pges/releases/tag/v0.1.0

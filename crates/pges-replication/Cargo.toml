@@ -15,7 +15,7 @@ include = ["src/**/*", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE
 bytes = "1.11"
 fallible-iterator = "0.2"
 percent-encoding = "2.3"
-pges-core = { path = "../pges-core", version = "=0.2.0", default-features = false }
+pges-core = { path = "../pges-core", version = "=0.2.1", default-features = false }
 postgres-protocol = "0.6.12"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-native-certs = { version = "0.8.5", optional = true }

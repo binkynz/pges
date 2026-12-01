@@ -2022,7 +2022,7 @@ dependencies = [
 
 [[package]]
 name = "pges"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2043,7 +2043,7 @@ dependencies = [
 
 [[package]]
 name = "pges-bench"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2061,7 +2061,7 @@ dependencies = [
 
 [[package]]
 name = "pges-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
@@ -2079,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "pges-derive"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "pges-core",
  "proc-macro-crate",
@@ -2094,7 +2094,7 @@ dependencies = [
 
 [[package]]
 name = "pges-examples"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -2115,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "pges-postgres"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "fail",
@@ -2141,7 +2141,7 @@ dependencies = [
 
 [[package]]
 name = "pges-relay"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -2167,7 +2167,7 @@ dependencies = [
 
 [[package]]
 name = "pges-replication"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2196,7 +2196,7 @@ dependencies = [
 
 [[package]]
 name = "pges-sequencer"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2227,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "pges-subscribe"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2259,7 +2259,7 @@ dependencies = [
 
 [[package]]
 name = "pges-testing"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "pges-core",
@@ -2276,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "pges-watch-proto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "pges-core",
  "prost",
