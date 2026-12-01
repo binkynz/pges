@@ -106,7 +106,7 @@ publishes the same event, on its broker's protocol binding:
 | Plain header | Value |
 |---|---|
 | `traceparent`, `tracestate` | the same trace as the attributes, sent as they are on both bindings, when they are visible ASCII and spaces |
-| `Nats-Msg-Id` (NATS) | `{subject}|{id}` |
+| `Nats-Msg-Id` (NATS) | `{subject}\|{id}` |
 
 Numbers are decimal strings: a version or position can exceed CloudEvents' 32-bit `Integer`. The destination
 is the category a message is published under, the mapped type's in typed mode, so two relays that publish one
