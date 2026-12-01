@@ -248,7 +248,7 @@ fn same_as_hand_written_constants() {
     assert_eq!(JobEvent::TYPES, hand_written::JobEvent::TYPES);
     assert_eq!(JobEventFields::CATEGORY, hand_written::JobEvent::CATEGORY);
     assert_eq!(JobEventFields::TYPES, hand_written::JobEvent::TYPES);
-    // The derive sets the codec's media type; a hand-written impl gets the trait's default, also JSON.
+    // JSON is the only codec, so the derive keeps the trait's default media type, as a hand-written impl does.
     assert_eq!(JobEvent::CONTENT_TYPE, event::ContentType::JSON);
     assert_eq!(
         hand_written::JobEvent::CONTENT_TYPE,

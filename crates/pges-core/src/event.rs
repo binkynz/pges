@@ -48,8 +48,9 @@ pub trait Event: Sized + Send + Sync + 'static {
     /// Every type name this enum can encode or decode.
     const TYPES: &'static [&'static str];
 
-    /// The media type of [`Event::encode`]'s output. JSON unless the codec says otherwise;
-    /// `#[derive(Event)]` sets it from the enum's codec.
+    /// The media type of [`Event::encode`]'s output: JSON by default. An implementation with another codec
+    /// overrides it. `#[derive(Event)]` keeps the default, as JSON is its only codec, so code it generates
+    /// does not need this constant and compiles against an older pges-core.
     const CONTENT_TYPE: ContentType = ContentType::JSON;
 
     /// Checks [`Event::TYPES`] where a crate forces it. Not part of the API; never override it.

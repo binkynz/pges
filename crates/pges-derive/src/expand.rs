@@ -42,7 +42,6 @@ pub(crate) fn event_impl(event: &input::EventEnum) -> TokenStream {
         .variants
         .iter()
         .map(|variant| decode_arm(krate, event.codec, variant));
-    let codec = codec_module(krate, event.codec);
 
     quote! {
         const _: () = {
@@ -53,7 +52,6 @@ pub(crate) fn event_impl(event: &input::EventEnum) -> TokenStream {
                 const CATEGORY: #krate::category::CategoryName =
                     #krate::__private::category(#category);
                 const TYPES: &'static [&'static str] = &[#(#names),*];
-                const CONTENT_TYPE: #krate::event::ContentType = #codec::CONTENT_TYPE;
 
                 fn type_name(&self) -> &'static str {
                     match self {
