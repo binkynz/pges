@@ -21,7 +21,9 @@ crate.
 
 ```rust,ignore
 let mapper = map::Typed::new().map::<OrderEvent, PublicOrder>(|event| match &event.event {
-    OrderEvent::Placed { sku, quantity, .. } => Some(PublicOrder::OrderPlaced { sku: sku.clone(), quantity: *quantity }),
+    OrderEvent::Placed { sku, quantity, .. } => {
+        Some(PublicOrder::OrderPlaced { sku: sku.clone(), quantity: *quantity })
+    }
     OrderEvent::Shipped => None,
 })?;
 let sink = nats::NatsSink::new(jetstream, pges::relay::subject_prefix!("shop"));
@@ -43,17 +45,22 @@ A mapper turns a batch into messages, in position order.
 - `map::Typed` maps each category's events to a public event type with `Typed::map`. The public type has its
   own category, type names, schema versions and codec, and its `Event::CONTENT_TYPE` labels the message, so
   the shop can change its internal events without breaking consumers. A mapping function returns `None` to
-  keep an event private. A second mapping for one category is refused (`DuplicateMapping`). An event of a
-  category with no mapping fails the batch, unless `Typed::unmapped(Unmapped::Raw(raw))` forwards it as
-  stored: nothing is dropped silently.
+  keep an event private. A second mapping for one category is refused (`ConfigError::DuplicateMapping`). An
+  event of a category with no mapping fails the batch, unless `Typed::unmapped(Unmapped::Raw(raw))` forwards
+  it as stored: nothing is dropped silently.
+- A media type starting with `application/cloudevents` is refused, by `Raw`'s setters and by `Typed::map` for
+  the public type's `CONTENT_TYPE` (`ConfigError::StructuredContentType`): both bindings tell receivers to
+  read such a `content-type` as a structured CloudEvent.
 - A stream deletion becomes a message of its own. `Raw` forwards deletions unless `deletions(Deletions::Drop)`;
   `Typed` drops them unless `deletions(Deletions::Forward)`, because it would publish one for every deleted
   stream of a mapped category, also a stream whose events the mapping always skipped, and so the ids of
   streams that were never public. Other system events are not published.
 - A custom mapper builds messages with `OutboundMessage::mapped`, `stored` or `deletion`, and may add
-  extension attributes of its own (`wire::Extension`). Their names (`wire::ExtensionName`, literal
-  `extension_name!`) are lower-case letters and digits, and cannot be `data`, a CloudEvents attribute, one of
-  the relay's, or start with `pges`, so an extension never overwrites the contract.
+  extension attributes of its own with `add_extension` (one per name; a second replaces the first). Their
+  names (`wire::ExtensionName`, literal `extension_name!`) are lower-case letters and digits, and cannot be
+  `data`, a CloudEvents attribute, one of the relay's, or start with `pges`, so an extension never overwrites
+  the contract. An event's type name is a `wire::TypeName`: not empty and not a `$` system name, so a custom
+  mapper cannot make an event read as a deletion.
 
 Mapping must be deterministic: the same event always gives the same message. A relay that lost its lease and
 its successor then publish identical messages, and a broker or a consumer that drops repeats by id sees them
@@ -71,8 +78,10 @@ publishes the same event, on its broker's protocol binding:
   they are. The record key is the stream id, as text.
 - **NATS** ([binding](https://github.com/cloudevents/spec/blob/main/cloudevents/bindings/nats-protocol-binding.md)):
   attribute `x` is header `ce-x`, `datacontenttype` included. Values are percent-encoded: space, `"`, `%`
-  and every character outside visible ASCII, byte by byte of its UTF-8, `%XX` in upper case. The id is also
-  `Nats-Msg-Id`, which JetStream dedupes on.
+  and every character outside visible ASCII, byte by byte of its UTF-8, `%XX` in upper case. The
+  `Nats-Msg-Id`, which JetStream dedupes on, is the subject and the id, `{subject}|{id}`.
+- **Both:** a message with a trace also carries the plain W3C `traceparent` and `tracestate` headers,
+  unencoded on NATS too, which tracing instrumentations read. The decoder reads the CloudEvents attributes.
 
 `crates/pges-relay/src/wire.rs` defines the attributes (`wire::Attribute`), and
 `OutboundMessage::headers(binding)` renders them; a sink for another protocol maps
@@ -92,12 +101,21 @@ publishes the same event, on its broker's protocol binding:
 | `pgescommit` | the id of the commit that wrote the event (events only) |
 | `pgesschemaversion` | the payload's schema version (events only) |
 | `pgescorrelation`, `pgescausation` | the commit's correlation and causation ids, when it has them (events only) |
-| `traceparent`, `tracestate` | the W3C trace context the commit was appended in, when it carried one ([distributed tracing extension](https://github.com/cloudevents/spec/blob/main/cloudevents/extensions/distributed-tracing.md); events only) |
+| `traceparent`, `tracestate` | the W3C trace context the commit was appended in, when it carried one ([distributed tracing extension](https://github.com/cloudevents/spec/blob/main/cloudevents/extensions/distributed-tracing.md); events only); left out when empty or holding a control character |
+
+| Plain header | Value |
+|---|---|
+| `traceparent`, `tracestate` | the same trace as the attributes, sent as they are on both bindings, when they are visible ASCII and spaces |
+| `Nats-Msg-Id` (NATS) | `{subject}|{id}` |
 
 Numbers are decimal strings: a version or position can exceed CloudEvents' 32-bit `Integer`. The destination
 is the category a message is published under, the mapped type's in typed mode, so two relays that publish one
-event to two destinations, a raw one and a typed one say, give it two ids, and one JetStream stream capturing
-both keeps both. A deletion has no data: an empty payload, or on Kafka a tombstone ([Kafka](#kafka)).
+event under two categories, a raw one and a typed one say, give it two ids. Two relays that publish under one
+category to two topics or subjects give it the same id; a consumer of both dedupes per topic or subject. On
+NATS the `Nats-Msg-Id` carries the subject too, so one JetStream stream capturing several routes keeps each
+route's messages and drops only each route's repeats. A deletion has no data: an empty payload, or on Kafka a
+tombstone ([Kafka](#kafka)). A commit's trace that is empty or holds a control character is left out, so
+every relayed message decodes. `decode` requires the `id` but does not parse it.
 
 The destination is `{prefix}.{category}`, a Kafka topic or a NATS subject. The prefix is checked when it is
 built (`kafka::TopicPrefix`, `nats::SubjectPrefix`, literals `topic_prefix!`, `subject_prefix!`), so a bad one
@@ -113,12 +131,15 @@ JetStream stream. A custom route on a sink (`KafkaSink::topic`, `NatsSink::subje
 | Attributes for correlation, causation and trace are left out when the commit has none. | `crates/pges-relay/tests/map.rs`, `raw_omits_absent_metadata_attributes` |
 | `time` has a fixed width and exactly three fraction digits. | `crates/pges-relay/tests/map.rs`, `time_is_fixed_width_utc_with_milliseconds`; `crates/pges-relay/src/wire.rs`, `tests::time_edges` |
 | A deletion has the id `{destination}:{stream}:deleted:{position}`, the type `$stream-deleted`, no `datacontenttype` and an empty payload. | `crates/pges-relay/tests/map.rs`, `deletion_becomes_a_deletion_message`; on NATS `nats_publishes_deletion_with_id_and_empty_payload`, on Kafka `kafka_deletion_has_empty_payload_by_default` |
-| One event published to two destinations gets two ids under one source, and one JetStream stream keeps both. | `crates/pges-relay/tests/map.rs`, `ids_are_unique_across_destinations`; `crates/pges-relay/tests/nats.rs`, `nats_keeps_one_event_relayed_to_two_destinations`; `crates/pges-relay/tests/kafka.rs`, `kafka_carries_extensions_and_ids_per_destination` |
+| One event published under two categories gets two ids under one source, and one JetStream stream keeps both. | `crates/pges-relay/tests/map.rs`, `ids_are_unique_across_destinations`; `crates/pges-relay/tests/nats.rs`, `nats_keeps_one_event_relayed_to_two_destinations`; `crates/pges-relay/tests/kafka.rs`, `kafka_carries_extensions_and_ids_per_destination` |
+| One event published under one category to two NATS prefixes captured by one JetStream stream is kept on both routes, and each route's repeats are dropped. | `crates/pges-relay/tests/nats.rs`, `nats_keeps_one_event_relayed_to_two_prefixes` |
+| A commit's trace is sent as attributes and as plain headers; an empty or control-character one is left out, and the message decodes with no trace. | `crates/pges-relay/tests/map.rs`, `invalid_trace_values_are_left_out`; `crates/pges-relay/tests/consume.rs`, `an_invalid_commit_trace_round_trips_as_none`; on NATS `nats_sends_plain_trace_headers`, on Kafka `kafka_sends_plain_trace_headers` |
+| A type name that is empty or a `$` system name, and an `application/cloudevents` media type, are refused when they are built. | `crates/pges-relay/tests/map.rs`, `type_names_exclude_system_and_empty_names`, `structured_content_types_are_refused` |
 | A category with no mapping fails the batch, `Unmapped::Raw` forwards it as stored, and a second mapping for a category is refused. | `crates/pges-relay/tests/map.rs`, `unmapped_category_is_fatal`, `unmapped_raw_forwards_the_rest`, `a_second_mapping_for_a_category_is_refused` |
 | The mapped type's category is the destination, its `CONTENT_TYPE` the `datacontenttype`, and `source` stays the source category. | `crates/pges-relay/tests/map.rs`, `typed_maps_and_skips_none`, `typed_covers_two_categories_in_position_order` |
 | Raw mode's media type is configured per category. | `crates/pges-relay/tests/map.rs`, `raw_content_type_is_configured_per_category` |
 | Typed mode drops deletions unless told to forward them; both modes drop them on `Deletions::Drop`. | `crates/pges-relay/tests/map.rs`, `typed_drops_deletions_by_default`, `deletions_drop_drops_them` |
-| A custom mapper's extension is rendered after the relay's attributes, and a reserved or malformed name or value is refused when it is built. | `crates/pges-relay/tests/map.rs`, `outbound_message_constructors_and_extensions`; `crates/pges-relay/src/wire.rs`, `tests::extension_names`, `tests::extension_values` |
+| A custom mapper's extension is rendered after the relay's attributes, once per name, and a reserved or malformed name or value is refused when it is built. | `crates/pges-relay/tests/map.rs`, `outbound_message_constructors_and_extensions`; `crates/pges-relay/src/wire.rs`, `tests::extension_names`, `tests::extension_values` |
 | The mappers emit one message per event and deletion, in the log's position order. | `crates/pges-relay/tests/property.rs`, `mappers_keep_position_order` |
 
 ## Guarantees
@@ -240,8 +261,9 @@ can have and still keep order, and refuses more (`ConfigError::InFlightOutOfRang
   thread for that long.
 - **Tombstones.** `deletions(kafka::Deletions::Tombstone)` sends a stream deletion as a null value, which
   is how the CloudEvents Kafka binding writes an event without data, so a compacted topic drops the
-  stream's messages. The default, `Deletions::EmptyValue`, sends an empty value. A late message, as above, can follow the tombstone and bring the deleted stream back in a
-  compacted topic. Do not rely on tombstones for that case until exactly-once publishing exists.
+  stream's messages. The default, `Deletions::EmptyValue`, sends an empty value. A late message, as above,
+  can follow the tombstone and bring the deleted stream back in a compacted topic. Do not rely on tombstones
+  for that case until exactly-once publishing exists.
 
 | Guarantee | Test |
 |---|---|

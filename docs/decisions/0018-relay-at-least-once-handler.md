@@ -12,8 +12,8 @@ cannot join the PostgreSQL transaction that moves a checkpoint, so delivery from
 
 - One crate, `pges-relay`, with one feature per sink (`kafka`, `nats`). librdkafka and async-nats are optional,
   and the facade adds the crate only behind its `relay` features.
-- `relay::Relay` is a `run` handler. It maps a batch, publishes it through a `sink::Sink`, and returns once the
-  broker acknowledged every message, so the checkpoint follows the acknowledgements.
+- `pges_relay::Relay` is a `run` handler. It maps a batch, publishes it through a `sink::Sink`, and returns
+  once the broker acknowledged every message, so the checkpoint follows the acknowledgements.
 - A sink keeps each stream gapless: no later message of a stream is acknowledged before an earlier one that
   failed. NATS publishes a stream's messages one at a time. Kafka relies on librdkafka's idempotent producer
   and its experimental `enable.gapless.guarantee`, with librdkafka's message timeout off.

@@ -117,7 +117,7 @@ mark stored as the head while rows still wait to be replayed, with `NoDuplicateP
 
 ## The relay: `Relay.tla`
 
-`Relay.tla` models `pges-relay` (`relay.rs`, `sink.rs`, `nats.rs`, `kafka.rs`, `dedupe.rs`,
+`Relay.tla` models `pges-relay` (`lib.rs`'s `Relay`, `sink.rs`, `nats.rs`, `kafka.rs`, `dedupe.rs`,
 `consume.rs`) and a consumer. It takes the log as given: entries are committed one at a time, gap-free and
 in position order. That the sequencer and the subscription's reader give a log like that is what
 `Pges.tla` checks.
